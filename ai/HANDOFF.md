@@ -24,11 +24,9 @@ Last real-book check: 219/219 EPUB open, 47/47 MOBI convert to well-formed XHTML
 
 ## Before moving the machine / loose ends
 
-- **`/stuff/git/ebook-zig` is not a git repository.** Nothing here is versioned or
-  backed up by git. The maintainer has not asked for `git init`.
-- **xml-zig 0.3.0 is committed (`ad59dc5`) and tagged `v0.3.0` locally, not pushed**
-  (`main` is 1 ahead of origin). Its README `zig fetch` URL needs the tag pushed and
-  `xml-0.3.0.tar.gz` attached to a GitHub release.
+- ebook-zig: https://github.com/BearzRobotics/ebook-zig (private), branch `main`.
+- xml-zig 0.3.0 (`ad59dc5`) and tag `v0.3.0` are pushed. Its README `zig fetch` URL
+  still needs `xml-0.3.0.tar.gz` attached to a GitHub release.
 - dksearch vendors xml-zig v0.1.0. The maintainer put it in a later bug-hunting
   session; do not update it as part of ebook-zig work.
 - The real-book library is on a removable drive:

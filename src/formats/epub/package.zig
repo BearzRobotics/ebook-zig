@@ -1,0 +1,584 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! The EPUB package document (OPF): metadata, manifest, spine, guide.
+//!
+//! References:
+//! - EPUB 3.3, W3C Recommendation, §5 "Package document" (§5.5 metadata,
+//!   §5.6 manifest, §5.7 spine) and §3.3 "Resource locations" (relative
+//!   references resolve against the package document).
+//! - OPF 2.0.1 (IDPF), §2.1-2.6 (metadata, manifest, spine, guide).
+//!
+//! Parsing, not validation. The result keeps what the file says, including
+//! things a validator would reject (a spine `idref` with no manifest item, a
+//! repeated id), so a later validation pass and the reading system can decide:
+//!
+//! - an `Itemref` whose `idref` names no item has `item == null`;
+//! - ids are not checked for uniqueness; `findItem` returns the first match;
+//! - `<link>`, `<meta>` and Dublin Core elements keep every attribute;
+//! - elements this parser does not interpret inside `metadata` are counted in
+//!   `ignored_metadata_elements`, never silently dropped.
+//!
+//! Not parsed yet (see docs/standards.md): `bindings`, `collection`, the
+//! `prefix` vocabulary mechanism beyond keeping the raw attribute, and meta
+//! refinement resolution (`refines` is kept as written).
+
+const std = @import("std");
+const mem = std.mem;
+
+const diagnostics = @import("../../diagnostics.zig");
+const Diagnostic = diagnostics.Diagnostic;
+const Error = diagnostics.Error;
+const Limits = @import("../../limits.zig").Limits;
+const xmldoc = @import("../../xmldoc.zig");
+const zip = @import("../../zip.zig");
+
+pub const opf_ns = "http://www.idpf.org/2007/opf";
+pub const dc_ns = "http://purl.org/dc/elements/1.1/";
+
+pub const Version = enum {
+    /// EPUB 2.0.1: `version="2.0"`. Also `version="1.0"`, which is not a valid
+    /// EPUB version but is what some producers of old OEB-style packages wrote;
+    /// real libraries hold such books. `Package.version_text` keeps what was
+    /// written so validation can still report it.
+    epub2,
+    /// EPUB 3.0 to 3.3: `version="3.0"` (3.1 drafts used "3.1").
+    epub3,
+};
+
+pub const Direction = enum { default, ltr, rtl };
+
+/// An attribute kept as written.
+pub const Attr = struct {
+    /// Namespace URI; empty for no namespace.
+    uri: []const u8,
+    /// The name as written, with prefix.
+    name: []const u8,
+    value: []const u8,
+};
+
+/// A `dc:*` element. `term` is the local name (`title`, `creator`, ...).
+pub const DcElement = struct {
+    term: []const u8,
+    /// Text content with leading and trailing white space removed.
+    value: []const u8,
+    id: []const u8,
+    lang: []const u8,
+    /// All attributes, including `id`; EPUB 2 puts `opf:role`, `opf:file-as`,
+    /// `opf:scheme` and `opf:event` here.
+    attrs: []const Attr,
+};
+
+/// An `opf:meta` element. EPUB 3 uses `property`/`refines`/`scheme` and text
+/// content; EPUB 2 uses `name` and `content`. Absent attributes are "".
+pub const Meta = struct {
+    property: []const u8,
+    refines: []const u8,
+    id: []const u8,
+    scheme: []const u8,
+    name: []const u8,
+    content: []const u8,
+    value: []const u8,
+    attrs: []const Attr,
+};
+
+/// An `opf:link` element of the metadata (EPUB 3 §5.5.6).
+pub const Link = struct {
+    href: []const u8,
+    rel: []const u8,
+    media_type: []const u8,
+    properties: []const u8,
+    refines: []const u8,
+    id: []const u8,
+};
+
+/// Where a manifest item's `href` points.
+pub const Location = union(enum) {
+    /// A path inside the archive, normalized and checked safe.
+    archive: []const u8,
+    /// A URL with a scheme (http:, data:, ...). Never fetched by this library.
+    remote,
+    /// Not usable: empty, absolute path, `..` above the root, bad `%` escape,
+    /// or an unsafe name.
+    invalid,
+};
+
+pub const Item = struct {
+    id: []const u8,
+    /// As written.
+    href: []const u8,
+    media_type: []const u8,
+    /// Space-separated, as written (`nav`, `cover-image`, `scripted`, ...).
+    properties: []const u8,
+    fallback: []const u8,
+    media_overlay: []const u8,
+    location: Location,
+
+    pub fn hasProperty(i: Item, name: []const u8) bool {
+        var it = mem.tokenizeAny(u8, i.properties, " \t\r\n");
+        while (it.next()) |p| if (mem.eql(u8, p, name)) return true;
+        return false;
+    }
+};
+
+pub const Itemref = struct {
+    idref: []const u8,
+    /// `linear="no"` is false; anything else, or absent, is true.
+    linear: bool,
+    id: []const u8,
+    properties: []const u8,
+    /// Index into `Package.items`, or null if `idref` names no item.
+    item: ?u32,
+};
+
+/// A `guide/reference` of an EPUB 2 package (deprecated in EPUB 3).
+pub const Reference = struct {
+    type: []const u8,
+    title: []const u8,
+    href: []const u8,
+};
+
+pub const Package = struct {
+    arena: std.heap.ArenaAllocator,
+    /// Archive path of this package document.
+    path: []const u8,
+    version: Version,
+    /// The `version` attribute as written.
+    version_text: []const u8,
+    /// `unique-identifier`: the id of the `dc:identifier` that identifies the book.
+    unique_identifier: []const u8,
+    id: []const u8,
+    lang: []const u8,
+    /// The `dir` attribute as written.
+    dir: []const u8,
+    /// The `prefix` attribute as written (vocabulary declarations).
+    prefix: []const u8,
+    dc: []const DcElement,
+    metas: []const Meta,
+    links: []const Link,
+    ignored_metadata_elements: u32,
+    items: []const Item,
+    /// `spine@toc`: id of the NCX item (EPUB 2; allowed in EPUB 3 for compatibility).
+    spine_toc: []const u8,
+    page_progression_direction: Direction,
+    spine: []const Itemref,
+    guide: []const Reference,
+    item_index: std.StringHashMapUnmanaged(u32),
+
+    /// Parses `bytes`, the contents of the package document found at `path`.
+    pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Package {
+        var doc = try xmldoc.parse(gpa, bytes, path, limits, diag);
+        defer doc.deinit();
+
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        const root = doc.root;
+        if (!root.name.is(opf_ns, "package")) return invalid(diag, path, "root element is not package in the OPF namespace");
+        const version_text = root.attr("version") orelse return invalid(diag, path, "package has no version attribute");
+        const version: Version = if (mem.eql(u8, version_text, "2.0") or mem.eql(u8, version_text, "1.0"))
+            .epub2
+        else if (mem.eql(u8, version_text, "3.0") or mem.eql(u8, version_text, "3.1"))
+            .epub3
+        else {
+            Diagnostic.report(diag, .epub_version_unsupported, path, null);
+            Diagnostic.locate(diag, 0, 0, version_text);
+            return error.UnsupportedVersion;
+        };
+
+        const manifest_el = root.childNs(opf_ns, "manifest") orelse return invalid(diag, path, "no manifest element");
+        const spine_el = root.childNs(opf_ns, "spine") orelse return invalid(diag, path, "no spine element");
+        const base = baseDir(path);
+
+        var pkg: Package = .{
+            // `arena` moves into the package last: its allocator points at this
+            // local until then.
+            .arena = undefined,
+            .path = try a.dupe(u8, path),
+            .version = version,
+            .version_text = try a.dupe(u8, version_text),
+            .unique_identifier = try a.dupe(u8, root.attr("unique-identifier") orelse ""),
+            .id = try a.dupe(u8, root.attr("id") orelse ""),
+            .lang = try a.dupe(u8, root.attrNs(xmldoc.xml_namespace, "lang") orelse ""),
+            .dir = try a.dupe(u8, root.attr("dir") orelse ""),
+            .prefix = try a.dupe(u8, root.attr("prefix") orelse ""),
+            .dc = &.{},
+            .metas = &.{},
+            .links = &.{},
+            .ignored_metadata_elements = 0,
+            .items = &.{},
+            .spine_toc = try a.dupe(u8, spine_el.attr("toc") orelse ""),
+            .page_progression_direction = parseDirection(spine_el.attr("page-progression-direction")),
+            .spine = &.{},
+            .guide = &.{},
+            .item_index = .empty,
+        };
+
+        if (root.childNs(opf_ns, "metadata")) |metadata_el| try pkg.readMetadata(a, metadata_el);
+
+        var items: std.ArrayList(Item) = .empty;
+        var it = manifest_el.elements();
+        while (it.next()) |el| {
+            if (!el.name.is(opf_ns, "item")) continue;
+            const href = el.attr("href") orelse "";
+            try items.append(a, .{
+                .id = try a.dupe(u8, el.attr("id") orelse ""),
+                .href = try a.dupe(u8, href),
+                .media_type = try a.dupe(u8, el.attr("media-type") orelse ""),
+                .properties = try a.dupe(u8, el.attr("properties") orelse ""),
+                .fallback = try a.dupe(u8, el.attr("fallback") orelse ""),
+                .media_overlay = try a.dupe(u8, el.attr("media-overlay") orelse ""),
+                .location = try resolveHref(a, base, href),
+            });
+        }
+        pkg.items = items.items;
+        try pkg.item_index.ensureTotalCapacity(a, @intCast(items.items.len));
+        for (items.items, 0..) |item, i| {
+            const slot = pkg.item_index.getOrPutAssumeCapacity(item.id);
+            if (!slot.found_existing) slot.value_ptr.* = @intCast(i); // first one wins
+        }
+
+        var refs: std.ArrayList(Itemref) = .empty;
+        it = spine_el.elements();
+        while (it.next()) |el| {
+            if (!el.name.is(opf_ns, "itemref")) continue;
+            const idref = el.attr("idref") orelse "";
+            const linear = el.attr("linear") orelse "yes";
+            try refs.append(a, .{
+                .idref = try a.dupe(u8, idref),
+                .linear = !mem.eql(u8, linear, "no"),
+                .id = try a.dupe(u8, el.attr("id") orelse ""),
+                .properties = try a.dupe(u8, el.attr("properties") orelse ""),
+                .item = pkg.item_index.get(idref),
+            });
+        }
+        pkg.spine = refs.items;
+
+        if (root.childNs(opf_ns, "guide")) |guide_el| {
+            var guide: std.ArrayList(Reference) = .empty;
+            it = guide_el.elements();
+            while (it.next()) |el| {
+                if (!el.name.is(opf_ns, "reference")) continue;
+                try guide.append(a, .{
+                    .type = try a.dupe(u8, el.attr("type") orelse ""),
+                    .title = try a.dupe(u8, el.attr("title") orelse ""),
+                    .href = try a.dupe(u8, el.attr("href") orelse ""),
+                });
+            }
+            pkg.guide = guide.items;
+        }
+        pkg.arena = arena;
+        return pkg;
+    }
+
+    pub fn deinit(p: *Package) void {
+        p.arena.deinit();
+        p.* = undefined;
+    }
+
+    fn readMetadata(p: *Package, a: mem.Allocator, el: *const xmldoc.Element) mem.Allocator.Error!void {
+        var dc: std.ArrayList(DcElement) = .empty;
+        var metas: std.ArrayList(Meta) = .empty;
+        var links: std.ArrayList(Link) = .empty;
+        var it = el.elements();
+        while (it.next()) |child| {
+            if (mem.eql(u8, child.name.uri, dc_ns)) {
+                try dc.append(a, .{
+                    .term = try a.dupe(u8, child.name.local),
+                    .value = try text(a, child),
+                    .id = try a.dupe(u8, child.attr("id") orelse ""),
+                    .lang = try a.dupe(u8, child.attrNs(xmldoc.xml_namespace, "lang") orelse ""),
+                    .attrs = try copyAttrs(a, child),
+                });
+            } else if (child.name.is(opf_ns, "meta")) {
+                try metas.append(a, .{
+                    .property = try a.dupe(u8, child.attr("property") orelse ""),
+                    .refines = try a.dupe(u8, child.attr("refines") orelse ""),
+                    .id = try a.dupe(u8, child.attr("id") orelse ""),
+                    .scheme = try a.dupe(u8, child.attr("scheme") orelse ""),
+                    .name = try a.dupe(u8, child.attr("name") orelse ""),
+                    .content = try a.dupe(u8, child.attr("content") orelse ""),
+                    .value = try text(a, child),
+                    .attrs = try copyAttrs(a, child),
+                });
+            } else if (child.name.is(opf_ns, "link")) {
+                try links.append(a, .{
+                    .href = try a.dupe(u8, child.attr("href") orelse ""),
+                    .rel = try a.dupe(u8, child.attr("rel") orelse ""),
+                    .media_type = try a.dupe(u8, child.attr("media-type") orelse ""),
+                    .properties = try a.dupe(u8, child.attr("properties") orelse ""),
+                    .refines = try a.dupe(u8, child.attr("refines") orelse ""),
+                    .id = try a.dupe(u8, child.attr("id") orelse ""),
+                });
+            } else {
+                p.ignored_metadata_elements += 1;
+            }
+        }
+        p.dc = dc.items;
+        p.metas = metas.items;
+        p.links = links.items;
+    }
+
+    /// The first manifest item with this id.
+    pub fn findItem(p: *const Package, id: []const u8) ?*const Item {
+        const i = p.item_index.get(id) orelse return null;
+        return &p.items[i];
+    }
+
+    /// First `dc:<term>` element, in document order.
+    pub fn firstDc(p: *const Package, term: []const u8) ?*const DcElement {
+        for (p.dc) |*e| if (mem.eql(u8, e.term, term)) return e;
+        return null;
+    }
+
+    /// The `dc:identifier` named by `unique-identifier`, if any. A book with
+    /// several identifiers and a dangling reference gets null, not a guess.
+    pub fn uniqueIdentifier(p: *const Package) ?*const DcElement {
+        if (p.unique_identifier.len == 0) return null;
+        for (p.dc) |*e| {
+            if (mem.eql(u8, e.term, "identifier") and mem.eql(u8, e.id, p.unique_identifier)) return e;
+        }
+        return null;
+    }
+};
+
+fn invalid(diag: ?*Diagnostic, path: []const u8, why: []const u8) Error {
+    Diagnostic.report(diag, .epub_package_invalid, path, null);
+    Diagnostic.locate(diag, 0, 0, why);
+    return error.InvalidPublication;
+}
+
+fn parseDirection(v: ?[]const u8) Direction {
+    const s = v orelse return .default;
+    if (mem.eql(u8, s, "ltr")) return .ltr;
+    if (mem.eql(u8, s, "rtl")) return .rtl;
+    return .default;
+}
+
+fn text(a: mem.Allocator, el: *const xmldoc.Element) mem.Allocator.Error![]const u8 {
+    const raw = try el.textContent(a);
+    return mem.trim(u8, raw, " \t\r\n");
+}
+
+fn copyAttrs(a: mem.Allocator, el: *const xmldoc.Element) mem.Allocator.Error![]const Attr {
+    const out = try a.alloc(Attr, el.attributes.len);
+    for (el.attributes, out) |src, *dst| dst.* = .{
+        .uri = try a.dupe(u8, src.name.uri),
+        .name = try a.dupe(u8, src.name.qualified),
+        .value = try a.dupe(u8, src.value),
+    };
+    return out;
+}
+
+/// The directory part of an archive path, without the trailing slash.
+fn baseDir(path: []const u8) []const u8 {
+    const i = mem.lastIndexOfScalar(u8, path, '/') orelse return "";
+    return path[0..i];
+}
+
+/// Resolves a manifest `href` against the package document's directory
+/// (EPUB 3.3 §3.3; RFC 3986 §5.2 for the relative-reference rules). Query and
+/// fragment are dropped; percent escapes are decoded; `.` and `..` segments
+/// are removed. The result never leaves the archive root.
+pub fn resolveHref(a: mem.Allocator, base: []const u8, href: []const u8) mem.Allocator.Error!Location {
+    // A scheme is letters, digits, "+", "-", "." before the first ":" and
+    // before any "/", "?" or "#" (RFC 3986 §3.1).
+    for (href, 0..) |c, i| switch (c) {
+        '/', '?', '#' => break,
+        ':' => return if (i > 0) .remote else .invalid,
+        else => {},
+    };
+    const end = mem.indexOfAny(u8, href, "?#") orelse href.len;
+    const rel = href[0..end];
+    if (rel.len == 0 or rel[0] == '/') return .invalid;
+
+    const decoded = try a.alloc(u8, rel.len);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < rel.len) : (n += 1) {
+        if (rel[i] == '%') {
+            if (i + 2 >= rel.len) return .invalid;
+            const hi = std.fmt.charToDigit(rel[i + 1], 16) catch return .invalid;
+            const lo = std.fmt.charToDigit(rel[i + 2], 16) catch return .invalid;
+            decoded[n] = hi * 16 + lo;
+            i += 3;
+        } else {
+            decoded[n] = rel[i];
+            i += 1;
+        }
+    }
+
+    // Segment stack over the base directory then the relative path.
+    var segs: std.ArrayList([]const u8) = .empty;
+    var parts = mem.splitScalar(u8, base, '/');
+    while (parts.next()) |s| if (s.len != 0) try segs.append(a, s);
+    parts = mem.splitScalar(u8, decoded[0..n], '/');
+    while (parts.next()) |s| {
+        if (s.len == 0 or mem.eql(u8, s, ".")) continue;
+        if (mem.eql(u8, s, "..")) {
+            if (segs.items.len == 0) return .invalid;
+            segs.items.len -= 1;
+            continue;
+        }
+        try segs.append(a, s);
+    }
+    if (segs.items.len == 0) return .invalid;
+    const joined = try mem.join(a, "/", segs.items);
+    if (zip.checkName(joined) != null) return .invalid;
+    return .{ .archive = joined };
+}
+
+// ---------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+const opf2 =
+    \\<?xml version="1.0" encoding="UTF-8"?>
+    \\<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="bookid" version="2.0">
+    \\  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    \\    <dc:title>  A Title
+    \\    </dc:title>
+    \\    <dc:creator opf:role="aut" opf:file-as="Doe, Jane">Jane Doe</dc:creator>
+    \\    <dc:identifier id="bookid">urn:uuid:1</dc:identifier>
+    \\    <dc:identifier id="other">isbn:2</dc:identifier>
+    \\    <dc:language>en</dc:language>
+    \\    <meta name="cover" content="cover-img"/>
+    \\    <x:odd xmlns:x="urn:x"/>
+    \\  </metadata>
+    \\  <manifest>
+    \\    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    \\    <item id="c1" href="text/ch%201.xhtml" media-type="application/xhtml+xml"/>
+    \\    <item id="cover-img" href="../img/cover.png#x" media-type="image/png"/>
+    \\    <item id="web" href="http://example.com/a.css" media-type="text/css"/>
+    \\  </manifest>
+    \\  <spine toc="ncx" page-progression-direction="rtl">
+    \\    <itemref idref="c1"/>
+    \\    <itemref idref="ghost" linear="no"/>
+    \\  </spine>
+    \\  <guide><reference type="cover" title="Cover" href="text/ch%201.xhtml"/></guide>
+    \\</package>
+;
+
+test "EPUB 2 package" {
+    var p = try Package.parse(testing.allocator, opf2, "OEBPS/content.opf", .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(Version.epub2, p.version);
+    try testing.expectEqualStrings("A Title", p.firstDc("title").?.value);
+    const creator = p.firstDc("creator").?;
+    try testing.expectEqualStrings("opf:role", creator.attrs[0].name);
+    try testing.expectEqualStrings("aut", creator.attrs[0].value);
+    try testing.expectEqualStrings("urn:uuid:1", p.uniqueIdentifier().?.value);
+    try testing.expectEqual(@as(usize, 1), p.metas.len);
+    try testing.expectEqualStrings("cover", p.metas[0].name);
+    try testing.expectEqual(@as(u32, 1), p.ignored_metadata_elements);
+
+    try testing.expectEqual(@as(usize, 4), p.items.len);
+    try testing.expectEqualStrings("OEBPS/toc.ncx", p.items[0].location.archive);
+    try testing.expectEqualStrings("OEBPS/text/ch 1.xhtml", p.items[1].location.archive);
+    try testing.expectEqualStrings("img/cover.png", p.items[2].location.archive);
+    try testing.expect(p.items[3].location == .remote);
+
+    try testing.expectEqualStrings("ncx", p.spine_toc);
+    try testing.expectEqual(Direction.rtl, p.page_progression_direction);
+    try testing.expectEqual(@as(usize, 2), p.spine.len);
+    try testing.expectEqual(@as(?u32, 1), p.spine[0].item);
+    try testing.expect(p.spine[0].linear);
+    try testing.expectEqual(@as(?u32, null), p.spine[1].item); // dangling idref kept
+    try testing.expect(!p.spine[1].linear);
+    try testing.expectEqual(@as(usize, 1), p.guide.len);
+}
+
+test "EPUB 3 package with refinements, links and properties" {
+    const opf3 =
+        \\<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id" xml:lang="fr" dir="ltr" prefix="a11y: http://x/">
+        \\  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+        \\    <dc:identifier id="id">x</dc:identifier>
+        \\    <dc:title id="t" xml:lang="de">Titel</dc:title>
+        \\    <meta property="title-type" refines="#t">main</meta>
+        \\    <meta property="dcterms:modified">2024-01-01T00:00:00Z</meta>
+        \\    <link rel="record" href="meta.xml" media-type="application/marcxml+xml"/>
+        \\  </metadata>
+        \\  <manifest>
+        \\    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav scripted"/>
+        \\  </manifest>
+        \\  <spine><itemref idref="nav" id="r1" properties="page-spread-left"/></spine>
+        \\</package>
+    ;
+    var p = try Package.parse(testing.allocator, opf3, "content.opf", .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(Version.epub3, p.version);
+    try testing.expectEqualStrings("fr", p.lang);
+    try testing.expectEqualStrings("de", p.firstDc("title").?.lang);
+    try testing.expectEqualStrings("#t", p.metas[0].refines);
+    try testing.expectEqualStrings("main", p.metas[0].value);
+    try testing.expectEqualStrings("meta.xml", p.links[0].href);
+    try testing.expect(p.items[0].hasProperty("nav"));
+    try testing.expect(p.items[0].hasProperty("scripted"));
+    try testing.expect(!p.items[0].hasProperty("scr"));
+    try testing.expectEqualStrings("nav.xhtml", p.items[0].location.archive);
+    try testing.expectEqualStrings("page-spread-left", p.spine[0].properties);
+    try testing.expectEqual(Direction.default, p.page_progression_direction);
+}
+
+test "invalid packages and versions" {
+    var d: Diagnostic = .{};
+    const bad = [_][]const u8{
+        "<package version='3.0'><manifest/><spine/></package>", // no namespace
+        "<package xmlns='http://www.idpf.org/2007/opf'><manifest/><spine/></package>", // no version
+        "<package xmlns='http://www.idpf.org/2007/opf' version='3.0'><spine/></package>", // no manifest
+        "<package xmlns='http://www.idpf.org/2007/opf' version='3.0'><manifest/></package>", // no spine
+        "<html/>",
+    };
+    for (bad) |s| {
+        try testing.expectError(error.InvalidPublication, Package.parse(testing.allocator, s, "p.opf", .{}, &d));
+        try testing.expectEqual(diagnostics.Code.epub_package_invalid, d.code.?);
+    }
+    try testing.expectError(error.UnsupportedVersion, Package.parse(testing.allocator, "<package xmlns='http://www.idpf.org/2007/opf' version='4.0'><manifest/><spine/></package>", "p.opf", .{}, &d));
+    try testing.expectEqual(diagnostics.Code.epub_version_unsupported, d.code.?);
+    try testing.expectError(error.MalformedDocument, Package.parse(testing.allocator, "<package", "p.opf", .{}, &d));
+}
+
+test "legacy version 1.0 is read as EPUB 2 and keeps its text" {
+    var p = try Package.parse(testing.allocator, "<package xmlns='http://www.idpf.org/2007/opf' version='1.0'><manifest/><spine/></package>", "p.opf", .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(Version.epub2, p.version);
+    try testing.expectEqualStrings("1.0", p.version_text);
+}
+
+test "minimal package has empty metadata" {
+    var p = try Package.parse(testing.allocator, "<package xmlns='http://www.idpf.org/2007/opf' version='3.0'><manifest/><spine/></package>", "p.opf", .{}, null);
+    defer p.deinit();
+    try testing.expect(p.uniqueIdentifier() == null);
+    try testing.expect(p.firstDc("title") == null);
+    try testing.expectEqual(@as(usize, 0), p.items.len);
+}
+
+test "href resolution" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ok = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "OEBPS", "a.xhtml", "OEBPS/a.xhtml" },
+        .{ "OEBPS", "./a/./b.xhtml", "OEBPS/a/b.xhtml" },
+        .{ "OEBPS/x", "../a.xhtml", "OEBPS/a.xhtml" },
+        .{ "", "a.xhtml", "a.xhtml" },
+        .{ "OEBPS", "a%20b.xhtml?q=1#frag", "OEBPS/a b.xhtml" },
+        .{ "OEBPS", "a//b", "OEBPS/a/b" },
+        .{ "OEBPS", "caf%C3%A9.xhtml", "OEBPS/café.xhtml" },
+    };
+    for (ok) |c| try testing.expectEqualStrings(c[2], (try resolveHref(a, c[0], c[1])).archive);
+
+    const invalid_cases = [_][]const u8{ "", "#frag", "/abs", "../../x", "%zz", "a%2", "a%", "%2e%2e/%2e%2e/x", "a%5Cb", "a%00b", ":x", "%C3" };
+    for (invalid_cases) |h| {
+        const loc = try resolveHref(a, "OEBPS", h);
+        try testing.expect(loc == .invalid);
+    }
+    // ".." exactly reaching the root is fine; one more is not.
+    try testing.expectEqualStrings("x", (try resolveHref(a, "OEBPS", "../x")).archive);
+    try testing.expect((try resolveHref(a, "OEBPS", "../../x")) == .invalid);
+
+    for ([_][]const u8{ "http://a/b", "https://a", "data:text/plain,x", "mailto:a@b", "urn:x:y", "file:///etc/passwd" }) |h| {
+        try testing.expect((try resolveHref(a, "OEBPS", h)) == .remote);
+    }
+    // A colon after a slash is part of a path, not a scheme.
+    try testing.expectEqualStrings("OEBPS/a/b:c", (try resolveHref(a, "OEBPS", "a/b:c")).archive);
+}

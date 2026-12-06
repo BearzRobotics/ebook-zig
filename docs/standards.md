@@ -1,0 +1,43 @@
+# Standards coverage
+
+Capabilities are tracked separately (AGENT.md §6): parsing, validation,
+rendering, full specification, real-world compatibility. **No publication
+format is fully supported.** EPUB has container and package *parsing*; nothing else yet.
+
+| Area | Reference | Parsing | Validation | Notes |
+|---|---|---|---|---|
+| ZIP container | PKWARE APPNOTE 6.3.10 | Partial | None | Stored and deflate only. No ZIP64, multi-disk or ZIP encryption (each reported as `Unsupported`). Sizes and CRC-32 are enforced on read. Tested with synthetic archives and corruption fuzzing only; no real-world corpus yet. |
+| DEFLATE | RFC 1951 | Via `std.compress.flate` | — | |
+| XML 1.0 | W3C XML 1.0 | Via xml-zig 0.3.0 | — | DTDs are skipped, never expanded; XHTML named entities supplied from xml-zig's table; encodings UTF-8/16, ASCII, ISO-8859-1, windows-1252. Conformance is xml-zig's (W3C suite is run there, not here: 1445 pass, 0 fail). Every XML-like file of the 219-EPUB / 8-DAISY survey parses. |
+| EPUB OCF | EPUB OCF 3.3 §3-4; OCF 2.0.1 | Partial | None | `mimetype` position/compression/content recorded, not enforced. `container.xml` rootfiles read; only the first package rootfile is opened. Signatures, rights and metadata files are detected, not read. |
+| EPUB encryption.xml | OCF 3.3 §3.5.2.2, §5.3; XML Encryption 1.0 | Classification only | None | IDPF/Adobe font obfuscation vs. everything else. Fonts are returned as stored (still mangled; de-obfuscation not implemented). Other protected resources are refused with `Unsupported`; nothing is decrypted (SPEC §6.2). Adobe's algorithm URI is a third-party convention. |
+| EPUB navigation | EPUB 3.3 §7; OPF 2.0.1 §2.4.1; Z39.86-2005 NCX | Partial | None | Nav document (`toc`, `page-list`, `landmarks`) and NCX (`navMap`, `pageList`) into one tree. NCX `navList`/`docAuthor` and other nav types are counted, not read. |
+| EPUB package | EPUB 3.3 §5; OPF 2.0.1 | Partial | None | Metadata (dc, meta, link), manifest, spine, guide kept as written, with href resolution. Not yet: `bindings`, `collection`, meta refinement resolution, `prefix` vocabularies, navigation document, NCX, XHTML, media overlays. `version="1.0"` read as EPUB 2 (non-standard, real-world). Versions other than 1.0/2.0/3.0/3.1 are `UnsupportedVersion`. |
+| PalmDB container | Palm File Format Spec 1.0; MobileRead PDB (third party) | Complete for structure | — | Record table bounds-checked: offsets inside the file and non-decreasing. |
+| MOBI | No published spec; MobileRead wiki (third party), verified on real files | Partial | None | PalmDOC and MOBI headers, EXTH records, full name, text records with trailing entries, compression none, PalmDOC and HUFF/CDIC (`huffcdic.zig`; written from the MobileRead description and tested only against a hand-built encoder, because no book in the test library uses it: **unverified on real data**). Markup is converted to well-formed XHTML (`Mobi.xhtml`, `markup.zig`): tags lower-cased, attributes quoted, void elements closed, elements balanced, `filepos` links and `recindex` pictures resolved to anchors and image names, `<guide>` returned, UTF-8 and windows-1252 text. Repairs are counted in `Stats`. Pictures are returned as raw record bytes (`Mobi.image`), not decoded. Not yet: INDX/NCX, cover/EXTH image records, KF8/AZW3 structure (AZW3 files open and their text decodes, but skeleton/fragment indices are not read). Encrypted books are reported (`EBZ-MOBI-004`), never decrypted. |
+| DAISY 2.02 | DAISY Format 2.02 (2001); SMIL 1.0 | Partial | None | NCC (headings, page numbers, groups), content and master SMIL flattened to par/text/audio with clock values. Not interpreted: SMIL timing semantics (`endsync`, `dur` on nested elements), `a` links, `switch`, system-test attributes beyond keeping `system-required`; DTBook/XHTML content documents; no audio decoding or playback. Directory (unzipped) books unsupported. |
+| EPUB detection | EPUB OCF 3.3 §4.2 | Heuristic | — | Looks for the `mimetype` entry content only. |
+| DAISY 2.02 / 3 detection | Z39.86-2002, Z39.86-2005 | Heuristic | — | 2.02: `ncc.html` at depth 0 or 1 (books are usually zipped inside one folder). 3: an `.opf` there whose `dc:Format` names Z39.86-2005. Unzipped (directory) books need a directory source, not yet built. |
+| MOBI/AZW3 detection | MobileRead wiki (third party, no official spec) | Heuristic | — | Palm `BOOKMOBI` + MOBI header version 8. Combined MOBI/KF8 files report as MOBI. |
+
+Known limitations: MOBI/AZW3 detection was tested against hand-built headers
+and real files only by count (see below).
+
+## Real-world check (2026-12-06)
+
+`tests/survey.sh` over a private library of 219 EPUB, 47 MOBI and 2 AZW3 files
+(not in the repository; the tool prints only counts, never titles or text):
+all 219 EPUBs open (192 EPUB 2, 27 EPUB 3), all MOBI/AZW3 files are detected.
+14 EPUBs have `META-INF/encryption.xml`; all 14 use font obfuscation only. 218 of 219 have a readable table of contents (191 NCX, 27 nav document; 20 with a page list and landmarks); the other EPUB 2 book names no NCX. Findings that real books forced: stray bytes after the ZIP
+end record (3 files; now tolerated and counted in `Archive.trailing_bytes`) and
+`version="1.0"` packages (2 files). Recorded, not fatal: 1 `mimetype` not first,
+1 compressed `mimetype`, 1 manifest item missing from the archive, 1 package
+with no resolvable unique identifier. DAISY (8 sample books from daisy.org, `tests/corpus/README.md`): 6 detected as 2.02, 1 as DAISY 3, 1 DTBook-only archive correctly left as a plain ZIP. All 6 DAISY 2.02 books open; their NCC and every SMIL file parse; every audio clip and text target resolves (one book refers to files with different letter case, found through a case-insensitive fallback); and for the 5 books with audio, the summed clip lengths agree with the NCC's declared total time to within 5 seconds, which checks the clock-value parsing on real data. DAISY 3 is detected only.
+
+MOBI markup: every one of the 47 MOBI files converts to XHTML that xml-zig then parses; repairs were needed in only 7 books (bad attribute names 2, and one each of unmatched end tag, auto-closed element, unknown entity, invalid bytes, duplicate attribute, and nesting deeper than 256 levels that was flattened); 44 have a `<guide>`; the pictures of 31 books all resolve to image records. The converter was fuzzed (generated broken markup always yields well-formed XML).
+
+MOBI/AZW3: all 47 MOBI and 2 AZW3 files open, none is DRM-encrypted, and every one's text decompresses to exactly the length its header declares (a strong check of the PalmDOC and trailing-entry logic on real data); 48 of 49 contain HTML markup. Compression: 48 PalmDOC, 1 stored; encoding: 47 UTF-8, 2 cp1252; versions: 46 v6, 2 v8 (KF8), 1 v4.
+
+This shows the container and package
+layer survives real files; it says nothing about content documents, which are
+not parsed yet.

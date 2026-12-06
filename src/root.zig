@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! ebook-zig: standards-driven digital publication library.
+//! See ai/SPEC.md for scope and docs/architecture.md for the current state.
+
+pub const diagnostics = @import("diagnostics.zig");
+pub const limits = @import("limits.zig");
+pub const zip = @import("zip.zig");
+pub const detect = @import("detect.zig");
+pub const epub = struct {
+    pub const ocf = @import("formats/epub/ocf.zig");
+    pub const package = @import("formats/epub/package.zig");
+    pub const nav = @import("formats/epub/nav.zig");
+    pub const encryption = @import("formats/epub/encryption.zig");
+    pub const Epub = @import("formats/epub/epub.zig").Epub;
+};
+pub const mobi = struct {
+    pub const palmdb = @import("formats/mobi/palmdb.zig");
+    pub const markup = @import("formats/mobi/markup.zig");
+    pub const huffcdic = @import("formats/mobi/huffcdic.zig");
+    pub const Mobi = @import("formats/mobi/mobi.zig").Mobi;
+};
+pub const daisy = struct {
+    pub const smil = @import("formats/daisy/smil.zig");
+    pub const ncc = @import("formats/daisy/ncc.zig");
+    pub const Book = @import("formats/daisy/book.zig").Book;
+};
+pub const xmldoc = @import("xmldoc.zig");
+
+pub const Diagnostic = diagnostics.Diagnostic;
+pub const Code = diagnostics.Code;
+pub const Category = diagnostics.Category;
+pub const Error = diagnostics.Error;
+pub const Limits = limits.Limits;
+pub const Format = detect.Format;
+pub const detectFormat = detect.detect;
+
+test {
+    _ = diagnostics;
+    _ = limits;
+    _ = zip;
+    _ = detect;
+    _ = epub.ocf;
+    _ = epub.package;
+    _ = epub.nav;
+    _ = epub.encryption;
+    _ = @import("formats/epub/epub.zig");
+    _ = mobi.palmdb;
+    _ = mobi.markup;
+    _ = mobi.huffcdic;
+    _ = @import("formats/mobi/mobi.zig");
+    _ = daisy.smil;
+    _ = daisy.ncc;
+    _ = @import("formats/daisy/book.zig");
+    _ = xmldoc;
+}

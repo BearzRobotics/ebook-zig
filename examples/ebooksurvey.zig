@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Says what happened when a publication was opened, as words on one line:
+//!     zig build && zig-out/bin/ebooksurvey FILE
+//! `tests/survey.sh` runs it over a directory and adds up the words. It prints
+//! no title, text or name from the file, so it is safe to run on a private
+//! library and to paste the totals.
+
+const std = @import("std");
+const ebook = @import("ebook");
+const xml = @import("xml");
+
+pub fn main(init: std.process.Init) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const xml_mode = args.len == 3 and std.mem.eql(u8, args[1], "--xml");
+    if (args.len != 2 and !xml_mode) {
+        std.debug.print("usage: ebooksurvey [--xml] FILE\n", .{});
+        return 2;
+    }
+    const path = args[args.len - 1];
+    var out_buf: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &out_buf);
+    const w = &stdout.interface;
+
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var buf: [65536]u8 = undefined;
+    var reader = file.reader(io, &buf);
+    const limits: ebook.Limits = .{};
+    const bytes = reader.interface.allocRemaining(gpa, .limited(limits.max_archive_bytes)) catch |err| {
+        try w.print("read-error:{t}\n", .{err});
+        try w.flush();
+        return 0;
+    };
+    defer gpa.free(bytes);
+
+    if (xml_mode) {
+        try surveyXml(gpa, bytes, limits, w);
+        try w.writeByte('\n');
+        try w.flush();
+        return 0;
+    }
+    const format = try ebook.detectFormat(gpa, bytes, limits);
+    try w.print("format:{t} ", .{format});
+    if (format == .unknown and std.mem.startsWith(u8, bytes, "PK")) {
+        // Say why a ZIP-looking file was not recognized.
+        var diag: ebook.Diagnostic = .{};
+        if (ebook.zip.Archive.open(gpa, bytes, limits, &diag)) |ok| {
+            var a = ok;
+            a.deinit();
+        } else |err| try w.print("zip-error:{t} code:{s} ", .{ err, if (diag.code) |c| c.id() else "none" });
+    }
+    if (format == .epub) survey(gpa, bytes, limits, w) catch |err| try w.print("survey-error:{t}", .{err});
+    if (format == .daisy_2_02) surveyDaisy(gpa, bytes, limits, w) catch |err| try w.print("survey-error:{t}", .{err});
+    if (format == .mobi or format == .azw3) surveyMobi(gpa, bytes, limits, w) catch |err| try w.print("survey-error:{t}", .{err});
+    try w.writeByte('\n');
+    try w.flush();
+    return 0;
+}
+
+fn survey(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, w: *std.Io.Writer) !void {
+    var diag: ebook.Diagnostic = .{};
+    var epub = ebook.epub.Epub.open(gpa, bytes, limits, &diag) catch |err| {
+        try w.print("open-error:{t}", .{err});
+        if (diag.code) |c| try w.print(" code:{s}", .{c.id()});
+        return;
+    };
+    defer epub.deinit();
+    try w.writeAll("opens ");
+    try w.print("mimetype:{t} version:{t} ", .{ epub.container.mimetype, epub.package.version });
+    if (epub.container.rootfiles.len > 1) try w.writeAll("multiple-renditions ");
+    if (epub.encryption) |enc| {
+        try w.writeAll(if (enc.hasProtectedResources()) "encryption:protected " else "encryption:font-obfuscation-only ");
+    }
+    if (epub.container.has_signatures) try w.writeAll("signatures ");
+    if (epub.package.uniqueIdentifier() == null) try w.writeAll("no-unique-identifier ");
+    if (epub.package.firstDc("title") == null) try w.writeAll("no-title ");
+    if (epub.package.firstDc("language") == null) try w.writeAll("no-language ");
+    if (epub.package.ignored_metadata_elements != 0) try w.writeAll("ignored-metadata ");
+    if (epub.package.spine.len == 0) try w.writeAll("empty-spine ");
+    var dangling: usize = 0;
+    for (epub.package.spine) |r| {
+        if (r.item == null) dangling += 1;
+    }
+    if (dangling != 0) try w.writeAll("dangling-itemref ");
+    var missing: usize = 0;
+    var invalid: usize = 0;
+    var remote: usize = 0;
+    for (epub.package.items) |item| switch (item.location) {
+        .archive => |p| if (epub.archive.find(p) == null) {
+            missing += 1;
+        },
+        .remote => remote += 1,
+        .invalid => invalid += 1,
+    };
+    if (missing != 0) try w.writeAll("missing-resource ");
+    if (invalid != 0) try w.writeAll("invalid-href ");
+    if (remote != 0) try w.writeAll("remote-resource ");
+    // Every spine document must be readable.
+    var unreadable = false;
+    for (epub.package.spine) |r| {
+        const i = r.item orelse continue;
+        const data = epub.readItem(gpa, &epub.package.items[i], null) catch {
+            unreadable = true;
+            continue;
+        };
+        gpa.free(data);
+    }
+    if (unreadable) try w.writeAll("unreadable-spine-item ");
+
+    var diag2: ebook.Diagnostic = .{};
+    const maybe = epub.navigation(gpa, &diag2) catch |err| {
+        try w.print("nav-error:{t} code:{s} ", .{ err, if (diag2.code) |c| c.id() else "none" });
+        return;
+    };
+    var navigation = maybe orelse {
+        try w.writeAll("no-navigation ");
+        return;
+    };
+    defer navigation.deinit();
+    try w.print("nav:{t} ", .{navigation.source});
+    if (navigation.toc.len == 0) try w.writeAll("toc-empty ");
+    if (navigation.page_list.len != 0) try w.writeAll("page-list ");
+    if (navigation.landmarks.len != 0) try w.writeAll("landmarks ");
+    if (navigation.ignored_navs != 0) try w.writeAll("ignored-navs ");
+    var dead: usize = 0;
+    countDead(&epub, navigation.toc, &dead);
+    if (dead != 0) try w.writeAll("toc-dangling-link ");
+}
+
+/// Counts links in the tree that lead nowhere inside the publication.
+fn countDead(epub: *ebook.epub.Epub, nodes: []const ebook.epub.nav.Node, dead: *usize) void {
+    for (nodes) |n| {
+        if (n.href.len != 0) {
+            if (n.path) |p| {
+                if (epub.archive.find(p) == null) dead.* += 1;
+            } else if (!std.mem.containsAtLeast(u8, n.href, 1, ":")) dead.* += 1;
+        }
+        countDead(epub, n.children, dead);
+    }
+}
+
+fn surveyMobi(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, w: *std.Io.Writer) !void {
+    var diag: ebook.Diagnostic = .{};
+    var m = ebook.mobi.Mobi.open(gpa, bytes, limits, &diag) catch |err| {
+        try w.print("open-error:{t} code:{s}", .{ err, if (diag.code) |c| c.id() else "none" });
+        return;
+    };
+    defer m.deinit();
+    try w.print("opens version:{d} compression:{t} encoding:{t} ", .{ m.version, m.compression, m.encoding });
+    if (m.exth.len != 0) try w.writeAll("exth ");
+    if (m.encryption != 0) try w.print("drm:{d} ", .{m.encryption});
+    if (m.full_name.len == 0) try w.writeAll("no-full-name ");
+    var d2: ebook.Diagnostic = .{};
+    const text = m.text(gpa, &d2) catch |err| {
+        try w.print("text-error:{t} code:{s} ", .{ err, if (d2.code) |c| c.id() else "none" });
+        return;
+    };
+    defer gpa.free(text);
+    try w.writeAll("text-ok ");
+    if (std.mem.indexOf(u8, text, "<html") != null or std.mem.indexOf(u8, text, "<HTML") != null) try w.writeAll("markup ");
+
+    var d3: ebook.Diagnostic = .{};
+    var x = m.xhtml(gpa, &d3) catch |err| {
+        try w.print("xhtml-error:{t} code:{s} ", .{ err, if (d3.code) |c| c.id() else "none" });
+        return;
+    };
+    defer x.deinit();
+    var d4: ebook.Diagnostic = .{};
+    var doc = ebook.xmldoc.parse(gpa, x.bytes, "xhtml", limits, &d4) catch |err| {
+        try w.print("xhtml-not-wellformed:{t} line:{d} col:{d} {s} ", .{ err, d4.line, d4.column, d4.detail() });
+        return;
+    };
+    defer doc.deinit();
+    try w.writeAll("xhtml-ok ");
+    const st = x.stats;
+    if (st.unmatched_end_tags != 0) try w.writeAll("repair:unmatched-end ");
+    if (st.auto_closed != 0) try w.writeAll("repair:auto-closed ");
+    if (st.invalid_bytes != 0) try w.writeAll("repair:invalid-bytes ");
+    if (st.unknown_entities != 0) try w.writeAll("repair:unknown-entity ");
+    if (st.duplicate_attributes != 0) try w.writeAll("repair:duplicate-attr ");
+    if (st.bad_attribute_names != 0) try w.writeAll("repair:bad-attr ");
+    if (st.depth_clamped != 0) try w.writeAll("repair:depth-clamped ");
+    if (st.filepos_past_end != 0) try w.writeAll("repair:filepos-past-end ");
+    if (x.guide.len != 0) try w.writeAll("guide ");
+    var missing: u32 = 0;
+    var r: u32 = 1;
+    while (r <= x.max_image_index) : (r += 1) if (m.image(r) == null) {
+        missing += 1;
+    };
+    if (x.max_image_index != 0) try w.writeAll(if (missing == 0) "images-resolve " else "images-missing ");
+}
+
+fn surveyDaisy(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, w: *std.Io.Writer) !void {
+    var diag: ebook.Diagnostic = .{};
+    var book = ebook.daisy.Book.open(gpa, bytes, limits, &diag) catch |err| {
+        try w.print("open-error:{t} code:{s}", .{ err, if (diag.code) |c| c.id() else "none" });
+        return;
+    };
+    defer book.deinit();
+    try w.writeAll("opens ");
+    if (book.ncc.metaValue("ncc:multimediaType")) |mm| try w.print("mm:{s} ", .{mm});
+    var headings: usize = 0;
+    var pages: usize = 0;
+    var no_target: usize = 0;
+    for (book.ncc.items) |item| {
+        switch (item.kind) {
+            .heading => headings += 1,
+            .page_front, .page_normal, .page_special => pages += 1,
+            .other => {},
+        }
+        if (item.path == null or (try book.find(item.path.?)) == null) no_target += 1;
+    }
+    if (headings == 0) try w.writeAll("no-headings ");
+    if (pages != 0) try w.writeAll("pages ");
+    if (no_target != 0) try w.writeAll("ncc-link-dangling ");
+
+    // Every SMIL file named by the NCC, once each.
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (book.ncc.items) |item| if (item.path) |p| try seen.put(a, p, {});
+    var total_us: u64 = 0;
+    var smil_bad: usize = 0;
+    var missing_audio: usize = 0;
+    var missing_text: usize = 0;
+    var unknown_len: usize = 0;
+    var case_mismatch: usize = 0;
+    var clips: usize = 0;
+    for (seen.keys()) |path| {
+        var d2: ebook.Diagnostic = .{};
+        var sm = book.readSmil(gpa, path, &d2) catch {
+            smil_bad += 1;
+            continue;
+        };
+        defer sm.deinit();
+        for (sm.pars) |par| {
+            if (par.text_src.len != 0) {
+                const target = try book.resolveFrom(a, path, par.text_src);
+                if (target == null) {
+                    missing_text += 1;
+                } else if (book.archive.find(target.?) == null) {
+                    if ((try book.find(target.?)) == null) missing_text += 1 else case_mismatch += 1;
+                }
+            }
+            for (par.clips) |clip| {
+                clips += 1;
+                const target = try book.resolveFrom(a, path, clip.src);
+                if (target == null or (try book.find(target.?)) == null) missing_audio += 1;
+                if (clip.durationUs() == null) unknown_len += 1;
+            }
+        }
+        total_us += sm.audioDurationUs();
+    }
+    if (smil_bad != 0) try w.writeAll("smil-error ");
+    if (missing_audio != 0) try w.writeAll("audio-missing ");
+    if (missing_text != 0) try w.writeAll("text-target-missing ");
+    if (unknown_len != 0) try w.writeAll("clip-length-unknown ");
+    if (case_mismatch != 0) try w.writeAll("case-mismatch ");
+    if (clips == 0) try w.writeAll("no-audio-clips ");
+    // Compare with the NCC's declared total time (hh:mm:ss, whole seconds).
+    if (book.ncc.metaValue("ncc:totalTime")) |t| {
+        if (ebook.daisy.smil.parseClock(t)) |declared| {
+            const diff = if (declared > total_us) declared - total_us else total_us - declared;
+            try w.writeAll(if (clips == 0) "duration:n/a " else if (diff <= 5_000_000) "duration:consistent " else "duration:differs ");
+        }
+    }
+}
+
+/// Parses every XML-like entry of a ZIP with xml-zig's default options, as it
+/// stands, and says which kinds of failure occur and which encodings are
+/// declared. Used to decide what xml-zig lacks. Each word is printed once.
+fn surveyXml(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, w: *std.Io.Writer) !void {
+    var ar = ebook.zip.Archive.open(gpa, bytes, limits, null) catch return;
+    defer ar.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
+    const exts = [_][]const u8{ ".xml", ".opf", ".ncx", ".xhtml", ".html", ".htm", ".smil", ".svg", ".xsl", ".ncc" };
+    for (ar.entries) |*e| {
+        const ok = for (exts) |x| {
+            if (std.ascii.endsWithIgnoreCase(e.name, x)) break true;
+        } else false;
+        if (!ok or e.name_problem != null or e.uncompressed_size > 16 * 1024 * 1024) continue;
+        const data = ar.read(gpa, e, null) catch continue;
+        defer gpa.free(data);
+        const lower_ext = std.fs.path.extension(e.name);
+        // Declared encoding, if any.
+        if (std.mem.startsWith(u8, data, "<?xml")) {
+            const head = data[0..@min(data.len, 200)];
+            if (std.mem.indexOf(u8, head, "encoding")) |i| {
+                var j = i + 8;
+                while (j < head.len and (head[j] == ' ' or head[j] == '=')) j += 1;
+                if (j < head.len and (head[j] == '"' or head[j] == '\'')) {
+                    const q = head[j];
+                    if (std.mem.indexOfScalarPos(u8, head, j + 1, q)) |k| {
+                        const name = try std.ascii.allocLowerString(arena.allocator(), head[j + 1 .. k]);
+                        try seen.put(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "enc:{s}", .{name}), {});
+                    }
+                }
+            }
+        } else try seen.put(arena.allocator(), "no-xml-declaration", {});
+        if (data.len >= 2 and ((data[0] == 0xff and data[1] == 0xfe) or (data[0] == 0xfe and data[1] == 0xff))) try seen.put(arena.allocator(), "utf16-bom", {});
+        if (data.len >= 3 and std.mem.eql(u8, data[0..3], "\xef\xbb\xbf")) try seen.put(arena.allocator(), "utf8-bom", {});
+
+        var diag: xml.Diagnostic = .{};
+        if (xml.Document.parse(gpa, data, .{ .reader = .{ .entities = &xml.entities.xhtml } }, &diag)) |ok_doc| {
+            var doc = ok_doc;
+            doc.deinit();
+        } else |err| {
+            var msg = try arena.allocator().dupe(u8, diag.message);
+            for (msg) |*c| {
+                if (c.* == ' ') c.* = '_';
+            }
+            if (msg.len > 60) msg = msg[0..60];
+            try seen.put(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "xml-fail:{s}:{s}:{t}", .{ lower_ext, msg, err }), {});
+        }
+    }
+    for (seen.keys()) |k| try w.print("{s} ", .{k});
+}

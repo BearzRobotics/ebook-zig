@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Format detection from a publication's bytes.
+//!
+//! Detection answers "what does this claim to be", not "is it valid": a file
+//! that is detected as EPUB can still fail every EPUB rule. It never trusts the
+//! file name.
+//!
+//! Sources and confidence (also in docs/standards.md):
+//! - EPUB: a ZIP whose `mimetype` entry holds `application/epub+zip`
+//!   (EPUB OCF 3.3 §4.2; the same file is required by OCF 2.0.1). Whether it
+//!   is first and stored, as OCF requires, is a validation concern, not a
+//!   detection one. Normative.
+//! - DAISY 2.02: a ZIP with `ncc.html` (the navigation control centre of
+//!   DAISY 2.02, ANSI/NISO Z39.86-2002) at its top level or inside a single
+//!   wrapping directory, which is how books are usually zipped. Heuristic.
+//! - DAISY 3: a ZIP with a package file (`.opf`) at the same depth whose
+//!   `dc:Format` names `Z39.86-2005`. Heuristic: DAISY 3 packages use the OEB
+//!   1.2 package format, not the EPUB one.
+//! - MOBI / AZW3: a Palm database whose type and creator are `BOOK` `MOBI`,
+//!   told apart by the version field of the MOBI header (8 for KF8). Mobipocket
+//!   has no published specification; this follows the community
+//!   documentation at wiki.mobileread.com/wiki/MOBI and is a third-party,
+//!   heuristic source. Combined MOBI+KF8 files carry a version 6 header and
+//!   are reported as `.mobi`.
+
+const std = @import("std");
+const mem = std.mem;
+
+const Limits = @import("limits.zig").Limits;
+const zip = @import("zip.zig");
+
+pub const Format = enum {
+    epub,
+    daisy_2_02,
+    daisy_3,
+    mobi,
+    azw3,
+    /// A ZIP archive that none of the rules above recognizes.
+    zip,
+    unknown,
+};
+
+const epub_mimetype = "application/epub+zip";
+
+pub fn detect(gpa: mem.Allocator, bytes: []const u8, limits: Limits) error{OutOfMemory}!Format {
+    if (mem.startsWith(u8, bytes, "PK")) return detectZip(gpa, bytes, limits);
+    return detectPalm(bytes) orelse .unknown;
+}
+
+fn detectZip(gpa: mem.Allocator, bytes: []const u8, limits: Limits) error{OutOfMemory}!Format {
+    var ar = zip.Archive.open(gpa, bytes, limits, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .unknown,
+    };
+    defer ar.deinit();
+    if (ar.find("mimetype")) |e| {
+        if (e.uncompressed_size == epub_mimetype.len) {
+            const data = ar.read(gpa, e, null) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .zip,
+            };
+            defer gpa.free(data);
+            if (mem.eql(u8, data, epub_mimetype)) return .epub;
+        }
+    }
+    return detectDaisy(gpa, &ar);
+}
+
+/// Looks for the DAISY marker files at depth 0 or 1 (see the header).
+fn detectDaisy(gpa: mem.Allocator, ar: *zip.Archive) error{OutOfMemory}!Format {
+    var opf: ?*const zip.Entry = null;
+    for (ar.entries) |*e| {
+        if (e.isDirectory() or mem.count(u8, e.name, "/") > 1) continue;
+        const base = e.name[if (mem.lastIndexOfScalar(u8, e.name, '/')) |i| i + 1 else 0..];
+        if (std.ascii.eqlIgnoreCase(base, "ncc.html")) return .daisy_2_02;
+        if (opf == null and std.ascii.endsWithIgnoreCase(base, ".opf")) opf = e;
+    }
+    const entry = opf orelse return .zip;
+    // The package file is small; a huge one is not a DAISY package.
+    if (entry.uncompressed_size > 1024 * 1024) return .zip;
+    const data = ar.read(gpa, entry, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .zip,
+    };
+    defer gpa.free(data);
+    return if (mem.indexOf(u8, data, "Z39.86-2005") != null) .daisy_3 else .zip;
+}
+
+fn detectPalm(bytes: []const u8) ?Format {
+    const header_len = 78; // Palm database header up to the record list
+    if (bytes.len < header_len + 8) return null;
+    if (!mem.eql(u8, bytes[60..68], "BOOKMOBI")) return null;
+    if (mem.readInt(u16, bytes[76..78], .big) == 0) return null;
+    const rec0: u64 = mem.readInt(u32, bytes[78..82], .big);
+    // PalmDOC header (16 bytes), then "MOBI", header length, type, encoding,
+    // unique id, file version.
+    if (rec0 + 16 + 24 > bytes.len) return .mobi;
+    const r = bytes[@intCast(rec0)..];
+    if (!mem.eql(u8, r[16..20], "MOBI")) return .mobi;
+    return if (mem.readInt(u32, r[36..40], .big) == 8) .azw3 else .mobi;
+}
+
+const testing = std.testing;
+
+fn palm(version: u32, creator: []const u8) [200]u8 {
+    var b: [200]u8 = @splat(0);
+    @memcpy(b[60..68], creator);
+    mem.writeInt(u16, b[76..78], 1, .big);
+    mem.writeInt(u32, b[78..82], 100, .big);
+    @memcpy(b[116..120], "MOBI");
+    mem.writeInt(u32, b[136..140], version, .big);
+    return b;
+}
+
+test "palm database: MOBI, KF8, other" {
+    const gpa = testing.allocator;
+    const m = palm(6, "BOOKMOBI");
+    try testing.expectEqual(Format.mobi, try detect(gpa, &m, .{}));
+    const k = palm(8, "BOOKMOBI");
+    try testing.expectEqual(Format.azw3, try detect(gpa, &k, .{}));
+    const t = palm(6, "TEXtREAd");
+    try testing.expectEqual(Format.unknown, try detect(gpa, &t, .{}));
+    // A header cut short stays a MOBI by type and creator, not a crash.
+    try testing.expectEqual(Format.mobi, try detect(gpa, k[0..130], .{}));
+    // Record 0 offset beyond the file.
+    var far = palm(8, "BOOKMOBI");
+    mem.writeInt(u32, far[78..82], 0xFFFF_FFFF, .big);
+    try testing.expectEqual(Format.mobi, try detect(gpa, &far, .{}));
+}
+
+test "nothing and noise are unknown" {
+    const gpa = testing.allocator;
+    try testing.expectEqual(Format.unknown, try detect(gpa, "", .{}));
+    try testing.expectEqual(Format.unknown, try detect(gpa, "PK", .{}));
+    try testing.expectEqual(Format.unknown, try detect(gpa, "PK\x03\x04 not really", .{}));
+    try testing.expectEqual(Format.unknown, try detect(gpa, "<html></html>", .{}));
+}
+
+test "zip containers" {
+    const gpa = testing.allocator;
+    const epub = try zip.testArchive(&.{.{ .name = "mimetype", .data = epub_mimetype }});
+    defer gpa.free(epub);
+    try testing.expectEqual(Format.epub, try detect(gpa, epub, .{}));
+
+    const wrong = try zip.testArchive(&.{.{ .name = "mimetype", .data = "application/zip" ++ "xxxxx" }});
+    defer gpa.free(wrong);
+    try testing.expectEqual(Format.zip, try detect(gpa, wrong, .{}));
+
+    const daisy = try zip.testArchive(&.{.{ .name = "ncc.html", .data = "<html/>" }});
+    defer gpa.free(daisy);
+    try testing.expectEqual(Format.daisy_2_02, try detect(gpa, daisy, .{}));
+
+    // Zipped inside one wrapping directory, as real books are; but not deeper.
+    const wrapped = try zip.testArchive(&.{ .{ .name = "book/", .data = "" }, .{ .name = "book/NCC.HTML", .data = "<html/>" } });
+    defer gpa.free(wrapped);
+    try testing.expectEqual(Format.daisy_2_02, try detect(gpa, wrapped, .{}));
+    const deep = try zip.testArchive(&.{.{ .name = "a/b/ncc.html", .data = "<html/>" }});
+    defer gpa.free(deep);
+    try testing.expectEqual(Format.zip, try detect(gpa, deep, .{}));
+
+    const d3 = try zip.testArchive(&.{.{ .name = "book/x.opf", .data = "<package><dc:Format>ANSI/NISO Z39.86-2005</dc:Format></package>" }});
+    defer gpa.free(d3);
+    try testing.expectEqual(Format.daisy_3, try detect(gpa, d3, .{}));
+    const not_d3 = try zip.testArchive(&.{.{ .name = "x.opf", .data = "<package/>" }});
+    defer gpa.free(not_d3);
+    try testing.expectEqual(Format.zip, try detect(gpa, not_d3, .{}));
+
+    const other = try zip.testArchive(&.{.{ .name = "a.txt", .data = "x" }});
+    defer gpa.free(other);
+    try testing.expectEqual(Format.zip, try detect(gpa, other, .{}));
+}

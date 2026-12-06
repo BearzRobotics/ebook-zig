@@ -1,0 +1,7 @@
+tests/corpus/*
+!tests/corpus/README.md
+!tests/corpus/daisy/
+tests/corpus/daisy/*
+!tests/corpus/daisy/SHA256SUMS
+.zig-cache/
+zig-out/

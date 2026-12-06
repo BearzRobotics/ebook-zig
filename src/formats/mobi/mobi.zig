@@ -1,0 +1,581 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! MOBI (Mobipocket) books: headers, EXTH metadata, text records.
+//!
+//! Mobipocket has no published specification. Everything here follows the
+//! community documentation (https://wiki.mobileread.com/wiki/MOBI) and is
+//! checked against real DRM-free files, which is the only ground truth there
+//! is; see docs/standards.md. Offsets below are from the start of record 0.
+//!
+//! Layout used (all integers big-endian):
+//!   0   PalmDOC header (16 bytes): compression u16, text length u32 @4,
+//!       text record count u16 @8, record size u16 @10, encryption u16 @12
+//!   16  "MOBI", header length u32 @20, type @24, text encoding u32 @28
+//!       (1252 or 65001), unique id @32, file version @36, full name offset
+//!       @84, full name length @88, first image record @108, EXTH flags @128
+//!       (bit 6: an EXTH block follows the header), extra record flags @240
+//!   16 + header length: "EXTH", length, count, then {type, length, data}...
+//!
+//! What this module does: parse and validate those, decompress PalmDOC (2) or
+//! HUFF/CDIC (17480) text or return stored text (1), and convert the markup to
+//! XHTML (`markup.zig`). What it does not: index records (NCX, INDX), KF8/AZW3
+//! structures, decoding pictures. Encrypted books are reported, not read.
+
+const std = @import("std");
+const mem = std.mem;
+
+const diagnostics = @import("../../diagnostics.zig");
+const Diagnostic = diagnostics.Diagnostic;
+const Error = diagnostics.Error;
+const Limits = @import("../../limits.zig").Limits;
+const palmdb = @import("palmdb.zig");
+const markup = @import("markup.zig");
+const huffcdic = @import("huffcdic.zig");
+
+pub const Compression = enum(u16) {
+    none = 1,
+    palmdoc = 2,
+    huff_cdic = 17480,
+    _,
+};
+
+pub const Encoding = enum(u32) {
+    cp1252 = 1252,
+    utf8 = 65001,
+    _,
+};
+
+/// One EXTH record. `data` borrows from the file.
+pub const ExthRecord = struct {
+    type: u32,
+    data: []const u8,
+
+    /// Meaning of the common record types (MobileRead wiki; third party).
+    pub fn name(r: ExthRecord) ?[]const u8 {
+        return switch (r.type) {
+            100 => "author",
+            101 => "publisher",
+            103 => "description",
+            104 => "isbn",
+            105 => "subject",
+            106 => "published",
+            108 => "contributor",
+            109 => "rights",
+            112 => "source",
+            113 => "asin",
+            201 => "cover-offset",
+            202 => "thumbnail-offset",
+            503 => "updated-title",
+            524 => "language",
+            else => null,
+        };
+    }
+};
+
+pub const Mobi = struct {
+    gpa: mem.Allocator,
+    limits: Limits,
+    db: palmdb.Database,
+    compression: Compression,
+    /// Declared length of the text once decompressed, in bytes.
+    text_length: u32,
+    /// Text records are records 1 ... `text_record_count`.
+    text_record_count: u16,
+    /// Uncompressed size of one text record (normally 4096).
+    text_record_size: u16,
+    /// PalmDOC header's encryption type: 0 none, 1 and 2 are Mobipocket DRM.
+    encryption: u16,
+    header_length: u32,
+    mobi_type: u32,
+    encoding: Encoding,
+    /// MOBI file version: 6 for classic MOBI, 8 for KF8 (AZW3).
+    version: u32,
+    first_image_record: u32,
+    /// First HUFF record and the number of HUFF + CDIC records (0 if none).
+    huff_first: u32,
+    huff_count: u32,
+    /// 0 when the header is too short to have the field.
+    extra_flags: u32,
+    /// Title from the header's full-name field; borrows from the file.
+    full_name: []const u8,
+    exth: []ExthRecord,
+
+    pub fn open(gpa: mem.Allocator, bytes: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Mobi {
+        var db = try palmdb.Database.open(gpa, bytes, limits, diag);
+        errdefer db.deinit();
+        if (!mem.eql(u8, &db.type, "BOOK") or !mem.eql(u8, &db.creator, "MOBI")) return fail(diag, .mobi_not_palmdb, 60, error.InvalidPublication);
+
+        const r0 = db.record(0);
+        if (r0.len < 16 + 24) return fail(diag, .mobi_truncated, db.offsets[0], error.InvalidPublication);
+        if (!mem.eql(u8, r0[16..20], "MOBI")) return fail(diag, .mobi_header_invalid, db.offsets[0] + 16, error.InvalidPublication);
+        const header_length = be32(r0[20..]);
+        // The header must fit in the record and at least reach the fields read below.
+        if (header_length < 24 or 16 + @as(u64, header_length) > r0.len) return fail(diag, .mobi_header_invalid, db.offsets[0] + 20, error.InvalidPublication);
+
+        const text_length = be32(r0[4..]);
+        const text_record_count = be16(r0[8..]);
+        if (text_length > limits.max_entry_bytes) return fail(diag, .limit_entry_bytes, db.offsets[0] + 4, error.LimitExceeded);
+        if (@as(usize, text_record_count) + 1 > db.recordCount()) return fail(diag, .mobi_header_invalid, db.offsets[0] + 8, error.InvalidPublication);
+
+        const hdr = r0[16..][0..header_length];
+        const full_name = fullName(r0, hdr);
+        const exth = try readExth(gpa, r0, hdr, diag, db.offsets[0]);
+        return .{
+            .gpa = gpa,
+            .limits = limits,
+            .db = db,
+            .compression = @fromBackingInt(@intCast(be16(r0[0..]))),
+            .text_length = text_length,
+            .text_record_count = text_record_count,
+            .text_record_size = be16(r0[10..]),
+            .encryption = be16(r0[12..]),
+            .header_length = header_length,
+            .mobi_type = be32(hdr[8..]),
+            .encoding = @fromBackingInt(@intCast(be32(hdr[12..]))),
+            .version = field(hdr, 20),
+            .first_image_record = field(hdr, 92),
+            .huff_first = field(hdr, 96),
+            .huff_count = field(hdr, 100),
+            .extra_flags = field(hdr, 224),
+            .full_name = full_name,
+            .exth = exth,
+        };
+    }
+
+    pub fn deinit(m: *Mobi) void {
+        m.gpa.free(m.exth);
+        m.db.deinit();
+        m.* = undefined;
+    }
+
+    /// First EXTH record of this type.
+    pub fn exthRecord(m: *const Mobi, t: u32) ?ExthRecord {
+        for (m.exth) |r| if (r.type == t) return r;
+        return null;
+    }
+
+    /// The whole text, decompressed; the caller frees it with `gpa`. It is
+    /// the book's markup (HTML-like) in `encoding`, not yet a document.
+    pub fn text(m: *const Mobi, gpa: mem.Allocator, diag: ?*Diagnostic) Error![]u8 {
+        if (m.encryption != 0) return fail(diag, .mobi_encrypted, m.db.offsets[0] + 12, error.Unsupported);
+        switch (m.compression) {
+            .none, .palmdoc, .huff_cdic => {},
+            else => return fail(diag, .mobi_compression, m.db.offsets[0], error.Unsupported),
+        }
+        var out = try gpa.alloc(u8, m.text_length);
+        errdefer gpa.free(out);
+        var huff: ?huffcdic.Decoder = null;
+        defer if (huff) |*h| h.deinit();
+        if (m.compression == .huff_cdic) huff = try m.huffDecoder(gpa, diag);
+        var n: usize = 0;
+        for (1..@as(usize, m.text_record_count) + 1) |i| {
+            const rec = m.db.record(i);
+            const data = rec[0 .. rec.len - trailingSize(rec, m.extra_flags)];
+            const room = out[n..];
+            switch (m.compression) {
+                .none => {
+                    // Stored records may carry more than the declared record
+                    // size only if the file lies; cap at the room left.
+                    if (data.len > room.len) return fail(diag, .mobi_text_invalid, m.db.offsets[i], error.CorruptEntry);
+                    @memcpy(room[0..data.len], data);
+                    n += data.len;
+                },
+                .palmdoc => n += inflatePalmDoc(data, room) catch return fail(diag, .mobi_text_invalid, m.db.offsets[i], error.CorruptEntry),
+                .huff_cdic => n += huff.?.unpack(data, room) catch return fail(diag, .mobi_text_invalid, m.db.offsets[i], error.CorruptEntry),
+                else => unreachable,
+            }
+        }
+        if (n != out.len) return fail(diag, .mobi_text_invalid, m.db.offsets[0] + 4, error.CorruptEntry);
+        return out;
+    }
+
+    fn huffDecoder(m: *const Mobi, gpa: mem.Allocator, diag: ?*Diagnostic) Error!huffcdic.Decoder {
+        const first: usize = m.huff_first;
+        if (m.huff_count < 2 or first == 0 or first + m.huff_count > m.db.recordCount()) {
+            return fail(diag, .mobi_header_invalid, m.db.offsets[0] + 16 + 96, error.InvalidPublication);
+        }
+        const cdics = try gpa.alloc([]const u8, m.huff_count - 1);
+        defer gpa.free(cdics);
+        for (cdics, 0..) |*c, i| c.* = m.db.record(first + 1 + i);
+        return huffcdic.Decoder.init(gpa, m.db.record(first), cdics) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => fail(diag, .mobi_header_invalid, m.db.offsets[first], error.CorruptEntry),
+        };
+    }
+
+    /// The book as one XHTML document (see `markup`). The caller frees it.
+    pub fn xhtml(m: *const Mobi, gpa: mem.Allocator, diag: ?*Diagnostic) Error!markup.Xhtml {
+        const charset: markup.Charset = switch (m.encoding) {
+            .utf8 => .utf8,
+            .cp1252 => .windows_1252,
+            _ => return fail(diag, .mobi_encoding, m.db.offsets[0] + 28, error.Unsupported),
+        };
+        const t = try m.text(gpa, diag);
+        defer gpa.free(t);
+        return markup.convert(gpa, t, charset, m.limits, diag);
+    }
+
+    /// The picture a `recindex` in the markup (1-based) refers to, or null if
+    /// it is out of range. Not decoded; the bytes are a JPEG, PNG or GIF (or
+    /// something else; the caller sniffs).
+    pub fn image(m: *const Mobi, recindex: u32) ?[]const u8 {
+        if (recindex == 0 or m.first_image_record == 0) return null;
+        const i = @as(u64, m.first_image_record) + recindex - 1;
+        if (i >= m.db.recordCount()) return null;
+        return m.db.record(@intCast(i));
+    }
+};
+
+fn fail(diag: ?*Diagnostic, code: diagnostics.Code, offset: ?u64, err: Error) Error {
+    Diagnostic.report(diag, code, "", offset);
+    return err;
+}
+
+fn be16(b: []const u8) u16 {
+    return mem.readInt(u16, b[0..2], .big);
+}
+
+fn be32(b: []const u8) u32 {
+    return mem.readInt(u32, b[0..4], .big);
+}
+
+/// A u32 at `offset` of the MOBI header (counted from its "MOBI" magic), or 0
+/// when the header is shorter than that.
+fn field(hdr: []const u8, offset: usize) u32 {
+    if (offset + 4 > hdr.len) return 0;
+    return be32(hdr[offset..]);
+}
+
+fn fullName(r0: []const u8, hdr: []const u8) []const u8 {
+    // Offsets 84 and 88 of record 0 are 68 and 72 into the MOBI header.
+    const off = field(hdr, 68);
+    const len = field(hdr, 72);
+    if (off == 0 or @as(u64, off) + len > r0.len) return "";
+    return r0[off..][0..len];
+}
+
+fn readExth(gpa: mem.Allocator, r0: []const u8, hdr: []const u8, diag: ?*Diagnostic, base: u32) Error![]ExthRecord {
+    // Bit 6 of the flags at offset 128 of record 0 (112 into the MOBI header).
+    if (field(hdr, 112) & 0x40 == 0) return gpa.alloc(ExthRecord, 0);
+    const start = 16 + hdr.len;
+    if (start + 12 > r0.len or !mem.eql(u8, r0[start..][0..4], "EXTH")) return fail(diag, .mobi_header_invalid, base + start, error.InvalidPublication);
+    const total = be32(r0[start + 4 ..]);
+    const count = be32(r0[start + 8 ..]);
+    if (total < 12 or start + @as(u64, total) > r0.len) return fail(diag, .mobi_header_invalid, base + start + 4, error.InvalidPublication);
+    // Each record is at least 8 bytes, which bounds the allocation by real data.
+    if (@as(u64, count) * 8 > total - 12) return fail(diag, .mobi_header_invalid, base + start + 8, error.InvalidPublication);
+
+    const list = try gpa.alloc(ExthRecord, count);
+    errdefer gpa.free(list);
+    var pos: usize = start + 12;
+    const end = start + total;
+    for (list) |*rec| {
+        if (pos + 8 > end) return fail(diag, .mobi_header_invalid, base + pos, error.InvalidPublication);
+        const len = be32(r0[pos + 4 ..]);
+        if (len < 8 or pos + @as(u64, len) > end) return fail(diag, .mobi_header_invalid, base + pos, error.InvalidPublication);
+        rec.* = .{ .type = be32(r0[pos..]), .data = r0[pos + 8 .. pos + len] };
+        pos += len;
+    }
+    return list;
+}
+
+/// Bytes at the end of a text record that are not text. `flags` is the MOBI
+/// header's extra-record-data field: bit 0 says the record ends with a count
+/// of overlapping multibyte-character bytes, and each higher set bit says it
+/// ends with one more entry whose size is a variable-length integer read
+/// backwards from the end.
+fn trailingSize(rec: []const u8, flags: u32) usize {
+    var size: usize = 0;
+    var f = flags >> 1;
+    while (f != 0) : (f >>= 1) {
+        if (f & 1 == 0) continue;
+        size += backwardVarint(rec[0 .. rec.len - @min(size, rec.len)]);
+    }
+    if (flags & 1 != 0 and size < rec.len) size += (rec[rec.len - size - 1] & 3) + 1;
+    return @min(size, rec.len);
+}
+
+/// The size stored in the last bytes of `data`: 7 bits per byte, last byte
+/// first, ending at a byte with the high bit set; at most 4 bytes.
+fn backwardVarint(data: []const u8) usize {
+    var result: usize = 0;
+    var shift: u5 = 0;
+    var i = data.len;
+    while (i > 0) {
+        i -= 1;
+        const b = data[i];
+        result |= @as(usize, b & 0x7f) << shift;
+        shift += 7;
+        if (b & 0x80 != 0 or shift >= 28) break;
+    }
+    return result;
+}
+
+const Inflate = error{Invalid};
+
+/// PalmDOC LZ77 decompression of one record into `out`; returns bytes written.
+/// Fails if the data would overrun `out` or refers before its start.
+fn inflatePalmDoc(in: []const u8, out: []u8) Inflate!usize {
+    var i: usize = 0;
+    var o: usize = 0;
+    while (i < in.len) {
+        const c = in[i];
+        i += 1;
+        switch (c) {
+            0x00, 0x09...0x7f => {
+                if (o >= out.len) return error.Invalid;
+                out[o] = c;
+                o += 1;
+            },
+            0x01...0x08 => {
+                // Next `c` bytes are literal. A truncated run is kept, as
+                // readers in the wild do, but never read past the record.
+                const n = @min(c, in.len - i);
+                if (o + n > out.len) return error.Invalid;
+                @memcpy(out[o..][0..n], in[i..][0..n]);
+                o += n;
+                i += n;
+            },
+            0x80...0xbf => {
+                if (i >= in.len) return error.Invalid;
+                const pair = (@as(u16, c) << 8 | in[i]) & 0x3fff;
+                i += 1;
+                const dist: usize = pair >> 3;
+                const len: usize = (pair & 7) + 3;
+                if (dist == 0 or dist > o or o + len > out.len) return error.Invalid;
+                // Byte by byte: the source may overlap what is being written.
+                for (0..len) |k| out[o + k] = out[o + k - dist];
+                o += len;
+            },
+            0xc0...0xff => {
+                if (o + 2 > out.len) return error.Invalid;
+                out[o] = ' ';
+                out[o + 1] = c ^ 0x80;
+                o += 2;
+            },
+        }
+    }
+    return o;
+}
+
+// ---------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+const TestBook = struct {
+    compression: u16 = 2,
+    encoding: u32 = 65001,
+    encryption: u16 = 0,
+    version: u32 = 6,
+    extra_flags: u32 = 0,
+    text_length: ?u32 = null,
+    exth: bool = false,
+    name: []const u8 = "A Book",
+    huff_first: u32 = 0,
+    huff_count: u32 = 0,
+};
+
+/// Builds record 0 (PalmDOC header, MOBI header, EXTH, full name).
+fn record0(a: mem.Allocator, b: TestBook, text_records: u16, declared: u32) ![]u8 {
+    var r: std.ArrayList(u8) = .empty;
+    errdefer r.deinit(a);
+    const header_len: u32 = 232;
+    try r.appendNTimes(a, 0, 16 + header_len);
+    mem.writeInt(u16, r.items[0..2], b.compression, .big);
+    mem.writeInt(u32, r.items[4..8], b.text_length orelse declared, .big);
+    mem.writeInt(u16, r.items[8..10], text_records, .big);
+    mem.writeInt(u16, r.items[10..12], 4096, .big);
+    mem.writeInt(u16, r.items[12..14], b.encryption, .big);
+    @memcpy(r.items[16..20], "MOBI");
+    mem.writeInt(u32, r.items[20..24], header_len, .big);
+    mem.writeInt(u32, r.items[24..28], 2, .big);
+    mem.writeInt(u32, r.items[28..32], b.encoding, .big);
+    mem.writeInt(u32, r.items[36..40], b.version, .big);
+    mem.writeInt(u32, r.items[108..112], 7, .big);
+    mem.writeInt(u32, r.items[112..116], b.huff_first, .big);
+    mem.writeInt(u32, r.items[116..120], b.huff_count, .big);
+    mem.writeInt(u32, r.items[128..132], if (b.exth) 0x40 else 0, .big);
+    mem.writeInt(u32, r.items[240..244], b.extra_flags, .big);
+    if (b.exth) {
+        const body = [_]u8{ 0, 0, 0, 100, 0, 0, 0, 11, 'J', 'a', 'n' } ++ [_]u8{ 0, 0, 0, 0xc9, 0, 0, 0, 12, 0, 0, 0, 5 };
+        try r.appendSlice(a, "EXTH");
+        var h: [8]u8 = undefined;
+        mem.writeInt(u32, h[0..4], 12 + body.len, .big);
+        mem.writeInt(u32, h[4..8], 2, .big);
+        try r.appendSlice(a, &h);
+        try r.appendSlice(a, &body);
+    }
+    const name_off: u32 = @intCast(r.items.len);
+    try r.appendSlice(a, b.name);
+    mem.writeInt(u32, r.items[84..88], name_off, .big);
+    mem.writeInt(u32, r.items[88..92], @intCast(b.name.len), .big);
+    return r.toOwnedSlice(a);
+}
+
+fn testBook(b: TestBook, text: []const []const u8, plain_len: u32) ![]u8 {
+    const r0 = try record0(testing.allocator, b, @intCast(text.len), plain_len);
+    defer testing.allocator.free(r0);
+    var recs: std.ArrayList([]const u8) = .empty;
+    defer recs.deinit(testing.allocator);
+    try recs.append(testing.allocator, r0);
+    try recs.appendSlice(testing.allocator, text);
+    return palmdb.testDatabase(testing.allocator, "BOOKMOBI", recs.items);
+}
+
+test "stored text, header fields, EXTH and full name" {
+    const file = try testBook(.{ .compression = 1, .exth = true }, &.{ "Hello, ", "world" }, 12);
+    defer testing.allocator.free(file);
+    var m = try Mobi.open(testing.allocator, file, .{}, null);
+    defer m.deinit();
+    try testing.expectEqual(Compression.none, m.compression);
+    try testing.expectEqual(Encoding.utf8, m.encoding);
+    try testing.expectEqual(@as(u32, 6), m.version);
+    try testing.expectEqual(@as(u32, 7), m.first_image_record);
+    try testing.expectEqualStrings("A Book", m.full_name);
+    try testing.expectEqual(@as(usize, 2), m.exth.len);
+    try testing.expectEqualStrings("Jan", m.exthRecord(100).?.data);
+    try testing.expectEqualStrings("author", m.exthRecord(100).?.name().?);
+    try testing.expectEqual(@as(usize, 4), m.exthRecord(201).?.data.len);
+    const t = try m.text(testing.allocator, null);
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings("Hello, world", t);
+}
+
+test "xhtml conversion and images" {
+    const html = "<html><body><p>Caf\xc3\xa9<img recindex=1></body></html>";
+    const a = html[0..20];
+    const b = html[20..];
+    const file = try testBook(.{ .compression = 1 }, &.{ a, b }, html.len);
+    defer testing.allocator.free(file);
+    var m = try Mobi.open(testing.allocator, file, .{}, null);
+    defer m.deinit();
+    var x = try m.xhtml(testing.allocator, null);
+    defer x.deinit();
+    try testing.expect(mem.indexOf(u8, x.bytes, "<p>Caf\u{e9}<img src=\"images/1\" alt=\"\"/></p>") != null);
+    try testing.expectEqual(@as(u32, 1), x.max_image_index);
+    try testing.expect(m.image(0) == null);
+    try testing.expect(m.image(999) == null);
+}
+
+test "PalmDOC compression: literals, runs, back references, space pairs" {
+    // "abcabc " "x": a b c, then copy 3 from 3 back (0x80 0x18), then 0xE1 = ' ' + 'a',
+    // then the 2-byte literal run 0x02 'h' 'i'.
+    const rec = [_]u8{ 'a', 'b', 'c', 0x80, 0x18, 0xe1, 0x02, 'h', 'i' };
+    var out: [32]u8 = undefined;
+    const n = try inflatePalmDoc(&rec, &out);
+    try testing.expectEqualStrings("abcabc ahi", out[0..n]);
+    // Overlapping copy: "a", then copy 5 bytes from 1 back.
+    const run = [_]u8{ 'a', 0x80, 0x0a };
+    const n2 = try inflatePalmDoc(&run, &out);
+    try testing.expectEqualStrings("aaaaaa", out[0..n2]);
+
+    const file = try testBook(.{}, &.{&rec}, 10);
+    defer testing.allocator.free(file);
+    var m = try Mobi.open(testing.allocator, file, .{}, null);
+    defer m.deinit();
+    const t = try m.text(testing.allocator, null);
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings("abcabc ahi", t);
+}
+
+test "PalmDOC rejects bad data without overrunning" {
+    var out: [8]u8 = undefined;
+    try testing.expectError(error.Invalid, inflatePalmDoc(&.{0x80}, &out)); // pair cut short
+    try testing.expectError(error.Invalid, inflatePalmDoc(&.{ 'a', 0x80, 0x10 }, &out)); // reaches before the start
+    try testing.expectError(error.Invalid, inflatePalmDoc(&.{ 0x80, 0x08 }, &out)); // nothing written yet
+    try testing.expectError(error.Invalid, inflatePalmDoc("0123456789", &out)); // too long
+    try testing.expectError(error.Invalid, inflatePalmDoc(&.{ 0xc1, 0xc1, 0xc1, 0xc1, 0xc1 }, &out));
+    try testing.expectEqual(@as(usize, 2), try inflatePalmDoc(&.{ 0x05, 'a', 'b' }, &out)); // short literal run kept
+}
+
+test "trailing entries are stripped from text records" {
+    // flags bit 0 (overlap count) and bit 1 (one varint entry).
+    // Bit 1: one entry; its size, 3, is the varint in the last byte (0x83: high bit ends it).
+    const rec = [_]u8{ 'h', 'i', 'Z', 0x00, 0x83 };
+    try testing.expectEqual(@as(usize, 3), trailingSize(&rec, 0b10));
+    const rec2 = [_]u8{ 'h', 'i', 0x00 };
+    // Bit 0: the byte before the end says how many overlap bytes there are: (0 & 3) + 1.
+    try testing.expectEqual(@as(usize, 1), trailingSize(&rec2, 0b1));
+    try testing.expectEqual(@as(usize, 0), trailingSize(&rec2, 0));
+    try testing.expectEqual(@as(usize, 0), trailingSize("", 0xffff));
+    // More flags set than data cannot underflow.
+    try testing.expect(trailingSize(&[_]u8{ 0x81, 0x81 }, 0xffff) <= 2);
+}
+
+test "HUFF/CDIC text, end to end" {
+    const gpa = testing.allocator;
+    const hc = huffcdic;
+    const huff = try hc.testHuff(gpa);
+    defer gpa.free(huff);
+    const cdic = try hc.testCdic(gpa, &.{ .{ "ab", true }, .{ "cd", true }, .{ "e", true }, .{ "!", true }, .{ "x", true }, .{ "yz", true } });
+    defer gpa.free(cdic);
+    var bw: hc.BitWriter = .{};
+    defer bw.list.deinit(gpa);
+    try bw.put(gpa, 257 - 4, 8); // x
+    try bw.put(gpa, 0x1FF - 0, 9); // ab
+    try bw.put(gpa, 257 - 5, 8); // yz
+    const r0 = try record0(gpa, .{ .compression = 17480, .huff_first = 2, .huff_count = 2 }, 1, 5);
+    defer gpa.free(r0);
+    const file = try palmdb.testDatabase(gpa, "BOOKMOBI", &.{ r0, bw.list.items, huff, cdic });
+    defer gpa.free(file);
+    var m = try Mobi.open(gpa, file, .{}, null);
+    defer m.deinit();
+    const t = try m.text(gpa, null);
+    defer gpa.free(t);
+    try testing.expectEqualStrings("xabyz", t);
+
+    // Tables that are not there.
+    const bad = try testBook(.{ .compression = 17480 }, &.{"x"}, 1);
+    defer gpa.free(bad);
+    var m2 = try Mobi.open(gpa, bad, .{}, null);
+    defer m2.deinit();
+    try testing.expectError(error.InvalidPublication, m2.text(gpa, null));
+}
+
+test "unsupported and damaged books" {
+    var d: Diagnostic = .{};
+    const huff = try testBook(.{ .compression = 99 }, &.{"x"}, 1);
+    defer testing.allocator.free(huff);
+    var m = try Mobi.open(testing.allocator, huff, .{}, null);
+    try testing.expectError(error.Unsupported, m.text(testing.allocator, &d));
+    try testing.expectEqual(diagnostics.Code.mobi_compression, d.code.?);
+    m.deinit();
+
+    const drm = try testBook(.{ .encryption = 2, .compression = 1 }, &.{"x"}, 1);
+    defer testing.allocator.free(drm);
+    m = try Mobi.open(testing.allocator, drm, .{}, null);
+    try testing.expectError(error.Unsupported, m.text(testing.allocator, &d));
+    try testing.expectEqual(diagnostics.Code.mobi_encrypted, d.code.?);
+    m.deinit();
+
+    const short = try testBook(.{ .compression = 1, .text_length = 99 }, &.{"abc"}, 3);
+    defer testing.allocator.free(short);
+    m = try Mobi.open(testing.allocator, short, .{}, null);
+    try testing.expectError(error.CorruptEntry, m.text(testing.allocator, &d));
+    try testing.expectEqual(diagnostics.Code.mobi_text_invalid, d.code.?);
+    m.deinit();
+
+    const huge = try testBook(.{ .compression = 1, .text_length = 0xFFFF_FFFF }, &.{"abc"}, 3);
+    defer testing.allocator.free(huge);
+    try testing.expectError(error.LimitExceeded, Mobi.open(testing.allocator, huge, .{}, &d));
+
+    const not_mobi = try palmdb.testDatabase(testing.allocator, "TEXtREAd", &.{"x"});
+    defer testing.allocator.free(not_mobi);
+    try testing.expectError(error.InvalidPublication, Mobi.open(testing.allocator, not_mobi, .{}, &d));
+    try testing.expectEqual(diagnostics.Code.mobi_not_palmdb, d.code.?);
+}
+
+test "fuzz: random corruption never crashes" {
+    const good = try testBook(.{ .exth = true }, &.{ &[_]u8{ 'a', 'b', 'c', 0x80, 0x18, 0xe1, 0x02, 'h', 'i' }, "xyz" }, 13);
+    defer testing.allocator.free(good);
+    const work = try testing.allocator.dupe(u8, good);
+    defer testing.allocator.free(work);
+    var prng = std.Random.DefaultPrng.init(0xB00C);
+    const rnd = prng.random();
+    for (0..4000) |_| {
+        @memcpy(work, good);
+        for (0..1 + rnd.uintLessThan(usize, 5)) |_| work[rnd.uintLessThan(usize, work.len)] = rnd.int(u8);
+        var m = Mobi.open(testing.allocator, work, .{}, null) catch continue;
+        defer m.deinit();
+        if (m.text(testing.allocator, null)) |t| testing.allocator.free(t) else |_| {}
+    }
+}

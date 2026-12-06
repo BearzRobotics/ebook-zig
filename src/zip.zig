@@ -1,0 +1,713 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! A bounded, read-only ZIP reader for publication containers (EPUB's Open
+//! Container Format, zipped DAISY books).
+//!
+//! References:
+//! - PKWARE APPNOTE.TXT 6.3.10, §4.3.7 (local file header), §4.3.12 (central
+//!   directory header), §4.3.16 (end of central directory record).
+//! - RFC 1951 (DEFLATE), decoded by `std.compress.flate`.
+//!
+//! Design (decision 0002):
+//! - The whole file is in memory; the `Archive` borrows it.
+//! - The central directory is the only source of truth. Local headers are read
+//!   only to find the data and must agree with it, so a file cannot show one
+//!   set of entries to one reader and another set to a second.
+//! - Everything an entry header declares is checked against `Limits` before
+//!   any allocation; the inflated output must be exactly the declared size and
+//!   match the CRC-32.
+//! - Not supported, and reported as such rather than guessed at: ZIP64,
+//!   multi-disk archives, ZIP-level encryption, compression methods other than
+//!   stored and deflate.
+
+const std = @import("std");
+const Io = std.Io;
+const flate = std.compress.flate;
+const mem = std.mem;
+
+const diagnostics = @import("diagnostics.zig");
+const Diagnostic = diagnostics.Diagnostic;
+const Error = diagnostics.Error;
+const Limits = @import("limits.zig").Limits;
+
+const eocd_sig = "PK\x05\x06";
+const eocd_len = 22;
+const zip64_locator_sig = "PK\x06\x07";
+const cdh_sig = "PK\x01\x02";
+const cdh_len = 46;
+const lfh_sig = "PK\x03\x04";
+const lfh_len = 30;
+
+/// Why an entry name is not safe to treat as a path inside the publication.
+pub const NameProblem = enum {
+    empty,
+    /// Starts with `/` or `\`, or with a drive letter such as `C:`.
+    absolute,
+    /// Has a `..` component.
+    parent_traversal,
+    /// Contains a backslash, which some tools treat as a separator and others
+    /// as an ordinary character, so the name means different things to each.
+    backslash,
+    /// Contains a NUL or other control character.
+    control_character,
+    invalid_utf8,
+};
+
+pub const Method = enum(u16) { stored = 0, deflate = 8, _ };
+
+/// One central-directory entry. `name` borrows from the archive's bytes.
+pub const Entry = struct {
+    name: []const u8,
+    method: Method,
+    crc32: u32,
+    compressed_size: u32,
+    uncompressed_size: u32,
+    local_header_offset: u32,
+    /// General-purpose flag bit 0.
+    encrypted: bool,
+    /// Null when the name is usable as a relative path. An entry with a
+    /// problem is listed but `Archive.read` refuses it.
+    name_problem: ?NameProblem,
+
+    pub fn isDirectory(e: Entry) bool {
+        return e.name.len != 0 and e.name[e.name.len - 1] == '/';
+    }
+};
+
+pub const Archive = struct {
+    gpa: mem.Allocator,
+    bytes: []const u8,
+    limits: Limits,
+    /// In central-directory order.
+    entries: []Entry,
+    index: std.StringHashMapUnmanaged(u32),
+    inflated_total: u64 = 0,
+    /// Built on the first `findIgnoreCase` miss; see there.
+    fold_index: ?std.StringHashMapUnmanaged(?u32) = null,
+    fold_keys: std.ArrayList([]u8) = .empty,
+    /// Bytes after the end-of-central-directory record and its comment. Zero
+    /// in a well-formed archive; kept so a validator can report it.
+    trailing_bytes: u64 = 0,
+
+    /// Reads the central directory of `bytes`, which must outlive the archive.
+    pub fn open(gpa: mem.Allocator, bytes: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Archive {
+        if (bytes.len > limits.max_archive_bytes) return fail(diag, .limit_archive_bytes, "", null, error.LimitExceeded);
+
+        const eocd_pos = findEocd(bytes) orelse return fail(diag, .zip_not_an_archive, "", null, error.InvalidArchive);
+        const eocd = bytes[eocd_pos..][0..eocd_len];
+        const disk = rd16(eocd[4..]);
+        const cd_disk = rd16(eocd[6..]);
+        const entries_here = rd16(eocd[8..]);
+        const entries_total = rd16(eocd[10..]);
+        const cd_size = rd32(eocd[12..]);
+        const cd_offset = rd32(eocd[16..]);
+
+        // PKWARE §4.3.15/16: a ZIP64 archive says so with a locator just before
+        // the record, or with all-ones in a field that cannot hold the value.
+        const has_locator = eocd_pos >= 20 and mem.eql(u8, bytes[eocd_pos - 20 ..][0..4], zip64_locator_sig);
+        if (has_locator or entries_total == 0xFFFF or cd_size == 0xFFFF_FFFF or cd_offset == 0xFFFF_FFFF)
+            return fail(diag, .zip_zip64, "", eocd_pos, error.Unsupported);
+        if (disk != 0 or cd_disk != 0 or entries_here != entries_total)
+            return fail(diag, .zip_multi_disk, "", eocd_pos, error.Unsupported);
+
+        if (entries_total > limits.max_archive_entries) return fail(diag, .limit_archive_entries, "", eocd_pos, error.LimitExceeded);
+        // The directory must fit before the record that ends it.
+        if (@as(u64, cd_offset) + cd_size > eocd_pos) return fail(diag, .zip_truncated, "", cd_offset, error.InvalidArchive);
+        // Each header takes at least cdh_len bytes, so this bounds the
+        // allocation by the file's real size, not by a claimed count.
+        if (@as(u64, entries_total) * cdh_len > cd_size) return fail(diag, .zip_corrupt, "", cd_offset, error.InvalidArchive);
+
+        const entries = try gpa.alloc(Entry, entries_total);
+        errdefer gpa.free(entries);
+        var index: std.StringHashMapUnmanaged(u32) = .empty;
+        errdefer index.deinit(gpa);
+        try index.ensureTotalCapacity(gpa, entries_total);
+
+        const cd = bytes[cd_offset..][0..cd_size];
+        var pos: usize = 0;
+        for (entries, 0..) |*entry, i| {
+            const at = cd_offset + pos;
+            if (cd.len - pos < cdh_len) return fail(diag, .zip_truncated, "", at, error.InvalidArchive);
+            const h = cd[pos..];
+            if (!mem.eql(u8, h[0..4], cdh_sig)) return fail(diag, .zip_corrupt, "", at, error.InvalidArchive);
+            const flags = rd16(h[8..]);
+            const method = rd16(h[10..]);
+            const csize = rd32(h[20..]);
+            const usize_ = rd32(h[24..]);
+            const name_len = rd16(h[28..]);
+            const extra_len = rd16(h[30..]);
+            const comment_len = rd16(h[32..]);
+            const entry_disk = rd16(h[34..]);
+            const lfh_off = rd32(h[42..]);
+
+            if (name_len > limits.max_name_bytes) return fail(diag, .limit_name_bytes, "", at, error.LimitExceeded);
+            const total = @as(usize, cdh_len) + name_len + extra_len + comment_len;
+            if (cd.len - pos < total) return fail(diag, .zip_truncated, "", at, error.InvalidArchive);
+            if (csize == 0xFFFF_FFFF or usize_ == 0xFFFF_FFFF or lfh_off == 0xFFFF_FFFF)
+                return fail(diag, .zip_zip64, "", at, error.Unsupported);
+            if (entry_disk != 0) return fail(diag, .zip_multi_disk, "", at, error.Unsupported);
+
+            const name = h[cdh_len..][0..name_len];
+            entry.* = .{
+                .name = name,
+                .method = @fromBackingInt(@intCast(method)),
+                .crc32 = rd32(h[16..]),
+                .compressed_size = csize,
+                .uncompressed_size = usize_,
+                .local_header_offset = lfh_off,
+                .encrypted = flags & 1 != 0,
+                .name_problem = checkName(name),
+            };
+            const slot = index.getOrPutAssumeCapacity(name);
+            if (slot.found_existing) return fail(diag, .zip_duplicate_entry, name, at, error.InvalidArchive);
+            slot.value_ptr.* = @intCast(i);
+            pos += total;
+        }
+        return .{
+            .gpa = gpa,
+            .bytes = bytes,
+            .limits = limits,
+            .entries = entries,
+            .index = index,
+            .trailing_bytes = bytes.len - (eocd_pos + eocd_len + rd16(eocd[20..])),
+        };
+    }
+
+    pub fn deinit(a: *Archive) void {
+        if (a.fold_index) |*f| f.deinit(a.gpa);
+        for (a.fold_keys.items) |k| a.gpa.free(k);
+        a.fold_keys.deinit(a.gpa);
+        a.index.deinit(a.gpa);
+        a.gpa.free(a.entries);
+        a.* = undefined;
+    }
+
+    /// Looks an entry up by its exact, case-sensitive name. Entries with a
+    /// `name_problem` are found too; `read` is what refuses them.
+    pub fn find(a: *const Archive, name: []const u8) ?*const Entry {
+        const i = a.index.get(name) orelse return null;
+        return &a.entries[i];
+    }
+
+    /// Like `find`, but if there is no exact match, a name that differs only in
+    /// ASCII case. Books written on case-insensitive file systems refer to files
+    /// that way, and real ones do. The fallback answers only when exactly one
+    /// entry matches; two names differing only in case are ambiguous and give
+    /// null. The folded index is built once, on the first miss.
+    pub fn findIgnoreCase(a: *Archive, name: []const u8) mem.Allocator.Error!?*const Entry {
+        if (a.find(name)) |e| return e;
+        if (a.fold_index == null) {
+            var map: std.StringHashMapUnmanaged(?u32) = .empty;
+            errdefer map.deinit(a.gpa);
+            try map.ensureTotalCapacity(a.gpa, @intCast(a.entries.len));
+            for (a.entries, 0..) |e, i| {
+                const key = try a.gpa.alloc(u8, e.name.len);
+                _ = std.ascii.lowerString(key, e.name);
+                a.fold_keys.append(a.gpa, key) catch |err| {
+                    a.gpa.free(key);
+                    return err;
+                };
+                const slot = map.getOrPutAssumeCapacity(key);
+                slot.value_ptr.* = if (slot.found_existing) null else @intCast(i);
+            }
+            a.fold_index = map;
+        }
+        var buf: [512]u8 = undefined;
+        if (name.len > buf.len) return null;
+        const key = std.ascii.lowerString(buf[0..name.len], name);
+        const i = (a.fold_index.?.get(key) orelse return null) orelse return null;
+        return &a.entries[i];
+    }
+
+    /// Returns the entry's uncompressed bytes; the caller frees them with `gpa`.
+    pub fn read(a: *Archive, gpa: mem.Allocator, entry: *const Entry, diag: ?*Diagnostic) Error![]u8 {
+        const name = entry.name;
+        if (entry.name_problem != null) return fail(diag, .zip_unsafe_path, name, null, error.UnsafePath);
+        if (entry.encrypted) return fail(diag, .zip_encrypted, name, null, error.Unsupported);
+        switch (entry.method) {
+            .stored, .deflate => {},
+            _ => return fail(diag, .zip_compression_method, name, null, error.Unsupported),
+        }
+        if (entry.uncompressed_size > a.limits.max_entry_bytes) return fail(diag, .limit_entry_bytes, name, null, error.LimitExceeded);
+        if (a.limits.max_inflated_bytes - @min(a.inflated_total, a.limits.max_inflated_bytes) < entry.uncompressed_size)
+            return fail(diag, .limit_inflated_bytes, name, null, error.LimitExceeded);
+
+        const data = try a.entryData(entry, diag);
+        if (entry.method == .stored and data.len != entry.uncompressed_size)
+            return fail(diag, .zip_size_mismatch, name, entry.local_header_offset, error.CorruptEntry);
+
+        const out = try gpa.alloc(u8, entry.uncompressed_size);
+        errdefer gpa.free(out);
+        switch (entry.method) {
+            .stored => @memcpy(out, data),
+            .deflate => try inflateExact(data, out, name, diag),
+            _ => unreachable,
+        }
+        if (std.hash.Crc32.hash(out) != entry.crc32)
+            return fail(diag, .zip_checksum_mismatch, name, entry.local_header_offset, error.CorruptEntry);
+        a.inflated_total += out.len;
+        return out;
+    }
+
+    /// Convenience: `find` then `read`.
+    pub fn readByName(a: *Archive, gpa: mem.Allocator, name: []const u8, diag: ?*Diagnostic) Error![]u8 {
+        const entry = a.find(name) orelse return fail(diag, .zip_entry_not_found, name, null, error.EntryNotFound);
+        return a.read(gpa, entry, diag);
+    }
+
+    /// The entry's compressed bytes, located through its local header (§4.3.7).
+    fn entryData(a: *const Archive, entry: *const Entry, diag: ?*Diagnostic) Error![]const u8 {
+        const off: u64 = entry.local_header_offset;
+        if (off + lfh_len > a.bytes.len) return fail(diag, .zip_truncated, entry.name, off, error.InvalidArchive);
+        const h = a.bytes[@intCast(off)..];
+        if (!mem.eql(u8, h[0..4], lfh_sig)) return fail(diag, .zip_corrupt, entry.name, off, error.InvalidArchive);
+        const start = off + lfh_len + rd16(h[26..]) + rd16(h[28..]);
+        if (start + entry.compressed_size > a.bytes.len) return fail(diag, .zip_truncated, entry.name, off, error.InvalidArchive);
+        return a.bytes[@intCast(start)..][0..entry.compressed_size];
+    }
+};
+
+/// Inflates a raw DEFLATE stream into exactly `out`; any shorter or longer
+/// stream is a size mismatch.
+fn inflateExact(compressed: []const u8, out: []u8, name: []const u8, diag: ?*Diagnostic) Error!void {
+    var in: Io.Reader = .fixed(compressed);
+    // The decoder needs a history window; a reader without one is only for streaming into a writer.
+    var window: [flate.max_window_len]u8 = undefined;
+    var dec: flate.Decompress = .init(&in, .raw, &window);
+    dec.reader.readSliceAll(out) catch |err| switch (err) {
+        // The stream ended before the declared size.
+        error.EndOfStream => return fail(diag, .zip_size_mismatch, name, null, error.CorruptEntry),
+        error.ReadFailed => return fail(diag, .zip_corrupt, name, null, error.CorruptEntry),
+    };
+    var extra: [1]u8 = undefined;
+    const more = dec.reader.readSliceShort(&extra) catch return fail(diag, .zip_corrupt, name, null, error.CorruptEntry);
+    if (more != 0) return fail(diag, .zip_size_mismatch, name, null, error.CorruptEntry);
+}
+
+/// Finds the end-of-central-directory record (§4.3.16). A record whose comment
+/// ends exactly at the end of the file wins, searching from the end, so a
+/// record-like byte string inside the comment is not trusted. If none fits
+/// exactly, the last record whose comment ends inside the file is used: some
+/// producers append stray bytes after the archive and real books carry them.
+fn findEocd(bytes: []const u8) ?usize {
+    if (bytes.len < eocd_len) return null;
+    const highest = bytes.len - eocd_len;
+    const lowest = bytes.len - @min(bytes.len, eocd_len + 0xFFFF);
+    var loose: ?usize = null;
+    var pos = highest;
+    while (true) {
+        if (mem.eql(u8, bytes[pos..][0..4], eocd_sig)) {
+            const end = pos + eocd_len + rd16(bytes[pos + 20 ..]);
+            if (end == bytes.len) return pos;
+            if (end < bytes.len and loose == null) loose = pos;
+        }
+        if (pos == lowest) return loose;
+        pos -= 1;
+    }
+}
+
+/// Classifies a name as a relative path inside the publication.
+pub fn checkName(name: []const u8) ?NameProblem {
+    if (name.len == 0) return .empty;
+    if (!std.unicode.utf8ValidateSlice(name)) return .invalid_utf8;
+    for (name) |c| {
+        if (c < 0x20 or c == 0x7f) return .control_character;
+        if (c == '\\') return .backslash;
+    }
+    if (name[0] == '/' or (name.len >= 2 and name[1] == ':')) return .absolute;
+    var parts = mem.splitScalar(u8, name, '/');
+    while (parts.next()) |part| if (mem.eql(u8, part, "..")) return .parent_traversal;
+    return null;
+}
+
+fn fail(diag: ?*Diagnostic, code: diagnostics.Code, resource: []const u8, offset: ?u64, err: Error) Error {
+    Diagnostic.report(diag, code, resource, offset);
+    return err;
+}
+
+fn rd16(b: []const u8) u16 {
+    return mem.readInt(u16, b[0..2], .little);
+}
+
+fn rd32(b: []const u8) u32 {
+    return mem.readInt(u32, b[0..4], .little);
+}
+
+// ---------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+/// Builds a ZIP in memory for tests. Entries are written as given: the caller
+/// supplies the compressed bytes and may declare wrong sizes to test the reader.
+pub const TestZip = struct {
+    out: std.ArrayList(u8) = .empty,
+    central: std.ArrayList(u8) = .empty,
+    count: u16 = 0,
+
+    pub const Spec = struct {
+        name: []const u8,
+        data: []const u8, // as stored in the file
+        method: u16 = 0,
+        usize_: ?u32 = null, // declared; defaults to data.len
+        crc: ?u32 = null, // declared; defaults to the CRC of `plain`
+        plain: ?[]const u8 = null, // what it inflates to; defaults to data
+        flags: u16 = 0,
+    };
+
+    fn add(z: *TestZip, s: Spec) !void {
+        const gpa = testing.allocator;
+        const plain = s.plain orelse s.data;
+        const crc = s.crc orelse std.hash.Crc32.hash(plain);
+        const usize_ = s.usize_ orelse @as(u32, @intCast(plain.len));
+        const off: u32 = @intCast(z.out.items.len);
+        try z.out.appendSlice(gpa, lfh_sig);
+        try z.put(gpa, &z.out, u16, 20);
+        try z.put(gpa, &z.out, u16, s.flags);
+        try z.put(gpa, &z.out, u16, s.method);
+        try z.put(gpa, &z.out, u32, 0); // time, date
+        try z.put(gpa, &z.out, u32, crc);
+        try z.put(gpa, &z.out, u32, @intCast(s.data.len));
+        try z.put(gpa, &z.out, u32, usize_);
+        try z.put(gpa, &z.out, u16, @intCast(s.name.len));
+        try z.put(gpa, &z.out, u16, 0);
+        try z.out.appendSlice(gpa, s.name);
+        try z.out.appendSlice(gpa, s.data);
+
+        try z.central.appendSlice(gpa, cdh_sig);
+        try z.put(gpa, &z.central, u16, 20);
+        try z.put(gpa, &z.central, u16, 20);
+        try z.put(gpa, &z.central, u16, s.flags);
+        try z.put(gpa, &z.central, u16, s.method);
+        try z.put(gpa, &z.central, u32, 0);
+        try z.put(gpa, &z.central, u32, crc);
+        try z.put(gpa, &z.central, u32, @intCast(s.data.len));
+        try z.put(gpa, &z.central, u32, usize_);
+        try z.put(gpa, &z.central, u16, @intCast(s.name.len));
+        try z.put(gpa, &z.central, u16, 0); // extra
+        try z.put(gpa, &z.central, u16, 0); // comment
+        try z.put(gpa, &z.central, u16, 0); // disk
+        try z.put(gpa, &z.central, u16, 0); // internal attributes
+        try z.put(gpa, &z.central, u32, 0); // external attributes
+        try z.put(gpa, &z.central, u32, off);
+        try z.central.appendSlice(gpa, s.name);
+        z.count += 1;
+    }
+
+    fn finish(z: *TestZip) ![]u8 {
+        const gpa = testing.allocator;
+        const cd_off: u32 = @intCast(z.out.items.len);
+        try z.out.appendSlice(gpa, z.central.items);
+        try z.out.appendSlice(gpa, eocd_sig);
+        try z.put(gpa, &z.out, u16, 0);
+        try z.put(gpa, &z.out, u16, 0);
+        try z.put(gpa, &z.out, u16, z.count);
+        try z.put(gpa, &z.out, u16, z.count);
+        try z.put(gpa, &z.out, u32, @intCast(z.central.items.len));
+        try z.put(gpa, &z.out, u32, cd_off);
+        try z.put(gpa, &z.out, u16, 0);
+        return z.out.toOwnedSlice(gpa);
+    }
+
+    fn put(_: *TestZip, gpa: mem.Allocator, list: *std.ArrayList(u8), comptime T: type, v: T) !void {
+        var b: [@sizeOf(T)]u8 = undefined;
+        mem.writeInt(T, &b, v, .little);
+        try list.appendSlice(gpa, &b);
+    }
+
+    fn deinit(z: *TestZip) void {
+        z.out.deinit(testing.allocator);
+        z.central.deinit(testing.allocator);
+    }
+};
+
+/// Builds a ZIP in memory; the caller frees the result with `std.testing.allocator`. For tests of
+/// code that sits on top of this reader.
+pub fn testArchive(specs: []const TestZip.Spec) ![]u8 {
+    var z: TestZip = .{};
+    defer z.deinit();
+    for (specs) |s| try z.add(s);
+    return z.finish();
+}
+
+/// Raw DEFLATE of "a" (fixed Huffman block).
+const deflate_a = [_]u8{ 0x4b, 0x04, 0x00 };
+
+test "stored and deflated entries" {
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "mimetype", .data = "application/epub+zip" });
+    try z.add(.{ .name = "a.txt", .data = &deflate_a, .method = 8, .plain = "a" });
+    const file = try z.finish();
+    defer testing.allocator.free(file);
+
+    var ar = try Archive.open(testing.allocator, file, .{}, null);
+    defer ar.deinit();
+    try testing.expectEqual(@as(usize, 2), ar.entries.len);
+    try testing.expectEqualStrings("mimetype", ar.entries[0].name);
+
+    const m = try ar.readByName(testing.allocator, "mimetype", null);
+    defer testing.allocator.free(m);
+    try testing.expectEqualStrings("application/epub+zip", m);
+    const a = try ar.readByName(testing.allocator, "a.txt", null);
+    defer testing.allocator.free(a);
+    try testing.expectEqualStrings("a", a);
+}
+
+test "empty archive opens with no entries" {
+    var z: TestZip = .{};
+    defer z.deinit();
+    const file = try z.finish();
+    defer testing.allocator.free(file);
+    var ar = try Archive.open(testing.allocator, file, .{}, null);
+    defer ar.deinit();
+    try testing.expectEqual(@as(usize, 0), ar.entries.len);
+}
+
+test "not a zip, truncated, empty" {
+    var d: Diagnostic = .{};
+    try testing.expectError(error.InvalidArchive, Archive.open(testing.allocator, "", .{}, &d));
+    try testing.expectEqual(diagnostics.Code.zip_not_an_archive, d.code.?);
+    try testing.expectError(error.InvalidArchive, Archive.open(testing.allocator, "hello, this is not a zip file at all", .{}, null));
+
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "a", .data = "x" });
+    const file = try z.finish();
+    defer testing.allocator.free(file);
+    // Every proper prefix must fail cleanly (no crash, no success).
+    for (0..file.len) |n| {
+        if (Archive.open(testing.allocator, file[0..n], .{}, null)) |*ok| {
+            var a = ok.*;
+            a.deinit();
+            return error.TestExpectedFailure;
+        } else |_| {}
+    }
+}
+
+test "entry count claiming more than the directory holds is rejected before allocating" {
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "a", .data = "x" });
+    const file = try z.finish();
+    defer testing.allocator.free(file);
+    const p = findEocd(file).?;
+    mem.writeInt(u16, file[p + 8 ..][0..2], 60000, .little);
+    mem.writeInt(u16, file[p + 10 ..][0..2], 60000, .little);
+    var d: Diagnostic = .{};
+    try testing.expectError(error.InvalidArchive, Archive.open(testing.allocator, file, .{}, &d));
+    try testing.expectEqual(diagnostics.Code.zip_corrupt, d.code.?);
+}
+
+test "duplicate names are rejected" {
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "a", .data = "x" });
+    try z.add(.{ .name = "a", .data = "y" });
+    const file = try z.finish();
+    defer testing.allocator.free(file);
+    var d: Diagnostic = .{};
+    try testing.expectError(error.InvalidArchive, Archive.open(testing.allocator, file, .{}, &d));
+    try testing.expectEqual(diagnostics.Code.zip_duplicate_entry, d.code.?);
+}
+
+test "unsafe names are listed but cannot be read" {
+    const bad = [_]struct { []const u8, NameProblem }{
+        .{ "../evil", .parent_traversal },
+        .{ "a/../../evil", .parent_traversal },
+        .{ "/etc/passwd", .absolute },
+        .{ "C:/x", .absolute },
+        .{ "a\\b", .backslash },
+        .{ "a\x00b", .control_character },
+        .{ "a\xffb", .invalid_utf8 },
+    };
+    for (bad) |case| {
+        try testing.expectEqual(case[1], checkName(case[0]).?);
+    }
+    try testing.expectEqual(NameProblem.empty, checkName("").?);
+    try testing.expect(checkName("OEBPS/ch1.xhtml") == null);
+    try testing.expect(checkName("META-INF/") == null);
+    try testing.expect(checkName("a..b/c") == null);
+
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "../evil", .data = "x" });
+    const file = try z.finish();
+    defer testing.allocator.free(file);
+    var ar = try Archive.open(testing.allocator, file, .{}, null);
+    defer ar.deinit();
+    var d: Diagnostic = .{};
+    try testing.expectError(error.UnsafePath, ar.readByName(testing.allocator, "../evil", &d));
+    try testing.expectEqual(diagnostics.Code.zip_unsafe_path, d.code.?);
+}
+
+test "declared size and checksum are enforced" {
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "short", .data = "abc", .usize_ = 5 }); // stored, header lies
+    try z.add(.{ .name = "crc", .data = "abc", .crc = 1 });
+    try z.add(.{ .name = "defl_big", .data = &deflate_a, .method = 8, .plain = "a", .usize_ = 2 });
+    try z.add(.{ .name = "defl_small", .data = &deflate_a, .method = 8, .plain = "", .usize_ = 0, .crc = 0 });
+    const file = try z.finish();
+    defer testing.allocator.free(file);
+    var ar = try Archive.open(testing.allocator, file, .{}, null);
+    defer ar.deinit();
+    var d: Diagnostic = .{};
+    try testing.expectError(error.CorruptEntry, ar.readByName(testing.allocator, "short", &d));
+    try testing.expectEqual(diagnostics.Code.zip_size_mismatch, d.code.?);
+    try testing.expectError(error.CorruptEntry, ar.readByName(testing.allocator, "crc", &d));
+    try testing.expectEqual(diagnostics.Code.zip_checksum_mismatch, d.code.?);
+    try testing.expectError(error.CorruptEntry, ar.readByName(testing.allocator, "defl_big", &d));
+    try testing.expectEqual(diagnostics.Code.zip_size_mismatch, d.code.?);
+    try testing.expectError(error.CorruptEntry, ar.readByName(testing.allocator, "defl_small", &d));
+    try testing.expectEqual(diagnostics.Code.zip_size_mismatch, d.code.?);
+}
+
+test "garbage deflate data fails cleanly" {
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "g", .data = "\xff\xff\xff\xff", .method = 8, .plain = "x" });
+    const file = try z.finish();
+    defer testing.allocator.free(file);
+    var ar = try Archive.open(testing.allocator, file, .{}, null);
+    defer ar.deinit();
+    try testing.expectError(error.CorruptEntry, ar.readByName(testing.allocator, "g", null));
+}
+
+test "limits: entry size, total inflated, entry count, name length, archive size" {
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "ten", .data = "0123456789" });
+    try z.add(.{ .name = "huge", .data = "x", .usize_ = 0x7fff_ffff }); // header claims 2 GiB
+    const file = try z.finish();
+    defer testing.allocator.free(file);
+
+    var ar = try Archive.open(testing.allocator, file, .{ .max_entry_bytes = 100 }, null);
+    defer ar.deinit();
+    var d: Diagnostic = .{};
+    // A lying header is stopped by the limit before any allocation (the
+    // testing allocator would fail the test on a 2 GiB request or a leak).
+    try testing.expectError(error.LimitExceeded, ar.readByName(testing.allocator, "huge", &d));
+    try testing.expectEqual(diagnostics.Code.limit_entry_bytes, d.code.?);
+
+    var small = try Archive.open(testing.allocator, file, .{ .max_inflated_bytes = 25, .max_entry_bytes = 100 }, null);
+    defer small.deinit();
+    for (0..2) |_| testing.allocator.free(try small.readByName(testing.allocator, "ten", null));
+    try testing.expectError(error.LimitExceeded, small.readByName(testing.allocator, "ten", &d));
+    try testing.expectEqual(diagnostics.Code.limit_inflated_bytes, d.code.?);
+
+    try testing.expectError(error.LimitExceeded, Archive.open(testing.allocator, file, .{ .max_archive_entries = 1 }, &d));
+    try testing.expectEqual(diagnostics.Code.limit_archive_entries, d.code.?);
+    try testing.expectError(error.LimitExceeded, Archive.open(testing.allocator, file, .{ .max_name_bytes = 2 }, &d));
+    try testing.expectEqual(diagnostics.Code.limit_name_bytes, d.code.?);
+    try testing.expectError(error.LimitExceeded, Archive.open(testing.allocator, file, .{ .max_archive_bytes = 10 }, &d));
+    try testing.expectEqual(diagnostics.Code.limit_archive_bytes, d.code.?);
+}
+
+test "unsupported: encryption, method, zip64 markers, multi-disk" {
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "enc", .data = "x", .flags = 1 });
+    try z.add(.{ .name = "bz", .data = "x", .method = 12 });
+    const file = try z.finish();
+    defer testing.allocator.free(file);
+    var ar = try Archive.open(testing.allocator, file, .{}, null);
+    defer ar.deinit();
+    var d: Diagnostic = .{};
+    try testing.expectError(error.Unsupported, ar.readByName(testing.allocator, "enc", &d));
+    try testing.expectEqual(diagnostics.Code.zip_encrypted, d.code.?);
+    try testing.expectError(error.Unsupported, ar.readByName(testing.allocator, "bz", &d));
+    try testing.expectEqual(diagnostics.Code.zip_compression_method, d.code.?);
+    try testing.expectError(error.EntryNotFound, ar.readByName(testing.allocator, "nope", &d));
+    try testing.expectEqual(diagnostics.Code.zip_entry_not_found, d.code.?);
+
+    const p = findEocd(file).?;
+    const copy = try testing.allocator.dupe(u8, file);
+    defer testing.allocator.free(copy);
+    mem.writeInt(u32, copy[p + 16 ..][0..4], 0xFFFF_FFFF, .little);
+    try testing.expectError(error.Unsupported, Archive.open(testing.allocator, copy, .{}, &d));
+    try testing.expectEqual(diagnostics.Code.zip_zip64, d.code.?);
+    @memcpy(copy, file);
+    mem.writeInt(u16, copy[p + 4 ..][0..2], 1, .little);
+    try testing.expectError(error.Unsupported, Archive.open(testing.allocator, copy, .{}, &d));
+    try testing.expectEqual(diagnostics.Code.zip_multi_disk, d.code.?);
+}
+
+test "a comment after the record is found; fake record inside the comment is not trusted" {
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "a", .data = "x" });
+    const plain = try z.finish();
+    defer testing.allocator.free(plain);
+    const p = findEocd(plain).?;
+    // Append a comment that itself contains a bogus end record.
+    const comment = "PK\x05\x06" ++ ("\x00" ++ "\x00" ++ "\x00" ++ "\x00" ++ "\x00" ++ "\x00" ++ "\x00" ++ "\x00" ++ "\x00" ++ "\x00" ++ "\x00" ++ "\x00" ++ "\x00" ++ "\x00" ++ "\x00" ++ "\x00") ++ "tail";
+    var with = try testing.allocator.alloc(u8, plain.len + comment.len);
+    defer testing.allocator.free(with);
+    @memcpy(with[0..plain.len], plain);
+    @memcpy(with[plain.len..], comment);
+    mem.writeInt(u16, with[p + 20 ..][0..2], comment.len, .little);
+    var ar = try Archive.open(testing.allocator, with, .{}, null);
+    defer ar.deinit();
+    try testing.expectEqual(@as(usize, 1), ar.entries.len);
+}
+
+test "stray bytes after the archive are tolerated and counted" {
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "a", .data = "x" });
+    const plain = try z.finish();
+    defer testing.allocator.free(plain);
+    const with = try testing.allocator.alloc(u8, plain.len + 3);
+    defer testing.allocator.free(with);
+    @memcpy(with[0..plain.len], plain);
+    @memcpy(with[plain.len..], "\xba\x00\x01");
+    var ar = try Archive.open(testing.allocator, with, .{}, null);
+    defer ar.deinit();
+    try testing.expectEqual(@as(u64, 3), ar.trailing_bytes);
+    try testing.expectEqual(@as(usize, 1), ar.entries.len);
+}
+
+test "case-insensitive lookup answers only when unambiguous" {
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "Book/Text.HTML", .data = "x" });
+    try z.add(.{ .name = "a", .data = "1" });
+    try z.add(.{ .name = "A", .data = "2" });
+    const file = try z.finish();
+    defer testing.allocator.free(file);
+    var ar = try Archive.open(testing.allocator, file, .{}, null);
+    defer ar.deinit();
+    try testing.expectEqualStrings("Book/Text.HTML", (try ar.findIgnoreCase("book/text.html")).?.name);
+    try testing.expectEqualStrings("Book/Text.HTML", (try ar.findIgnoreCase("Book/Text.HTML")).?.name);
+    try testing.expect((try ar.findIgnoreCase("nothing")) == null);
+    try testing.expectEqualStrings("a", (try ar.findIgnoreCase("a")).?.name); // exact wins
+    try testing.expect((try ar.findIgnoreCase("a\x00")) == null);
+    var ar2 = try Archive.open(testing.allocator, file, .{}, null);
+    defer ar2.deinit();
+    try testing.expect((try ar2.findIgnoreCase("aA")) == null);
+    // "a" and "A" collide when folded; only an exact name can find them.
+    try testing.expect(ar2.find("A") != null);
+    var buf: [2000]u8 = @splat('x');
+    try testing.expect((try ar2.findIgnoreCase(&buf)) == null);
+}
+
+test "fuzz: random corruption never crashes" {
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "mimetype", .data = "application/epub+zip" });
+    try z.add(.{ .name = "a.txt", .data = &deflate_a, .method = 8, .plain = "a" });
+    const file = try z.finish();
+    defer testing.allocator.free(file);
+    const work = try testing.allocator.dupe(u8, file);
+    defer testing.allocator.free(work);
+    var prng = std.Random.DefaultPrng.init(0xEB00C);
+    const rnd = prng.random();
+    for (0..3000) |_| {
+        @memcpy(work, file);
+        for (0..1 + rnd.uintLessThan(usize, 4)) |_| work[rnd.uintLessThan(usize, work.len)] = rnd.int(u8);
+        var ar = Archive.open(testing.allocator, work, .{}, null) catch continue;
+        defer ar.deinit();
+        for (ar.entries) |*e| {
+            if (ar.read(testing.allocator, e, null)) |data| testing.allocator.free(data) else |_| {}
+        }
+    }
+}

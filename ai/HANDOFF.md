@@ -24,7 +24,7 @@ Last real-book check: 219/219 EPUB open, 47/47 MOBI convert to well-formed XHTML
 
 ## Before moving the machine / loose ends
 
-- ebook-zig: https://github.com/BearzRobotics/ebook-zig (private), branch `main`.
+- ebook-zig: https://github.com/BearzRobotics/ebook-zig (public), branch `main`.
 - xml-zig 0.3.0 (`ad59dc5`) and tag `v0.3.0` are pushed. Its README `zig fetch` URL
   still needs `xml-0.3.0.tar.gz` attached to a GitHub release.
 - dksearch vendors xml-zig v0.1.0. The maintainer put it in a later bug-hunting

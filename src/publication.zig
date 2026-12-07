@@ -438,8 +438,7 @@ const Builder = struct {
 
     /// `role` or `file-as`: an EPUB 3 refinement, else the EPUB 2 attribute.
     fn detailOf(pkg: *const package.Package, e: *const package.DcElement, name: []const u8) []const u8 {
-        var it = pkg.refinements(e.id);
-        while (it.next()) |meta| if (mem.eql(u8, meta.property, name)) return meta.value;
+        if (pkg.refinement(e.id, name)) |meta| return meta.value;
         for (e.attrs) |attr| {
             const local = attr.name[if (mem.indexOfScalar(u8, attr.name, ':')) |i| i + 1 else 0..];
             if (mem.eql(u8, attr.uri, package.opf_ns) and mem.eql(u8, local, name)) return attr.value;
@@ -503,9 +502,12 @@ const Builder = struct {
             },
         };
         defer timing.deinit();
+        var scratch = std.heap.ArenaAllocator.init(b.gpa);
+        defer scratch.deinit();
         for (timing.pars) |par| {
             if (par.text_src.len == 0) continue;
-            const r = try b.daisyResource(book, try book.resolveFrom(b.a, path, par.text_src)) orelse continue;
+            _ = scratch.reset(.retain_capacity);
+            const r = try b.daisyResource(book, try book.resolveFrom(scratch.allocator(), path, par.text_src)) orelse continue;
             if (!std.ascii.eqlIgnoreCase(b.p.resources[r].path, book.ncc_path)) return r;
         }
         return null;
@@ -614,9 +616,11 @@ const Builder = struct {
     /// The first resource a SMIL file's text points into.
     fn firstText(b: *Builder, smil_path: []const u8, timing: *const smil.Smil) OOM!?u32 {
         const base = smil_path[0 .. mem.lastIndexOfScalar(u8, smil_path, '/') orelse 0];
+        var buffer: [package.max_path_bytes]u8 = undefined;
         for (timing.pars) |par| {
             if (par.text_src.len == 0) continue;
-            switch (try package.resolveHref(b.a, base, par.text_src)) {
+            var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+            switch (try package.resolveHref(fixed.allocator(), base, par.text_src)) {
                 .archive => |path| if (b.paths.get(path)) |r| return r,
                 .remote, .invalid => {},
             }

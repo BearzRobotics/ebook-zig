@@ -195,6 +195,10 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
     var stack: std.ArrayList(*const xmldoc.Element) = .empty;
     try stack.append(a, document.root);
     while (stack.pop()) |el| {
+        if (references.items.len > limits.max_references) {
+            Diagnostic.report(diag, .limit_references, path, null);
+            return error.LimitExceeded;
+        }
         var found: [2]?struct { ReferenceKind, []const u8 } = .{ null, null };
         const name = el.name.local;
         if (mem.eql(u8, el.name.uri, xhtml_ns)) {

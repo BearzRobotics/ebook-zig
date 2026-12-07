@@ -31,6 +31,13 @@ pub const Limits = struct {
     /// Deepest nesting of CSS blocks and functions; bounds recursion.
     max_css_depth: u32 = 128,
 
+    /// Most metadata entries, manifest items, spine entries or guide
+    /// references in one package document.
+    max_package_entries: u32 = 100_000,
+    /// Most references out of one content document, or entries in one table
+    /// of contents.
+    max_references: u32 = 200_000,
+
     const mib: u64 = 1024 * 1024;
     const gib: u64 = 1024 * mib;
 };

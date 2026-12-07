@@ -79,6 +79,8 @@ pub const Code = enum {
     limit_inflated_bytes,
     limit_xml,
     limit_css,
+    limit_package_entries,
+    limit_references,
     format_unsupported,
 
     pub const Info = struct {
@@ -135,6 +137,8 @@ pub const Code = enum {
             .limit_inflated_bytes => .{ .id = "EBZ-LIM-005", .category = .limit_exceeded, .message = "archive has produced more than Limits.max_inflated_bytes" },
             .limit_xml => .{ .id = "EBZ-LIM-006", .category = .limit_exceeded, .message = "XML document exceeds Limits.max_xml_depth or max_xml_bytes" },
             .limit_css => .{ .id = "EBZ-LIM-007", .category = .limit_exceeded, .message = "style sheet exceeds Limits.max_css_depth or max_css_bytes" },
+            .limit_package_entries => .{ .id = "EBZ-LIM-008", .category = .limit_exceeded, .message = "package lists more than Limits.max_package_entries" },
+            .limit_references => .{ .id = "EBZ-LIM-009", .category = .limit_exceeded, .message = "document has more references than Limits.max_references" },
             .format_unsupported => .{ .id = "EBZ-FMT-001", .category = .unsupported_feature, .message = "not a publication format this library can open" },
         };
     }

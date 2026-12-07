@@ -135,6 +135,11 @@ pub const Timeline = struct {
 
 const escapable = [_][]const u8{ "table", "table-row", "list", "list-item", "figure", "footnote", "endnote", "note", "annotation", "prodnote", "sidebar" };
 
+/// Most tags of one segment, and most kinds of content skipped by default.
+const max_tags = 32;
+/// Most segments of a book; sentence-level books have some hundred thousand.
+const max_segments = 1 << 20;
+
 const Builder = struct {
     a: mem.Allocator,
     gpa: mem.Allocator,
@@ -142,24 +147,35 @@ const Builder = struct {
     paths: std.StringHashMapUnmanaged(u32) = .empty,
     segments: std.ArrayList(Segment) = .empty,
     default_skip: std.ArrayList([]const u8) = .empty,
+    words: std.StringHashMapUnmanaged(void) = .empty,
     time: u64 = 0,
     complete: bool = true,
 
     const OOM = mem.Allocator.Error;
 
     fn resolve(b: *Builder, base: []const u8, href: []const u8) OOM!?u32 {
-        const path = switch (try package.resolveHref(b.a, base, href)) {
+        // Called for every clip, so nothing is kept.
+        var buffer: [package.max_path_bytes]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+        const path = switch (try package.resolveHref(fixed.allocator(), base, href)) {
             .archive => |path| path,
             .remote, .invalid => return null,
         };
         if (b.paths.get(path)) |r| return r;
-        return b.paths.get(try std.ascii.allocLowerString(b.a, path));
+        var lower: [package.max_path_bytes]u8 = undefined;
+        return b.paths.get(std.ascii.lowerString(&lower, path));
     }
 
     fn addTags(b: *Builder, tags: *std.ArrayList([]const u8), values: []const []const u8) OOM!void {
         for (values) |value| {
             var words = mem.tokenizeAny(u8, value, " \t\r\n");
-            while (words.next()) |word| try tags.append(b.a, try b.a.dupe(u8, word));
+            while (words.next()) |word| {
+                if (tags.items.len == max_tags) return;
+                // Every segment of a container repeats its words; share them.
+                const slot = try b.words.getOrPut(b.a, word);
+                if (!slot.found_existing) slot.key_ptr.* = try b.a.dupe(u8, word);
+                try tags.append(b.a, slot.key_ptr.*);
+            }
         }
     }
 
@@ -189,6 +205,7 @@ const Builder = struct {
 
         tests: for (doc.custom_tests) |t| {
             if (t.default_state) continue;
+            if (b.default_skip.items.len == max_tags) break;
             for (b.default_skip.items) |known| if (mem.eql(u8, known, t.id)) continue :tests;
             try b.default_skip.append(b.a, try b.a.dupe(u8, t.id));
         }
@@ -197,6 +214,10 @@ const Builder = struct {
         // The innermost escapable container of each segment of this file.
         var groups: std.ArrayList(?u32) = .empty;
         for (doc.pars) |par| {
+            if (b.segments.items.len >= max_segments) {
+                b.complete = false;
+                break;
+            }
             var tags: std.ArrayList([]const u8) = .empty;
             try b.addTags(&tags, &.{ par.class, par.type, par.custom_test, par.system_required });
             var group: ?u32 = null;
@@ -219,7 +240,7 @@ const Builder = struct {
             }
             const ids = [2][]const u8{ try b.a.dupe(u8, par.id), try b.a.dupe(u8, par.text_id) };
             // One segment per clip; a par without audio is one segment.
-            for (0..@max(1, par.clips.len)) |n| {
+            for (0..@min(@max(1, par.clips.len), max_segments - b.segments.items.len)) |n| {
                 var s: Segment = .{
                     .section = section_index,
                     .text = text,

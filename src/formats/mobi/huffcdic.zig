@@ -34,6 +34,8 @@ pub const Decoder = struct {
     mincode: [33]u32,
     maxcode: [33]u64,
     phrases: []Phrase,
+    /// Steps left for the whole book.
+    budget: u64 = 1 << 28,
 
     pub fn init(gpa: mem.Allocator, huff: []const u8, cdics: []const []const u8) Error!Decoder {
         if (huff.len < 16 or !mem.eql(u8, huff[0..8], "HUFF\x00\x00\x00\x18")) return error.CorruptEntry;
@@ -86,9 +88,14 @@ pub const Decoder = struct {
     }
 
     /// Decompresses one text record into `out`, returning the length.
-    pub fn unpack(d: *const Decoder, data: []const u8, out: []u8) Error!usize {
+    pub fn unpack(d: *Decoder, data: []const u8, out: []u8) Error!usize {
         var steps: u32 = 0;
-        return d.unpackInto(data, out, 0, 0, &steps);
+        const n = try d.unpackInto(data, out, 0, 0, &steps);
+        // The limit per record alone would still allow a book of many records
+        // to take hours.
+        if (steps > d.budget) return error.CorruptEntry;
+        d.budget -= steps;
+        return n;
     }
 
     fn unpackInto(d: *const Decoder, data: []const u8, out: []u8, start: usize, depth: u32, steps: *u32) Error!usize {

@@ -90,6 +90,7 @@ pub fn parseNavDocument(gpa: mem.Allocator, bytes: []const u8, path: []const u8,
     const a = arena.allocator();
     const base = baseDir(path);
 
+    try checkEntries(doc.root, "li", path, limits, diag);
     var navs: std.ArrayList(*const xmldoc.Element) = .empty;
     try collectNavs(a, doc.root, &navs);
 
@@ -169,6 +170,22 @@ fn parseOl(a: mem.Allocator, base: []const u8, ol: *const xmldoc.Element) mem.Al
     return nodes.items;
 }
 
+/// Refuses a document with more entries than the limit. Each one keeps a
+/// resolved path, so their number bounds the memory.
+fn checkEntries(root: *const xmldoc.Element, name: []const u8, path: []const u8, limits: Limits, diag: ?*Diagnostic) Error!void {
+    if (countNamed(root, name) <= limits.max_references) return;
+    Diagnostic.report(diag, .limit_references, path, null);
+    return error.LimitExceeded;
+}
+
+/// The depth is bounded by `Limits.max_xml_depth`.
+fn countNamed(el: *const xmldoc.Element, name: []const u8) usize {
+    var n: usize = @intFromBool(mem.eql(u8, el.name.local, name));
+    var it = el.elements();
+    while (it.next()) |child| n += countNamed(child, name);
+    return n;
+}
+
 // ------------------------------------------------------------------ NCX
 
 /// Parses an NCX document found at archive path `path`.
@@ -183,6 +200,8 @@ pub fn parseNcx(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits:
     const root = doc.root;
     if (!root.name.is(ncx_ns, "ncx")) return ncxInvalid(diag, path, "root element is not ncx in the NCX namespace");
     const nav_map = root.childNs(ncx_ns, "navMap") orelse return ncxInvalid(diag, path, "no navMap element");
+    try checkEntries(root, "navPoint", path, limits, diag);
+    try checkEntries(root, "pageTarget", path, limits, diag);
     const toc = try parseNavPoints(a, base, nav_map);
     var page_list: []const Node = &.{};
     var ignored: u32 = 0;

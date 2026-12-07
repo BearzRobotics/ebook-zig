@@ -91,6 +91,8 @@ pub const Archive = struct {
     entries: []Entry,
     index: std.StringHashMapUnmanaged(u32),
     inflated_total: u64 = 0,
+    /// For `findNormalized`; keys are owned.
+    normal_index: ?std.StringHashMapUnmanaged(u32) = null,
     /// Built on the first `findIgnoreCase` miss; see there.
     fold_index: ?std.StringHashMapUnmanaged(?u32) = null,
     fold_keys: std.ArrayList([]u8) = .empty,
@@ -243,6 +245,7 @@ pub const Archive = struct {
     pub fn deinit(a: *Archive) void {
         if (a.directory) |*d| d.names.deinit();
         if (a.fold_index) |*f| f.deinit(a.gpa);
+        if (a.normal_index) |*n| freeKeys(a.gpa, n);
         for (a.fold_keys.items) |k| a.gpa.free(k);
         a.fold_keys.deinit(a.gpa);
         a.index.deinit(a.gpa);
@@ -289,19 +292,31 @@ pub const Archive = struct {
 
     /// Like `find`, but a name spelled in another Unicode normalization form
     /// (precomposed against decomposed) is found too. Only names that are not
-    /// plain ASCII are compared that way, one by one.
-    pub fn findNormalized(a: *const Archive, name: []const u8) mem.Allocator.Error!?*const Entry {
+    /// plain ASCII are compared that way; their index is built once.
+    pub fn findNormalized(a: *Archive, name: []const u8) mem.Allocator.Error!?*const Entry {
         if (a.find(name)) |e| return e;
         if (isAscii(name)) return null;
+        if (a.normal_index == null) {
+            var index: std.StringHashMapUnmanaged(u32) = .empty;
+            errdefer freeKeys(a.gpa, &index);
+            for (a.entries, 0..) |e, i| {
+                if (isAscii(e.name)) continue;
+                const key = try fold.nfdUtf8(a.gpa, e.name);
+                errdefer a.gpa.free(key);
+                const slot = try index.getOrPut(a.gpa, key);
+                if (slot.found_existing) a.gpa.free(key) else slot.value_ptr.* = @intCast(i);
+            }
+            a.normal_index = index;
+        }
         const wanted = try fold.nfdUtf8(a.gpa, name);
         defer a.gpa.free(wanted);
-        for (a.entries) |*e| {
-            if (isAscii(e.name)) continue;
-            const have = try fold.nfdUtf8(a.gpa, e.name);
-            defer a.gpa.free(have);
-            if (mem.eql(u8, have, wanted)) return e;
-        }
-        return null;
+        return &a.entries[a.normal_index.?.get(wanted) orelse return null];
+    }
+
+    fn freeKeys(gpa: mem.Allocator, index: *std.StringHashMapUnmanaged(u32)) void {
+        var keys = index.keyIterator();
+        while (keys.next()) |key| gpa.free(key.*);
+        index.deinit(gpa);
     }
 
     fn isAscii(name: []const u8) bool {
@@ -321,6 +336,9 @@ pub const Archive = struct {
         if (entry.uncompressed_size > a.limits.max_entry_bytes) return fail(diag, .limit_entry_bytes, name, null, error.LimitExceeded);
         if (a.limits.max_inflated_bytes - @min(a.inflated_total, a.limits.max_inflated_bytes) < entry.uncompressed_size)
             return fail(diag, .limit_inflated_bytes, name, null, error.LimitExceeded);
+        // Charged before the work, so that an entry that fails its checksum
+        // cannot be unpacked over and over; padded input counts as well.
+        a.inflated_total +|= @max(entry.uncompressed_size, entry.compressed_size);
         if (a.directory != null) return a.readFile(gpa, entry, diag);
 
         const data = try a.entryData(entry, diag);
@@ -339,7 +357,6 @@ pub const Archive = struct {
         }
         if (std.hash.Crc32.hash(out) != entry.crc32)
             return fail(diag, .zip_checksum_mismatch, name, entry.local_header_offset, error.CorruptEntry);
-        a.inflated_total += out.len;
         return out;
     }
 
@@ -358,7 +375,6 @@ pub const Archive = struct {
         var extra: [1]u8 = undefined;
         const more = reader.interface.readSliceShort(&extra) catch return fail(diag, .directory_unreadable, entry.name, null, error.InvalidArchive);
         if (more != 0) return fail(diag, .zip_size_mismatch, entry.name, null, error.CorruptEntry);
-        a.inflated_total += out.len;
         return out;
     }
 

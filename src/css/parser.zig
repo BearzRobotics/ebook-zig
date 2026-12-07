@@ -246,7 +246,7 @@ const Parser = struct {
             .at_keyword => try items.append(p.arena, .{ .rule = try p.atRule(true) }),
             else => {
                 const mark = p.i;
-                if (try p.declaration(true)) |d| {
+                if (try p.declaration(true, true)) |d| {
                     try items.append(p.arena, .{ .declaration = d });
                 } else {
                     p.i = mark;
@@ -262,16 +262,16 @@ const Parser = struct {
 
     /// §5.5.6. Null means "not a declaration"; the position is then of no use
     /// to a caller that reparses, and past the bad declaration for others.
-    fn declaration(p: *Parser, nested: bool) Fail!?Declaration {
+    fn declaration(p: *Parser, nested: bool, reparses: bool) Fail!?Declaration {
         if (!p.peekIs(.ident)) {
-            try p.badDeclaration(nested);
+            if (!reparses) try p.badDeclaration(nested);
             return null;
         }
         const name = p.tokens[p.i].value;
         p.i += 1;
         p.skipWhitespace();
         if (!p.peekIs(.colon)) {
-            try p.badDeclaration(nested);
+            if (!reparses) try p.badDeclaration(nested);
             return null;
         }
         p.i += 1;
@@ -284,6 +284,9 @@ const Parser = struct {
         var other = false;
         while (p.peek()) |t| {
             if (t.type == .semicolon or (nested and t.type == .close_curly)) break;
+            // Found before the block is built: a caller that reparses would
+            // otherwise leave a copy behind at every level of nesting.
+            if (reparses and !custom and t.type == .open_curly and (curly or other or !try p.onlyImportantAfter(nested))) return null;
             const v = try p.componentValue();
             try values.append(p.arena, v);
             if (custom or v.is(.whitespace)) continue;
@@ -335,6 +338,43 @@ const Parser = struct {
         return sub.valueList(null, false);
     }
 
+    /// Whether nothing but `!important` follows the block at the current
+    /// position within the declaration. Consumes nothing.
+    fn onlyImportantAfter(p: *Parser, nested: bool) Fail!bool {
+        const mark = p.i;
+        defer p.i = mark;
+        try p.skip();
+        while (p.peek()) |t| : (p.i += 1) {
+            if (t.type == .semicolon or (nested and t.type == .close_curly)) break;
+            if (t.type == .whitespace) continue;
+            const bang = t.type == .delim and mem.eql(u8, t.value, "!");
+            const important = t.type == .ident and std.ascii.eqlIgnoreCase(t.value, "important");
+            if (!bang and !important) return false;
+        }
+        return true;
+    }
+
+    /// Passes over one component value without building it.
+    fn skip(p: *Parser) Fail!void {
+        const t = p.tokens[p.i];
+        p.i += 1;
+        const close: tokenizer.Type = switch (t.type) {
+            .open_curly => .close_curly,
+            .open_square => .close_square,
+            .open_paren, .function => .close_paren,
+            else => return,
+        };
+        try p.enter();
+        defer p.depth -= 1;
+        while (p.peek()) |next| {
+            if (next.type == close) {
+                p.i += 1;
+                break;
+            }
+            try p.skip();
+        }
+    }
+
     fn badDeclaration(p: *Parser, nested: bool) Fail!void {
         while (p.peek()) |t| switch (t.type) {
             .semicolon => {
@@ -345,7 +385,7 @@ const Parser = struct {
                 if (nested) return;
                 p.i += 1;
             },
-            else => _ = try p.componentValue(),
+            else => try p.skip(),
         };
     }
 };

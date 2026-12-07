@@ -71,6 +71,7 @@ test {
     _ = playback;
     _ = validate;
     _ = @import("validate_test.zig");
+    _ = @import("hardening_test.zig");
     _ = @import("unicode/fold.zig");
     _ = daisy.daisy3;
     _ = @import("publication_test.zig");

@@ -22,6 +22,8 @@ const validate = @import("../validate.zig");
 const Collector = validate.Collector;
 
 const OOM = mem.Allocator.Error;
+/// Most references and ids kept at once.
+const max_kept = 500_000;
 const ops_ns = "http://www.idpf.org/2007/ops";
 const mathml_ns = "http://www.w3.org/1998/Math/MathML";
 
@@ -67,6 +69,8 @@ const Checker = struct {
     in_spine: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Items some other document links to.
     linked: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// References and ids held from all documents.
+    kept: usize = 0,
     /// Parsed content documents by item index.
     parsed: std.AutoHashMapUnmanaged(u32, Document) = .empty,
 
@@ -84,7 +88,13 @@ const Checker = struct {
 
     /// Paths are compared in one Unicode normalization form.
     fn norm(k: *Checker, path: []const u8) OOM![]const u8 {
-        return fold.nfdUtf8(k.a, path);
+        for (path) |ch| {
+            if (ch >= 0x80) break;
+        } else return path;
+        // Its working memory must not stay in `k.a`.
+        const form = try fold.nfdUtf8(k.gpa, path);
+        defer k.gpa.free(form);
+        return k.a.dupe(u8, form);
     }
 
     // ------------------------------------------------------- container
@@ -119,9 +129,15 @@ const Checker = struct {
                 };
             }
             if (e.isDirectory()) continue;
-            const key = try fold.key(k.a, name);
-            const slot = try seen.getOrPut(k.a, key);
-            if (slot.found_existing) try k.add(.file_name_collision, name, slot.value_ptr.*) else slot.value_ptr.* = name;
+            const folded = try fold.key(k.gpa, name);
+            defer k.gpa.free(folded);
+            const slot = try seen.getOrPut(k.a, folded);
+            if (slot.found_existing) {
+                try k.add(.file_name_collision, name, slot.value_ptr.*);
+            } else {
+                slot.key_ptr.* = try k.a.dupe(u8, folded);
+                slot.value_ptr.* = name;
+            }
         }
     }
 
@@ -245,12 +261,12 @@ const Checker = struct {
         if (k.epub3() and navs != 1) try k.print(.navigation_document, path, "{d} items have the nav property", .{navs});
 
         // Files the manifest does not mention.
+        var packages: std.StringHashMapUnmanaged(void) = .empty;
+        for (k.epub.container.rootfiles) |r| try packages.put(k.a, r.full_path, {});
         for (k.epub.archive.entries) |e| {
             if (e.isDirectory() or mem.startsWith(u8, e.name, "META-INF/") or mem.eql(u8, e.name, "mimetype")) continue;
             if (k.items.contains(try k.norm(e.name))) continue;
-            const is_package = for (k.epub.container.rootfiles) |r| {
-                if (mem.eql(u8, r.full_path, e.name)) break true;
-            } else false;
+            const is_package = packages.contains(e.name);
             // Other renditions have manifests of their own.
             if (!is_package and k.epub.container.rootfiles.len == 1) try k.add(.unlisted_file, e.name, "");
         }
@@ -258,7 +274,7 @@ const Checker = struct {
 
     fn fallbackChain(k: *Checker, item: *const package.Item) OOM!void {
         var current = item;
-        for (0..k.pkg.items.len) |_| {
+        for (0..package.max_fallback_chain) |_| {
             if (current.fallback.len == 0) return;
             current = k.pkg.findItem(current.fallback) orelse return k.add(.fallback, k.pkg.path, current.fallback);
             if (current == item) break;
@@ -360,6 +376,13 @@ const Checker = struct {
 
     // ------------------------------------------------------- documents
 
+    /// Whether this is the item that stands for its file. A manifest may name
+    /// one file any number of times; it is checked once.
+    fn isFirst(k: *Checker, item: *const package.Item, i: usize) OOM!bool {
+        if (item.location != .archive) return false;
+        return k.items.get(try k.norm(item.location.archive)) == @as(u32, @intCast(i));
+    }
+
     fn read(k: *Checker, item: *const package.Item) Error!?[]u8 {
         if (item.location != .archive or try k.epub.archive.findNormalized(item.location.archive) == null) return null;
         var diag: Diagnostic = .{};
@@ -377,7 +400,11 @@ const Checker = struct {
     fn documents(k: *Checker) Error!void {
         // Parse everything first: links need the ids of their targets.
         for (k.pkg.items, 0..) |*item, i| {
-            if (!package.isContentDocument(item.media_type)) continue;
+            if (!package.isContentDocument(item.media_type) or !try k.isFirst(item, i)) continue;
+            if (k.kept >= max_kept) {
+                k.c.truncated = true;
+                break;
+            }
             const bytes = try k.read(item) orelse continue;
             defer k.gpa.free(bytes);
             var diag: Diagnostic = .{};
@@ -392,6 +419,7 @@ const Checker = struct {
             var d: Document = .{ .has_viewport = parsed.viewport != null };
             try k.scan(&d, parsed.document.root, item.location.archive);
             d.references = try k.copy(parsed.references);
+            k.kept += d.references.len + d.ids.count();
             try k.parsed.put(k.a, @intCast(i), d);
         }
 
@@ -404,7 +432,7 @@ const Checker = struct {
                 }
                 if (k.epub3()) try k.properties(item, d, remote);
             }
-            if (mem.eql(u8, item.media_type, "text/css")) {
+            if (mem.eql(u8, item.media_type, "text/css") and try k.isFirst(item, i)) {
                 const bytes = try k.read(item) orelse continue;
                 defer k.gpa.free(bytes);
                 var diag: Diagnostic = .{};
@@ -424,7 +452,7 @@ const Checker = struct {
                 if (k.epub3() and remote and !item.hasProperty("remote-resources"))
                     try k.add(.property_undeclared, item.location.archive, "remote-resources");
             }
-            if (rasterSignature(item.media_type) != null) {
+            if (rasterSignature(item.media_type) != null and try k.isFirst(item, i)) {
                 const bytes = try k.read(item) orelse continue;
                 defer k.gpa.free(bytes);
                 if (!mem.startsWith(u8, bytes, rasterSignature(item.media_type).?))
@@ -433,10 +461,11 @@ const Checker = struct {
         }
 
         // Fixed-layout pages say how big they are (§8.2.2.6).
+        const global = rendering.global(k.pkg);
         for (k.pkg.spine) |*ref| {
             const i = ref.item orelse continue;
             const d = k.parsed.get(i) orelse continue;
-            if (k.epub3() and rendering.of(k.pkg, ref).layout == .pre_paginated and !d.has_viewport)
+            if (k.epub3() and rendering.override(global, k.pkg, ref).layout == .pre_paginated and !d.has_viewport)
                 try k.add(.viewport, k.pkg.items[i].location.archive, "");
         }
     }
@@ -607,10 +636,12 @@ const Checker = struct {
         };
         defer doc.deinit();
         var ids: std.StringHashMapUnmanaged(void) = .empty;
-        try k.ncxElement(&ids, doc.root, path);
+        const uid = k.pkg.uniqueIdentifier();
+        try k.ncxElement(&ids, doc.root, path, if (uid) |u| u.value else null);
     }
 
-    fn ncxElement(k: *Checker, ids: *std.StringHashMapUnmanaged(void), el: *const xmldoc.Element, path: []const u8) OOM!void {
+    fn ncxElement(k: *Checker, ids: *std.StringHashMapUnmanaged(void), el: *const xmldoc.Element, path: []const u8, uid: ?[]const u8) OOM!void {
+        if (k.c.truncated) return;
         if (el.attr("id")) |id| {
             if (id.len == 0 or std.ascii.isDigit(id[0]) or mem.indexOfScalar(u8, id, ' ') != null or mem.indexOfScalar(u8, id, ':') != null)
                 try k.add(.ncx, path, "id is not a valid XML name");
@@ -618,8 +649,8 @@ const Checker = struct {
         }
         const name = el.name.local;
         if (mem.eql(u8, name, "meta") and mem.eql(u8, el.attr("name") orelse "", "dtb:uid")) {
-            if (k.pkg.uniqueIdentifier()) |uid| {
-                if (!mem.eql(u8, mem.trim(u8, el.attr("content") orelse "", " \t\r\n"), uid.value)) try k.add(.ncx, path, "dtb:uid differs from the package identifier");
+            if (uid) |value| {
+                if (!mem.eql(u8, mem.trim(u8, el.attr("content") orelse "", " \t\r\n"), value)) try k.add(.ncx, path, "dtb:uid differs from the package identifier");
             }
         }
         if (mem.eql(u8, name, "pageTarget")) {
@@ -637,7 +668,7 @@ const Checker = struct {
             }
         }
         var it = el.elements();
-        while (it.next()) |child| try k.ncxElement(ids, child, path);
+        while (it.next()) |child| try k.ncxElement(ids, child, path, uid);
     }
 
     fn labels(k: *Checker, rule: validate.Rule, nodes: []const nav.Node) OOM!void {
@@ -653,8 +684,8 @@ const Checker = struct {
     fn overlays(k: *Checker) Error!void {
         const media = "http://www.idpf.org/epub/vocab/overlays/#";
         var any = false;
-        for (k.pkg.items) |*item| {
-            if (!mem.eql(u8, item.media_type, "application/smil+xml")) continue;
+        for (k.pkg.items, 0..) |*item, index| {
+            if (!mem.eql(u8, item.media_type, "application/smil+xml") or !try k.isFirst(item, index)) continue;
             any = true;
             const bytes = try k.read(item) orelse continue;
             defer k.gpa.free(bytes);
@@ -671,17 +702,21 @@ const Checker = struct {
             const base = path[0 .. mem.lastIndexOfScalar(u8, path, '/') orelse 0];
             var remote_audio = false;
             for (timing.containers) |container_| {
-                if (container_.textref.len != 0) try k.overlayText(base, path, try k.a.dupe(u8, container_.textref));
+                if (container_.textref.len != 0) try k.overlayText(k.a, base, path, container_.textref);
             }
+            var scratch = std.heap.ArenaAllocator.init(k.gpa);
+            defer scratch.deinit();
             for (timing.pars) |par| {
+                if (k.c.truncated) break;
+                _ = scratch.reset(.retain_capacity);
                 if (par.text_src.len == 0) {
                     try k.add(.media_overlay, path, "par without text");
                 } else {
-                    const src = try k.a.dupe(u8, par.text_src);
-                    try k.overlayText(base, path, src);
+                    const src = par.text_src;
+                    try k.overlayText(scratch.allocator(), base, path, src);
                     // §9.3.5.1: the document names this overlay.
-                    switch (try package.resolveHref(k.a, base, src)) {
-                        .archive => |t| if (k.items.get(try k.norm(t))) |i| {
+                    switch (try package.resolveHref(scratch.allocator(), base, src)) {
+                        .archive => |t| if (k.items.get(try fold.nfdUtf8(scratch.allocator(), t))) |i| {
                             if (!mem.eql(u8, k.pkg.items[i].media_overlay, item.id)) try k.add(.media_overlay, k.pkg.path, "a document does not name the overlay that reads it");
                         },
                         .remote, .invalid => {},
@@ -690,7 +725,7 @@ const Checker = struct {
                 for (par.clips) |clip| {
                     if (clip.begin_us != null and clip.end_us != null and clip.end_us.? <= clip.begin_us.?)
                         try k.add(.media_overlay, path, "clip ends before it begins");
-                    switch (try package.resolveHref(k.a, base, clip.src)) {
+                    switch (try package.resolveHref(scratch.allocator(), base, clip.src)) {
                         .archive => |t| if (try k.epub.archive.findNormalized(t) == null) try k.add(.missing_resource, path, clip.src),
                         .remote => {
                             remote_audio = true;
@@ -701,11 +736,7 @@ const Checker = struct {
                 }
             }
             if (remote_audio and !item.hasProperty("remote-resources")) try k.add(.property_undeclared, path, "remote-resources");
-            var refinements = k.pkg.refinements(item.id);
-            const timed = while (refinements.next()) |m| {
-                if (mem.eql(u8, m.property, "media:duration")) break true;
-            } else false;
-            if (!timed) try k.print(.media_overlay, k.pkg.path, "no media:duration for '{s}'", .{item.id});
+            if (k.pkg.refinement(item.id, "media:duration") == null) try k.print(.media_overlay, k.pkg.path, "no media:duration for '{s}'", .{item.id});
         }
         if (any) {
             var total = k.pkg.statements(media, "duration");
@@ -713,11 +744,11 @@ const Checker = struct {
         }
     }
 
-    fn overlayText(k: *Checker, base: []const u8, from: []const u8, src: []const u8) OOM!void {
+    fn overlayText(k: *Checker, a: mem.Allocator, base: []const u8, from: []const u8, src: []const u8) OOM!void {
         const hash = mem.indexOfScalar(u8, src, '#');
-        switch (try package.resolveHref(k.a, base, src)) {
+        switch (try package.resolveHref(a, base, src)) {
             .archive => |t| {
-                const i = k.items.get(try k.norm(t)) orelse return k.add(.missing_resource, from, src);
+                const i = k.items.get(try fold.nfdUtf8(a, t)) orelse return k.add(.missing_resource, from, src);
                 try k.fragment(from, i, .{ .kind = .link, .href = src, .location = .{ .archive = t }, .fragment = if (hash) |h| src[h + 1 ..] else "" });
             },
             .remote, .invalid => try k.add(.bad_url, from, src),

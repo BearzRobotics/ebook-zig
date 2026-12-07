@@ -87,6 +87,10 @@ fn caseFold(a: mem.Allocator, text: []const u21) mem.Allocator.Error![]u21 {
 
 /// NFD of UTF-8 `text`; invalid UTF-8 is returned unchanged. The caller frees.
 pub fn nfdUtf8(gpa: mem.Allocator, text: []const u8) mem.Allocator.Error![]u8 {
+    // ASCII is already in the form.
+    for (text) |c| {
+        if (c >= 0x80) break;
+    } else return gpa.dupe(u8, text);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();

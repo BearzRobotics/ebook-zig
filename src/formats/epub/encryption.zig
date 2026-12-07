@@ -54,6 +54,8 @@ pub const Entry = struct {
 pub const Encryption = struct {
     arena: std.heap.ArenaAllocator,
     entries: []const Entry,
+    /// The entry that counts for each listed path.
+    by_path: std.StringHashMapUnmanaged(u32) = .empty,
 
     pub fn deinit(e: *Encryption) void {
         e.arena.deinit();
@@ -64,14 +66,7 @@ pub const Encryption = struct {
     /// listed. A resource listed more than once counts as protected if any of
     /// its entries says so.
     pub fn find(e: *const Encryption, p: []const u8) ?*const Entry {
-        var found: ?*const Entry = null;
-        for (e.entries) |*entry| {
-            const r = entry.resource orelse continue;
-            if (!mem.eql(u8, r, p)) continue;
-            if (entry.kind == .protected) return entry;
-            if (found == null) found = entry;
-        }
-        return found;
+        return &e.entries[e.by_path.get(p) orelse return null];
     }
 
     /// How the resource at archive path `p` is protected; null if it is not listed.
@@ -119,7 +114,13 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, limits: Limits, diag: ?*Diag
             .kind = if (mem.eql(u8, algorithm, idpf_obfuscation) or mem.eql(u8, algorithm, adobe_obfuscation)) .font_obfuscation else .protected,
         });
     }
-    return .{ .arena = arena, .entries = entries.items };
+    var by_path: std.StringHashMapUnmanaged(u32) = .empty;
+    for (entries.items, 0..) |entry, i| {
+        const slot = try by_path.getOrPut(a, entry.resource orelse continue);
+        // A resource listed more than once is protected if any entry says so.
+        if (!slot.found_existing or entry.kind == .protected) slot.value_ptr.* = @intCast(i);
+    }
+    return .{ .arena = arena, .entries = entries.items, .by_path = by_path };
 }
 
 const testing = std.testing;

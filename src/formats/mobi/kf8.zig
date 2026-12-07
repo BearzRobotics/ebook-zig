@@ -89,12 +89,20 @@ pub fn read(gpa: mem.Allocator, m: *const Mobi, diag: ?*Diagnostic) Error!Book {
 
     const flows = try b.flowRanges(text);
     try b.assemble(flows[0]);
+    b.tags = try b.a.alloc(?[]const Tag, b.raw_parts.len);
+    @memset(b.tags, null);
     try b.listEmbeds();
     const damaged = try b.navigation();
 
     // Anchors that links need are found before any part is rewritten.
     for (b.raw_parts) |part| try b.findLinks(part);
     for (flows[1..]) |flow| try b.findLinks(flow);
+
+    var order: std.ArrayList(u64) = .empty;
+    var keys = b.added.keyIterator();
+    while (keys.next()) |key| try order.append(b.a, key.*);
+    mem.sort(u64, order.items, {}, std.sort.asc(u64));
+    b.order = order.items;
 
     const parts = try b.a.alloc(File, b.raw_parts.len);
     for (b.raw_parts, parts, 0..) |raw, *file, i| file.* = .{
@@ -132,6 +140,31 @@ fn flowName(a: mem.Allocator, i: usize, svg: bool) ![]const u8 {
 
 const Anchor = struct { at: usize, id: []const u8 };
 
+/// Longest element id a link keeps.
+const max_id = 256;
+
+const Tag = struct {
+    start: usize,
+    end: usize,
+    name_end: usize,
+    /// `html` or `body`: the part itself.
+    root: bool,
+    id: ?[]const u8,
+    aid: ?[]const u8,
+    /// This or the nearest tag before it that has an id or is the root.
+    anchorable: ?u32,
+};
+
+fn lowerBound(sorted: []const u64, value: u64) usize {
+    var low: usize = 0;
+    var high: usize = sorted.len;
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        if (sorted[middle] < value) low = middle + 1 else high = middle;
+    }
+    return low;
+}
+
 const Builder = struct {
     a: mem.Allocator,
     gpa: mem.Allocator,
@@ -142,6 +175,10 @@ const Builder = struct {
     fragments: []const Fragment = &.{},
     /// By part and tag position: ids to give to elements that have none.
     added: std.AutoHashMapUnmanaged(u64, Anchor) = .empty,
+    /// The keys of `added`, sorted.
+    order: []const u64 = &.{},
+    /// By part; filled by `tagsOf`.
+    tags: []?[]const Tag = &.{},
     embeds: std.ArrayList(Embed) = .empty,
     toc: std.ArrayList(Entry) = .empty,
     landmarks: std.ArrayList(Entry) = .empty,
@@ -172,10 +209,13 @@ const Builder = struct {
         const count = mem.readInt(u32, data[8..12], .big);
         if (count == 0 or count > (data.len - 12) / 8) return b.corrupt();
         const flows = try b.a.alloc([]const u8, count);
+        // Flows follow one another; overlapping ones would multiply the text.
+        var previous: u32 = 0;
         for (flows, 0..) |*flow, i| {
             const start = mem.readInt(u32, data[12 + i * 8 ..][0..4], .big);
             const end = mem.readInt(u32, data[16 + i * 8 ..][0..4], .big);
-            if (start > end or end > text.len) return b.corrupt();
+            if (start < previous or start > end or end > text.len) return b.corrupt();
+            previous = end;
             flow.* = text[start..end];
         }
         return flows;
@@ -209,6 +249,7 @@ const Builder = struct {
         const parts = try b.a.alloc([]const u8, skeletons.entries.len);
         const spans = try b.a.alloc(Span, skeletons.entries.len);
         var next: usize = 0;
+        var covered: u64 = 0;
         var total: u64 = 0;
         var moved: u64 = 0;
         for (skeletons.entries, parts, spans) |e, *part, *span| {
@@ -218,7 +259,7 @@ const Builder = struct {
                 .length = e.get(6, 1) orelse return b.corrupt(),
             };
             var from: u64 = @as(u64, s.start) + s.length;
-            if (from > flow.len or s.fragments > fragments.len - next) return b.corrupt();
+            if (from > flow.len or s.fragments > fragments.len - next or s.start < covered) return b.corrupt();
             var out: std.ArrayList(u8) = .empty;
             try out.appendSlice(b.a, flow[s.start..@intCast(from)]);
             for (fragments[next..][0..s.fragments]) |f| {
@@ -235,6 +276,7 @@ const Builder = struct {
             if (total > flow.len) return b.corrupt();
             part.* = out.items;
             span.* = .{ .start = s.start, .length = out.items.len };
+            covered = @as(u64, s.start) + out.items.len;
         }
         b.raw_parts = parts;
         b.spans = spans;
@@ -307,40 +349,79 @@ const Builder = struct {
 
     /// The element at `position` of the uncut text.
     fn placeAt(b: *Builder, position: u64) OOM!?Place {
-        for (b.spans, b.raw_parts, 0..) |span, part, i| {
-            if (position < span.start or position - span.start >= span.length) continue;
-            return .{ .part = @intCast(i), .fragment = try b.anchor(part, @intCast(i), @intCast(position - span.start), position) };
+        // The last part that starts at or before it.
+        var low: usize = 0;
+        var high: usize = b.spans.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (b.spans[middle].start <= position) low = middle + 1 else high = middle;
         }
-        return null;
+        if (low == 0) return null;
+        const i = low - 1;
+        const span = b.spans[i];
+        if (position - span.start >= span.length) return null;
+        return .{ .part = @intCast(i), .fragment = try b.anchor(@intCast(i), @intCast(position - span.start), position) };
+    }
+
+    /// The start tags of a part, read once: many links lead into one part.
+    fn tagsOf(b: *Builder, part_index: u32) OOM![]const Tag {
+        if (b.tags[part_index]) |known| return known;
+        const part = b.raw_parts[part_index];
+        var tags: std.ArrayList(Tag) = .empty;
+        var at: usize = 0;
+        var anchorable: ?u32 = null;
+        while (mem.indexOfScalarPos(u8, part, at, '<')) |lt| {
+            at = lt + 1;
+            if (lt + 1 >= part.len or !std.ascii.isAlphabetic(part[lt + 1])) continue;
+            const close = tagEnd(part, lt);
+            at = close;
+            const text = part[lt..close];
+            var name_end: usize = 1;
+            while (name_end < text.len and !std.ascii.isWhitespace(text[name_end]) and text[name_end] != '/' and text[name_end] != '>') name_end += 1;
+            const name = text[1..name_end];
+            var tag: Tag = .{
+                .start = lt,
+                .end = close,
+                .name_end = lt + name_end,
+                .root = mem.eql(u8, name, "body") or mem.eql(u8, name, "html"),
+                .id = attribute(text, "id"),
+                .aid = attribute(text, "aid"),
+                .anchorable = null,
+            };
+            // Real ids are a few bytes; every link to one repeats it.
+            if (tag.aid) |v| if (v.len > max_id) {
+                tag.aid = null;
+            };
+            if (tag.root or tag.id != null or tag.aid != null) anchorable = @intCast(tags.items.len);
+            tag.anchorable = anchorable;
+            try tags.append(b.a, tag);
+        }
+        b.tags[part_index] = tags.items;
+        return tags.items;
     }
 
     /// The id of the element that starts at or contains `offset`, giving it
     /// one if needed; else of the nearest element before it that has one.
-    fn anchor(b: *Builder, part: []const u8, part_index: u32, offset: usize, position: u64) OOM![]const u8 {
-        var end = offset + 1;
-        var first = true;
-        while (mem.lastIndexOfScalar(u8, part[0..end], '<')) |lt| {
-            end = lt;
-            if (lt + 1 >= part.len or !std.ascii.isAlphabetic(part[lt + 1])) continue;
-            const close = tagEnd(part, lt);
-            const tag = part[lt..close];
-            var name_end: usize = 1;
-            while (name_end < tag.len and !std.ascii.isWhitespace(tag[name_end]) and tag[name_end] != '/' and tag[name_end] != '>') name_end += 1;
-            const name = tag[1..name_end];
-            const here = first and close > offset;
-            first = false;
-            if (mem.eql(u8, name, "body") or mem.eql(u8, name, "html")) return "";
-            if (attribute(tag, "id")) |id| return b.a.dupe(u8, id);
-            const aid = attribute(tag, "aid");
-            if (!here and aid == null) continue;
-            const slot = try b.added.getOrPut(b.a, (@as(u64, part_index) << 32) | (lt + name_end));
-            if (!slot.found_existing) slot.value_ptr.* = .{
-                .at = lt + name_end,
-                .id = if (aid) |v| try std.fmt.allocPrint(b.a, "aid-{s}", .{v}) else try std.fmt.allocPrint(b.a, "kf8-{d}", .{position}),
-            };
-            return slot.value_ptr.id;
+    fn anchor(b: *Builder, part_index: u32, offset: usize, position: u64) OOM![]const u8 {
+        const tags = try b.tagsOf(part_index);
+        var low: usize = 0;
+        var high: usize = tags.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (tags[middle].start <= offset) low = middle + 1 else high = middle;
         }
-        return "";
+        if (low == 0) return "";
+        var tag = tags[low - 1];
+        const inside = tag.end > offset;
+        if (!inside) tag = tags[tag.anchorable orelse return ""];
+        if (tag.root) return "";
+        if (tag.id) |id| return if (id.len > max_id) "" else id;
+        const slot = try b.added.getOrPut(b.a, (@as(u64, part_index) << 32) | tag.name_end);
+        if (!slot.found_existing) slot.value_ptr.* = .{
+            .at = tag.name_end,
+            .id = if (tag.aid) |v| try std.fmt.allocPrint(b.a, "aid-{s}", .{v}) else try std.fmt.allocPrint(b.a, "kf8-{d}", .{position}),
+        };
+        return slot.value_ptr.id;
     }
 
     fn findLinks(b: *Builder, data: []const u8) OOM!void {
@@ -363,15 +444,11 @@ const Builder = struct {
 
     /// Adds the ids and replaces `kindle:` links.
     fn rewrite(b: *Builder, data: []const u8, part: ?u32, flows: []const []const u8) OOM![]const u8 {
-        var anchors: std.ArrayList(Anchor) = .empty;
+        var anchors: []const u64 = &.{};
         if (part) |p| {
-            var it = b.added.iterator();
-            while (it.next()) |entry| if (entry.key_ptr.* >> 32 == p) try anchors.append(b.a, entry.value_ptr.*);
-            mem.sort(Anchor, anchors.items, {}, struct {
-                fn less(_: void, x: Anchor, y: Anchor) bool {
-                    return x.at < y.at;
-                }
-            }.less);
+            const from = lowerBound(b.order, @as(u64, p) << 32);
+            const to = lowerBound(b.order, (@as(u64, p) + 1) << 32);
+            anchors = b.order[from..to];
         }
         var out: std.ArrayList(u8) = .empty;
         var copied: usize = 0;
@@ -379,8 +456,8 @@ const Builder = struct {
         var search: usize = 0;
         while (true) {
             const link = mem.indexOfPos(u8, data, search, "kindle:") orelse data.len;
-            while (next_anchor < anchors.items.len and anchors.items[next_anchor].at <= link) : (next_anchor += 1) {
-                const add = anchors.items[next_anchor];
+            while (next_anchor < anchors.len and b.added.get(anchors[next_anchor]).?.at <= link) : (next_anchor += 1) {
+                const add = b.added.get(anchors[next_anchor]).?;
                 if (add.at < copied) continue;
                 try out.appendSlice(b.a, data[copied..add.at]);
                 try out.print(b.a, " id=\"{s}\"", .{add.id});
@@ -415,8 +492,15 @@ const Builder = struct {
                     const flow = flows[@intCast(n)];
                     return try flowName(b.a, @intCast(n), mem.indexOf(u8, flow[0..@min(flow.len, 1024)], "<svg") != null);
                 }
-                for (b.embeds.items) |e| if (e.number == n) return e.name;
-                return null;
+                // Listed in the order of their numbers.
+                var low: usize = 0;
+                var high: usize = b.embeds.items.len;
+                while (low < high) {
+                    const middle = low + (high - low) / 2;
+                    if (b.embeds.items[middle].number < n) low = middle + 1 else high = middle;
+                }
+                if (low == b.embeds.items.len or b.embeds.items[low].number != n) return null;
+                return b.embeds.items[low].name;
             }
         }
         return null;

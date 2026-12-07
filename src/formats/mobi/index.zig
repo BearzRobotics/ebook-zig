@@ -15,7 +15,10 @@ const palmdb = @import("palmdb.zig");
 pub const Error = error{ Corrupt, TooManyEntries, OutOfMemory };
 
 /// Entries one index may hold.
-pub const max_entries = 1 << 18;
+pub const max_entries = 1 << 17;
+
+/// Longer strings are cut: each entry that names one keeps a copy.
+const max_string = 1024;
 
 pub const Tag = struct { id: u8, values: []const u32 };
 
@@ -48,7 +51,10 @@ pub const Index = struct {
         var pos: usize = offset & 0xffff;
         const length = variable(i.strings[record], &pos) orelse return null;
         if (length > i.strings[record].len - pos) return null;
-        return i.strings[record][pos..][0..length];
+        var end: usize = @min(length, max_string);
+        // Not in the middle of a UTF-8 sequence.
+        while (end < length and end > 0 and i.strings[record][pos + end] & 0xc0 == 0x80) end -= 1;
+        return i.strings[record][pos..][0..end];
     }
 };
 
@@ -112,10 +118,14 @@ pub fn read(gpa: mem.Allocator, db: *const palmdb.Database, first: usize) Error!
         if (idxt > record.len or !mem.startsWith(u8, record[idxt..], "IDXT")) return error.Corrupt;
         if (count > (record.len - idxt - 4) / 2) return error.Corrupt;
         if (count > max_entries - entries.items.len) return error.TooManyEntries;
+        // Entries follow one another; an entry ends where the next starts, so
+        // what is read from a record cannot exceed the record.
+        const offsets = record[idxt + 4 ..];
         for (0..count) |n| {
-            const start = mem.readInt(u16, record[idxt + 4 + n * 2 ..][0..2], .big);
-            if (start >= idxt) return error.Corrupt;
-            try entries.append(a, try readEntry(a, record[start..idxt], defs, control_bytes));
+            const start = mem.readInt(u16, offsets[n * 2 ..][0..2], .big);
+            const end = if (n + 1 < count) mem.readInt(u16, offsets[(n + 1) * 2 ..][0..2], .big) else idxt;
+            if (start >= end or end > idxt) return error.Corrupt;
+            try entries.append(a, try readEntry(a, record[start..end], defs, control_bytes));
         }
     }
     return .{ .arena = arena, .entries = entries.items, .strings = strings };

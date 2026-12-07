@@ -117,10 +117,13 @@ pub const Package = struct {
             if (!mem.eql(u8, el.name.local, "itemref")) continue;
             try spine.append(a, item_index.get(el.attr("idref") orelse ""));
         }
+        const own_path = try a.dupe(u8, path);
+        const unique_identifier = try a.dupe(u8, root.attr("unique-identifier") orelse "");
         return .{
+            // Copied last: it must hold everything allocated from it.
             .arena = arena,
-            .path = try a.dupe(u8, path),
-            .unique_identifier = try a.dupe(u8, root.attr("unique-identifier") orelse ""),
+            .path = own_path,
+            .unique_identifier = unique_identifier,
             .dc = dc.items,
             .meta = meta.items,
             .items = items.items,

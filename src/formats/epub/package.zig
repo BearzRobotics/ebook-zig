@@ -224,6 +224,10 @@ pub const Package = struct {
     spine: []const Itemref,
     guide: []const Reference,
     item_index: std.StringHashMapUnmanaged(u32),
+    /// Declared prefixes; of repeated ones the first counts.
+    prefix_index: std.StringHashMapUnmanaged([]const u8),
+    /// The first refining `meta` for each id and property.
+    refinement_index: std.StringHashMapUnmanaged(u32),
 
     /// Parses `bytes`, the contents of the package document found at `path`.
     pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Package {
@@ -269,9 +273,22 @@ pub const Package = struct {
             .spine = &.{},
             .guide = &.{},
             .item_index = .empty,
+            .prefix_index = .empty,
+            .refinement_index = .empty,
         };
 
+        for ([_]?*const xmldoc.Element{ root.childNs(opf_ns, "metadata"), manifest_el, spine_el, root.childNs(opf_ns, "guide") }) |list| {
+            var children = (list orelse continue).elements();
+            var n: u32 = 0;
+            while (children.next()) |_| : (n += 1) {
+                if (n == limits.max_package_entries) {
+                    Diagnostic.report(diag, .limit_package_entries, path, null);
+                    return error.LimitExceeded;
+                }
+            }
+        }
         if (root.childNs(opf_ns, "metadata")) |metadata_el| try pkg.readMetadata(a, metadata_el);
+        try pkg.buildIndexes(a);
 
         var items: std.ArrayList(Item) = .empty;
         var it = manifest_el.elements();
@@ -376,15 +393,35 @@ pub const Package = struct {
         p.links = links.items;
     }
 
-    /// The vocabulary URL a prefix stands for: as declared in `prefix`
-    /// (D.1.4), else the reserved meaning.
-    pub fn vocabulary(p: *const Package, prefix_name: []const u8) ?[]const u8 {
+    fn buildIndexes(p: *Package, a: mem.Allocator) mem.Allocator.Error!void {
         var tokens = mem.tokenizeAny(u8, p.prefix, " \t\r\n");
         while (tokens.next()) |token| {
             if (token[token.len - 1] != ':') continue;
             const url = tokens.next() orelse break;
-            if (mem.eql(u8, token[0 .. token.len - 1], prefix_name)) return url;
+            const slot = try p.prefix_index.getOrPut(a, token[0 .. token.len - 1]);
+            if (!slot.found_existing) slot.value_ptr.* = url;
         }
+        for (p.metas, 0..) |m, i| {
+            if (m.refines.len < 2 or m.refines[0] != '#') continue;
+            const key = try std.fmt.allocPrint(a, "{s}\x00{s}", .{ m.refines[1..], m.property });
+            const slot = try p.refinement_index.getOrPut(a, key);
+            if (!slot.found_existing) slot.value_ptr.* = @intCast(i);
+        }
+    }
+
+    /// The first `meta` that refines `id` with `property`. Unlike
+    /// `refinements`, this does not scan the metadata.
+    pub fn refinement(p: *const Package, id: []const u8, property: []const u8) ?*const Meta {
+        var buffer: [512]u8 = undefined;
+        if (id.len == 0) return null;
+        const key = std.fmt.bufPrint(&buffer, "{s}\x00{s}", .{ id, property }) catch return null;
+        return &p.metas[p.refinement_index.get(key) orelse return null];
+    }
+
+    /// The vocabulary URL a prefix stands for: as declared in `prefix`
+    /// (D.1.4), else the reserved meaning.
+    pub fn vocabulary(p: *const Package, prefix_name: []const u8) ?[]const u8 {
+        if (p.prefix_index.get(prefix_name)) |url| return url;
         for (reserved_prefixes) |r| if (mem.eql(u8, r[0], prefix_name)) return r[1];
         return null;
     }
@@ -414,8 +451,7 @@ pub const Package = struct {
     /// Null if there is none, including when the chain loops.
     pub fn contentDocument(p: *const Package, item: *const Item) ?*const Item {
         var current = item;
-        // A chain without a loop is no longer than the manifest.
-        for (0..p.items.len) |_| {
+        for (0..max_fallback_chain) |_| {
             if (isContentDocument(current.media_type)) return current;
             if (current.fallback.len == 0) return null;
             current = p.findItem(current.fallback) orelse return null;
@@ -445,6 +481,13 @@ pub const Package = struct {
         return null;
     }
 };
+
+/// Real fallback chains are one or two long; a loop ends here too.
+pub const max_fallback_chain = 32;
+
+/// Longest path `resolveHref` produces. Real ones are far shorter; each
+/// reference keeps its own copy, so this bounds their memory.
+pub const max_path_bytes = 1024;
 
 pub fn isContentDocument(media_type: []const u8) bool {
     return mem.eql(u8, media_type, "application/xhtml+xml") or mem.eql(u8, media_type, "image/svg+xml");
@@ -551,10 +594,11 @@ pub fn resolveHref(a: mem.Allocator, base: []const u8, href: []const u8) mem.All
     const rel = href[0..end];
     if (rel.len == 0 or rel[0] == '/') return .invalid;
 
-    const decoded = try a.alloc(u8, rel.len);
+    var decoded: [3 * max_path_bytes]u8 = undefined;
     var n: usize = 0;
     var i: usize = 0;
     while (i < rel.len) : (n += 1) {
+        if (n == decoded.len) return .invalid;
         if (rel[i] == '%') {
             if (i + 2 >= rel.len) return .invalid;
             const hi = std.fmt.charToDigit(rel[i + 1], 16) catch return .invalid;
@@ -567,24 +611,27 @@ pub fn resolveHref(a: mem.Allocator, base: []const u8, href: []const u8) mem.All
         }
     }
 
-    // Segment stack over the base directory then the relative path.
-    var segs: std.ArrayList([]const u8) = .empty;
-    var parts = mem.splitScalar(u8, base, '/');
-    while (parts.next()) |s| if (s.len != 0) try segs.append(a, s);
-    parts = mem.splitScalar(u8, decoded[0..n], '/');
-    while (parts.next()) |s| {
-        if (s.len == 0 or mem.eql(u8, s, ".")) continue;
-        if (mem.eql(u8, s, "..")) {
-            if (segs.items.len == 0) return .invalid;
-            segs.items.len -= 1;
-            continue;
+    // The base directory then the relative path, built in place.
+    var out: [max_path_bytes]u8 = undefined;
+    var len: usize = 0;
+    for ([_][]const u8{ base, decoded[0..n] }, 0..) |source, which| {
+        var parts = mem.splitScalar(u8, source, '/');
+        while (parts.next()) |s| {
+            if (s.len == 0 or (which == 1 and mem.eql(u8, s, "."))) continue;
+            if (which == 1 and mem.eql(u8, s, "..")) {
+                if (len == 0) return .invalid;
+                len = mem.lastIndexOfScalar(u8, out[0..len], '/') orelse 0;
+                continue;
+            }
+            const slash = @intFromBool(len != 0);
+            if (s.len + slash > out.len - len) return .invalid;
+            if (slash != 0) out[len] = '/';
+            @memcpy(out[len + slash ..][0..s.len], s);
+            len += slash + s.len;
         }
-        try segs.append(a, s);
     }
-    if (segs.items.len == 0) return .invalid;
-    const joined = try mem.join(a, "/", segs.items);
-    if (zip.checkName(joined) != null) return .invalid;
-    return .{ .archive = joined };
+    if (len == 0 or zip.checkName(out[0..len]) != null) return .invalid;
+    return .{ .archive = try a.dupe(u8, out[0..len]) };
 }
 
 // ---------------------------------------------------------------- tests

@@ -36,7 +36,13 @@ pub fn global(pkg: *const package.Package) Presentation {
 /// The settings for one spine item: the global ones with its overrides. Of
 /// conflicting overrides the first counts (EPUB RS 3.3, spine overrides).
 pub fn of(pkg: *const package.Package, itemref: *const package.Itemref) Presentation {
-    var p = global(pkg);
+    return override(global(pkg), pkg, itemref);
+}
+
+/// Like `of`, for a caller going through the whole spine: `global` reads all
+/// the metadata, so get it once.
+pub fn override(base: Presentation, pkg: *const package.Package, itemref: *const package.Itemref) Presentation {
+    var p = base;
     var layout: ?Layout = null;
     var orientation: ?Orientation = null;
     var spread: ?Spread = null;

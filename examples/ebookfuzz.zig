@@ -108,6 +108,10 @@ fn exercise(gpa: mem.Allocator, input: []const u8) !void {
                 from = r.end;
             }
         }
+        for (b.blocks) |block| for (block.cells) |cell| {
+            if (cell.start < block.start or cell.end < cell.start or cell.end > block.end) @panic("cell range");
+        };
+        for (b.notes) |note| if (note.first > note.end or note.end > b.blocks.len) @panic("note range");
         for (b.anchors) |anchor| if (anchor.offset > b.text.len) @panic("anchor");
         if (!std.unicode.utf8ValidateSlice(b.text)) @panic("not UTF-8");
     }
@@ -128,12 +132,13 @@ fn damage(gpa: mem.Allocator, random: std.Random, original: []const u8) ![]u8 {
     errdefer out.deinit(gpa);
     try out.appendSlice(gpa, original);
     const words = [_][]const u8{
-        "\x00\x00\x00\x00", "\xff\xff\xff\xff", "\x7f\xff\xff\xff", "\x80\x00",     "<",                           ">",
-        "\"",               "'",                "</p>",             "<a href='#'>", "#",                           "%",
-        "..",               "/",                "{",                "(",            "url(",                        "@import ",
-        "&#x10FFFF;",       "id=\"a\"",         "idref=\"a\"",      "fallback=\"",  "npt=9999999",                 "99999999999999999999",
-        "<img src='x'/>",   "<br/>",            "<pre>",            "<hr/>",        " ~ + > ",                     ":first-child",
-        "display:none;",    "margin:9e99em;",   "font:1px/",        "<table><tr>",  "<ol start='4294967295'><li>",
+        "\x00\x00\x00\x00", "\xff\xff\xff\xff",                                 "\x7f\xff\xff\xff",     "\x80\x00",     "<",                           ">",
+        "\"",               "'",                                                "</p>",                 "<a href='#'>", "#",                           "%",
+        "..",               "/",                                                "{",                    "(",            "url(",                        "@import ",
+        "&#x10FFFF;",       "id=\"a\"",                                         "idref=\"a\"",          "fallback=\"",  "npt=9999999",                 "99999999999999999999",
+        "<img src='x'/>",   "<br/>",                                            "<pre>",                "<hr/>",        " ~ + > ",                     ":first-child",
+        "display:none;",    "margin:9e99em;",                                   "<td colspan='99999'>", "</tr>",        " role='doc-footnote'",        " hidden=''",
+        "<td><hr/>",        "<svg xmlns='http://www.w3.org/2000/svg'><image/>", "font:1px/",            "<table><tr>",  "<ol start='4294967295'><li>",
     };
     for (0..random.intRangeAtMost(u8, 1, 8)) |_| {
         const len = out.items.len;

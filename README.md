@@ -14,7 +14,7 @@ tested.
 |---|---|
 | Read | EPUB 2 and 3, DAISY 2.02 and 3, MOBI, AZW3/KF8; zipped or, for EPUB and DAISY, unzipped |
 | One model | metadata, cover, resources, reading order, contents, page list, landmarks |
-| Content | any text document as a flat list of blocks: headings, paragraphs, lists, pictures, links, anchors |
+| Content | any text document as a flat list of blocks: headings, paragraphs, lists, tables, notes, pictures, links, anchors; language and direction |
 | Audio books | media overlays and DAISY timing as a timeline and a player state machine; you supply the audio output |
 | Styles | CSS syntax; computed styles for a small set of properties (`docs/decisions/0007-blocks-and-styling.md`) |
 | Check | a subset of EPUB's rules; basic checks for the other formats |
@@ -50,6 +50,9 @@ for (book.sections) |section| {
   `book.cover` is the cover picture's index, if the book names one.
 - `doc.text` keeps the book's soft hyphens (U+00AD): skip them when searching,
   and show them only where a line breaks.
+- A run with `noteref` links to a footnote or endnote: `note(fragment)` on the
+  target's blocks gives its range. Do not show a note's blocks in place when it
+  is `hidden`.
 - A contents entry is a resource and a fragment: `doc.anchor(fragment)` is its
   offset in `doc.text`. Offsets are not promised to survive a new version of
   the library before 0.1.0.

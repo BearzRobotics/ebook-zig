@@ -153,6 +153,83 @@ test "invisible content and reversed lists" {
     for ([_]u32{ 3, 2, 1, 9, 4, 3 }, b.blocks[1..]) |want, got| try testing.expectEqual(want, got.ordinal.?);
 }
 
+test "footnotes, their references and hidden notes" {
+    var b = try blocksOf("<style>.gone { display: none }</style>",
+        \\<p>Text<a xmlns:epub="http://www.idpf.org/2007/ops" epub:type="noteref" href="#n1">1</a>
+        \\<a role="doc-noteref" href="#n2">2</a> <a href="#n1">plain</a></p>
+        \\<aside xmlns:epub="http://www.idpf.org/2007/ops" epub:type="footnote" id="n1"><p>one</p><p>more</p></aside>
+        \\<div class="gone" id="box"><p>unseen</p><ol><li role="doc-endnote" id="n2">two</li></ol></div>
+        \\<p>after</p>
+    , "");
+    defer b.deinit();
+    try testing.expectEqual(5, b.blocks.len);
+    var refs: usize = 0;
+    for (b.blocks[0].runs) |r| refs += @intFromBool(r.noteref);
+    try testing.expectEqual(2, refs);
+    const one = b.note("n1").?;
+    try testing.expectEqual(.footnote, one.kind);
+    try testing.expectEqual(1, one.first);
+    try testing.expectEqual(3, one.end);
+    try testing.expect(!one.hidden);
+    const two = b.note("n2").?;
+    try testing.expectEqual(.endnote, two.kind);
+    try testing.expect(two.hidden);
+    try testing.expectEqualStrings("two", textOf(&b, two.first));
+    try testing.expectEqual(1, b.blocks[two.first].note.?);
+    try testing.expect(b.blocks[4].note == null);
+    try testing.expectEqualStrings("after", textOf(&b, 4));
+    try testing.expect(b.anchor("box") != null);
+}
+
+test "text transform, direction and language" {
+    var b = try blocksOf("<style>h1 { text-transform: uppercase } .r { direction: rtl }</style>",
+        \\<h1>title</h1><div dir="rtl" lang="ar"><p>x <span dir="ltr" xml:lang="en">word</span></p></div>
+        \\<p class="r">y</p><p dir="auto">z</p>
+    , "");
+    defer b.deinit();
+    try testing.expectEqualStrings("title", textOf(&b, 0));
+    try testing.expectEqual(.uppercase, b.blocks[0].runs[0].transform);
+    try testing.expectEqual(.rtl, b.blocks[1].style.direction);
+    try testing.expectEqualStrings("ar", b.blocks[1].lang);
+    try testing.expectEqualStrings("en", b.blocks[1].runs[1].lang);
+    try testing.expectEqual(.ltr, b.blocks[1].runs[1].direction);
+    try testing.expectEqual(.rtl, b.blocks[2].style.direction);
+    try testing.expectEqualStrings("", b.blocks[2].lang);
+    try testing.expectEqual(.auto, b.blocks[3].style.direction);
+}
+
+test "table cells keep their columns" {
+    var b = try blocksOf("", "<table><tr><th colspan='2'>head</th><th>h</th></tr>" ++
+        "<tr><td></td><td rowspan='2'><p>a</p><p>b</p></td><td> </td></tr><tr><td/><td/></tr>" ++
+        "<tr><td colspan='0'><table><tr><td>in</td><td>ner</td></tr></table></td></tr></table>", "");
+    defer b.deinit();
+    try testing.expectEqual(3, b.blocks.len);
+    const head = b.blocks[0].cells;
+    try testing.expectEqual(2, head.len);
+    try testing.expect(head[0].header);
+    try testing.expectEqual(2, head[0].columns);
+    try testing.expectEqualStrings("head", b.text[head[0].start..head[0].end]);
+    const row = b.blocks[1].cells;
+    try testing.expectEqualStrings("\ta b\t", textOf(&b, 1));
+    try testing.expectEqual(3, row.len);
+    try testing.expectEqual(row[0].start, row[0].end);
+    try testing.expectEqualStrings("a b", b.text[row[1].start..row[1].end]);
+    try testing.expectEqual(2, row[1].rows);
+    try testing.expectEqual(1, b.blocks[2].cells.len);
+    try testing.expectEqual(1, b.blocks[2].cells[0].columns);
+    try testing.expectEqualStrings("in ner", textOf(&b, 2));
+}
+
+test "nothing inside a cell ends its row" {
+    var b = try blocksOf("", "<table><tr><td>a<hr/>b</td><td><svg xmlns='http://www.w3.org/2000/svg'><image href='i.png'/><text>c</text></svg></td>" ++
+        "<td><img src='i.png' alt='d'/><div hidden=''><p role='doc-footnote'>gone</p></div><hr/></td></tr></table>", "");
+    defer b.deinit();
+    try testing.expectEqual(1, b.blocks.len);
+    try testing.expectEqualStrings("a b\tc\td", textOf(&b, 0));
+    try testing.expectEqual(3, b.blocks[0].cells.len);
+    try testing.expectEqual(0, b.notes.len);
+}
+
 test "inline SVG gives its pictures and words" {
     var b = try blocksOf("", "<svg xmlns='http://www.w3.org/2000/svg'><title>no</title><style>x{}</style><image href='i.png'/><g><text>Two <tspan>words</tspan></text></g></svg>", "");
     defer b.deinit();
@@ -235,7 +312,8 @@ test "hostile input, wrong resources and out of memory" {
     var slow = try blocksOf("<style>z div div div div div div div div { color: red }</style>", deep.items, "");
     slow.deinit();
 
-    const file = try bookOf("<link rel='stylesheet' href='s.css'/>", "<ul><li id='a'>a<img src='i.png' alt=''/>b</li></ul><p style='color: red'>\u{9b}c</p>", "p { x: y } [");
+    const file = try bookOf("<link rel='stylesheet' href='s.css'/>", "<ul><li id='a'>a<img src='i.png' alt=''/>b</li></ul><table><tr><td/><td lang='fr'>t</td></tr></table><div hidden='hidden'><p role='doc-footnote' id='f'>n</p></div>" ++
+        "<p style='color: red'>\u{9b}c</p>", "p { x: y } [");
     defer testing.allocator.free(file);
     var p = try Publication.open(testing.allocator, file, .{}, null);
     defer p.deinit();

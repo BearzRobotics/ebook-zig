@@ -43,7 +43,37 @@ pub const Run = struct {
     /// The first family asked for; "" for the reader's.
     font_family: []const u8,
     color: ?style.Color,
+    /// To be applied when shown; `text` is as the book writes it.
+    transform: style.Transform = .none,
+    direction: style.Direction = .ltr,
+    /// BCP 47, as the document says; "" if it does not.
+    lang: []const u8 = "",
     link: ?Link,
+    /// The link calls for a note: see `Blocks.notes` of its target.
+    noteref: bool = false,
+};
+
+/// A cell of a table row. In `text` cells are separated by tabs.
+pub const Cell = struct {
+    start: u32,
+    end: u32,
+    header: bool,
+    columns: u16,
+    /// 0 for all the rows left.
+    rows: u16,
+};
+
+pub const NoteKind = enum { footnote, endnote };
+
+/// A footnote or endnote, from `epub:type`, its ARIA role or DTBook.
+pub const Note = struct {
+    id: []const u8,
+    kind: NoteKind,
+    /// Its blocks are `blocks[first..end]`.
+    first: u32,
+    end: u32,
+    /// The book hides it: show it when asked for, not where it stands.
+    hidden: bool,
 };
 
 pub const Kind = enum { paragraph, heading, list_item, pre, table_row, image, rule };
@@ -74,6 +104,13 @@ pub const Block = struct {
     style: style.Computed,
     image: ?Image,
     runs: []const Run,
+    /// Of a table row.
+    cells: []const Cell = &.{},
+    /// BCP 47, as the document says; "" if it does not. The direction is in
+    /// `style`.
+    lang: []const u8 = "",
+    /// The note this block is part of, as an index into `Blocks.notes`.
+    note: ?u32 = null,
 };
 
 pub const Anchor = struct { id: []const u8, offset: u32 };
@@ -84,6 +121,13 @@ pub const Blocks = struct {
     blocks: []const Block,
     /// Every id of the document, in order.
     anchors: []const Anchor,
+    notes: []const Note,
+
+    /// The note a `noteref` link's fragment names.
+    pub fn note(b: *const Blocks, id: []const u8) ?Note {
+        for (b.notes) |n| if (mem.eql(u8, n.id, id)) return n;
+        return null;
+    }
 
     pub fn deinit(b: *Blocks) void {
         b.arena.deinit();
@@ -110,6 +154,7 @@ pub const Blocks = struct {
 
 const xlink_ns = "http://www.w3.org/1999/xlink";
 const mathml_ns = "http://www.w3.org/1998/Math/MathML";
+const ops_ns = "http://www.idpf.org/2007/ops";
 /// Elements nested deeper are left out; only a raised XML limit reaches it.
 const max_depth = 512;
 const max_sheets = 64;
@@ -152,7 +197,7 @@ pub fn build(gpa: mem.Allocator, p: *Publication, resource: u32, diag: ?*Diagnos
     try b.close();
     try b.placeAnchors();
 
-    return .{ .arena = arena, .text = b.text.items, .blocks = b.blocks.items, .anchors = b.anchors.items };
+    return .{ .arena = arena, .text = b.text.items, .blocks = b.blocks.items, .anchors = b.anchors.items, .notes = b.notes.items };
 }
 
 /// What the blocks made inside an element are.
@@ -164,6 +209,7 @@ const Shape = struct {
     /// Set once a block of this shape has been made.
     made: ?*bool = null,
     interrupted: ?*bool = null,
+    lang: []const u8 = "",
 };
 
 const Counter = struct {
@@ -186,6 +232,12 @@ const Context = struct {
     link: ?Link = null,
     code: bool = false,
     in_row: bool = false,
+    in_cell: bool = false,
+    lang: []const u8 = "",
+    noteref: bool = false,
+    note: ?u32 = null,
+    /// Inside something the book hides: only notes come out.
+    concealed: bool = false,
     /// DTBook's heading level.
     section: u8 = 0,
 };
@@ -213,6 +265,8 @@ const Builder = struct {
     runs: std.ArrayList(Run) = .empty,
     space: bool = false,
     page_break: bool = false,
+    cells: std.ArrayList(Cell) = .empty,
+    notes: std.ArrayList(Note) = .empty,
     families: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     // -------------------------------------------------------- sheets
@@ -281,6 +335,9 @@ const Builder = struct {
         if (el.attr("align")) |v| for ([_][]const u8{ "left", "right", "center", "justify" }) |known| {
             if (std.ascii.eqlIgnoreCase(v, known)) try out.print(b.temp, "text-align:{s};", .{known});
         };
+        if (el.attr("dir")) |v| for ([_][]const u8{ "ltr", "rtl", "auto" }) |known| {
+            if (std.ascii.eqlIgnoreCase(v, known)) try out.print(b.temp, "direction:{s};", .{known});
+        };
         if (mem.eql(u8, name, "font")) {
             if (el.attr("color")) |v| if (plain(v, "#")) try out.print(b.temp, "color:{s};", .{v});
             if (el.attr("face")) |v| if (plain(v, " -")) try out.print(b.temp, "font-family:\"{s}\";", .{v});
@@ -316,11 +373,25 @@ const Builder = struct {
         const dtbook = mem.eql(u8, el.name.uri, content.dtbook_ns);
         if (dtbook and computed.display == .@"inline" and isDtbookBlock(name)) computed.display = if (mem.eql(u8, name, "li")) .list_item else .block;
 
-        if (el.attr("id") orelse el.attrNs(xmldoc.xml_namespace, "id")) |id| try b.addAnchor(id);
-        if (mem.eql(u8, name, "a")) if (el.attr("name")) |id| try b.addAnchor(id);
-        if (computed.display == .none or depth > max_depth) return b.hidden(el, 0);
+        const note = noteKind(el, dtbook);
+        const id = el.attr("id") orelse el.attrNs(xmldoc.xml_namespace, "id");
+        if (id) |v| try b.addAnchor(v);
+        if (mem.eql(u8, name, "a")) if (el.attr("name")) |v| try b.addAnchor(v);
 
         var in = outer;
+        if (el.attrNs(xmldoc.xml_namespace, "lang") orelse el.attr("lang")) |v| in.lang = try b.intern(v);
+        var concealed = false;
+        if (note != null and !outer.in_row and depth <= max_depth) {
+            // A note is kept even when hidden, to be popped up.
+            concealed = outer.concealed or computed.display == .none or computed.invisible;
+            if (computed.display == .none or computed.display == .@"inline") computed.display = .block;
+            if (concealed) computed.invisible = false;
+            in.concealed = false;
+        } else if (computed.display == .none or outer.concealed or depth > max_depth) {
+            in.computed = computed;
+            in.concealed = true;
+            return b.hidden(node, in, depth);
+        }
         in.computed = computed;
         if (depth == 0) in.root_size = computed.font_size;
 
@@ -337,9 +408,26 @@ const Builder = struct {
         }
         if (mem.eql(u8, name, "a")) {
             if (el.attr("href") orelse el.attrNs(xlink_ns, "href")) |href| in.link = try b.link(href);
+            if (hasType(el, "noteref") or hasRole(el, "doc-noteref")) in.noteref = in.link != null;
+        }
+        if (dtbook and (mem.eql(u8, name, "noteref") or mem.eql(u8, name, "annoref"))) {
+            if (el.attr("idref")) |ref| {
+                in.link = try b.link(if (mem.indexOfScalar(u8, ref, '#') != null) ref else try mem.concat(b.temp, u8, &.{ "#", ref }));
+                in.noteref = in.link != null;
+            }
         }
         if (mem.eql(u8, name, "code") or mem.eql(u8, name, "kbd") or mem.eql(u8, name, "samp") or mem.eql(u8, name, "tt")) in.code = true;
-        if ((mem.eql(u8, name, "td") or mem.eql(u8, name, "th")) and in.in_row) try b.cell();
+        // The index of the cell this element is.
+        var cell: ?usize = null;
+        if ((mem.eql(u8, name, "td") or mem.eql(u8, name, "th")) and in.in_row) {
+            if (in.in_cell) {
+                // A table inside a cell is only words in it.
+                b.space = true;
+            } else {
+                cell = try b.openCell(el, in);
+                in.in_cell = true;
+            }
+        } else if (in.in_row and computed.display != .@"inline") b.space = true;
 
         var number: Counter = .{};
         if (mem.eql(u8, name, "ul") or mem.eql(u8, name, "ol") or (dtbook and mem.eql(u8, name, "list"))) {
@@ -375,7 +463,7 @@ const Builder = struct {
                 .em => |e| e,
                 .percent => 0,
             };
-            var shape: Shape = .{ .style = computed, .interrupted = &interrupted, .level = in.list_depth };
+            var shape: Shape = .{ .style = computed, .interrupted = &interrupted, .level = in.list_depth, .lang = in.lang };
             if (computed.margin_left == .em) shape.style.margin_left = .{ .em = in.margin_left };
             if (computed.margin_right == .em) shape.style.margin_right = .{ .em = in.margin_right };
             if (headingLevel(name, dtbook, in.section)) |level| {
@@ -409,6 +497,20 @@ const Builder = struct {
         }
         if (mem.eql(u8, name, "hr")) return b.rule(in);
 
+        // The index of the note this element is.
+        var noted: ?usize = null;
+        if (note) |kind| if (block) {
+            noted = b.notes.items.len;
+            try b.notes.append(b.a, .{
+                .id = try b.a.dupe(u8, mem.trim(u8, id orelse "", " \t\r\n")),
+                .kind = kind,
+                .first = @intCast(b.blocks.items.len),
+                .end = @intCast(b.blocks.items.len),
+                .hidden = concealed,
+            });
+            in.note = @intCast(noted.?);
+        };
+
         var before: std.ArrayList(*const xmldoc.Element) = .empty;
         for (el.children) |child| switch (child) {
             .text, .cdata => |t| try b.add(t, in),
@@ -419,20 +521,51 @@ const Builder = struct {
             },
             else => {},
         };
+        if (cell) |i| b.cells.items[i].end = @intCast(b.text.items.len);
         if (block) {
             try b.close();
             if (computed.break_after == .page) b.page_break = true;
         }
+        if (noted) |i| b.notes.items[i].end = @intCast(b.blocks.items.len);
     }
 
-    /// Ids inside what is not shown still lead to the place.
-    fn hidden(b: *Builder, el: *const xmldoc.Element, depth: u32) OOM!void {
+    /// Ids inside what is not shown still lead to the place, and notes there
+    /// still come out.
+    fn hidden(b: *Builder, node: *const style.selector.Node, in: Context, depth: u32) OOM!void {
         if (depth > max_depth) return;
-        var it = el.elements();
+        var before: std.ArrayList(*const xmldoc.Element) = .empty;
+        var it = node.element.elements();
         while (it.next()) |child| {
-            if (child.attr("id")) |id| try b.addAnchor(id);
-            try b.hidden(child, depth + 1);
+            const next: style.selector.Node = .{ .element = child, .parent = node, .before = before.items };
+            if (noteKind(child, mem.eql(u8, child.name.uri, content.dtbook_ns)) != null) {
+                try b.element(&next, in, depth + 1);
+            } else {
+                if (child.attr("id")) |id| try b.addAnchor(id);
+                try b.hidden(&next, in, depth + 1);
+            }
+            try before.append(b.temp, child);
         }
+    }
+
+    fn hasWord(list: ?[]const u8, word: []const u8) bool {
+        var it = mem.tokenizeAny(u8, list orelse return false, " \t\r\n");
+        while (it.next()) |w| if (mem.eql(u8, w, word)) return true;
+        return false;
+    }
+
+    fn hasType(el: *const xmldoc.Element, word: []const u8) bool {
+        return hasWord(el.attrNs(ops_ns, "type"), word);
+    }
+
+    fn hasRole(el: *const xmldoc.Element, word: []const u8) bool {
+        return hasWord(el.attr("role"), word);
+    }
+
+    fn noteKind(el: *const xmldoc.Element, dtbook: bool) ?NoteKind {
+        if (dtbook) return if (mem.eql(u8, el.name.local, "note") or mem.eql(u8, el.name.local, "annotation")) .footnote else null;
+        if (hasType(el, "footnote") or hasRole(el, "doc-footnote")) return .footnote;
+        if (hasType(el, "endnote") or hasType(el, "rearnote") or hasRole(el, "doc-endnote")) return .endnote;
+        return null;
     }
 
     /// The pictures and words of inline SVG, as in a cover or a fixed page.
@@ -442,14 +575,15 @@ const Builder = struct {
         var it = el.elements();
         while (it.next()) |child| {
             if (child.attr("id")) |id| try b.addAnchor(id);
-            if (child.name.is(content.svg_ns, "image")) {
+            if (child.name.is(content.svg_ns, "image") and !in.in_row) {
                 try b.image(child.attr("href") orelse child.attrNs(xlink_ns, "href"), "", child, in);
             } else if (child.name.is(content.svg_ns, "text")) {
                 var words = in;
                 words.computed.preformatted = false;
-                try b.close();
+                // In a table row they are words of the cell.
+                if (in.in_row) b.space = true else try b.close();
                 try b.add(try child.textContent(b.temp), words);
-                try b.close();
+                if (in.in_row) b.space = true else try b.close();
             } else try b.svg(child, in, depth + 1);
         }
     }
@@ -509,6 +643,8 @@ const Builder = struct {
             .style = shape.style,
             .image = null,
             .runs = &.{},
+            .lang = shape.lang,
+            .note = in.note,
         };
         if (kind == .list_item) if (shape.made) |made| {
             if (made.*) {
@@ -519,13 +655,14 @@ const Builder = struct {
         };
         out.style.break_before = if (b.page_break) .page else if (shape.style.break_before == .page) .auto else shape.style.break_before;
         if (shape.style.break_after == .page) out.style.break_after = .auto;
-        out.style.font_family = try b.family(out.style.font_family);
+        out.style.font_family = try b.intern(out.style.font_family);
         b.page_break = false;
         if (shape.interrupted) |i| i.* = false;
         return out;
     }
 
-    fn family(b: *Builder, name: []const u8) OOM![]const u8 {
+    /// One copy, in what is returned, of a string that repeats.
+    fn intern(b: *Builder, name: []const u8) OOM![]const u8 {
         const slot = try b.families.getOrPut(b.temp, name);
         if (!slot.found_existing) {
             slot.value_ptr.* = try shown.clean(b.a, try b.a.dupe(u8, name), .one);
@@ -551,10 +688,17 @@ const Builder = struct {
             }
             if (block.style.break_before == .page) b.page_break = true;
             b.runs.clearRetainingCapacity();
+            b.cells.clearRetainingCapacity();
             return;
         }
         while (b.runs.items.len != 0 and b.runs.items[b.runs.items.len - 1].start >= block.end) _ = b.runs.pop();
         if (b.runs.items.len != 0) b.runs.items[b.runs.items.len - 1].end = block.end;
+        for (b.cells.items) |*c| {
+            c.start = @min(c.start, block.end);
+            c.end = @min(c.end, block.end);
+        }
+        block.cells = try b.a.dupe(Cell, b.cells.items);
+        b.cells.clearRetainingCapacity();
         block.runs = try b.a.dupe(Run, b.runs.items);
         b.runs.clearRetainingCapacity();
         try b.blocks.append(b.a, block);
@@ -624,14 +768,19 @@ const Builder = struct {
             .italic = c.italic,
             .code = in.code or std.ascii.findIgnoreCase(c.font_family, "mono") != null,
             .font_size = c.font_size,
-            .font_family = try b.family(c.font_family),
+            .font_family = try b.intern(c.font_family),
             .color = c.color,
+            .transform = c.text_transform,
+            .direction = c.direction,
+            .lang = in.lang,
             .link = in.link,
+            .noteref = in.noteref,
         };
         if (b.runs.items.len != 0) {
             const last = b.runs.items[b.runs.items.len - 1];
             if (last.bold == run.bold and last.italic == run.italic and last.code == run.code and last.font_size == run.font_size and
-                last.font_family.ptr == run.font_family.ptr and std.meta.eql(last.color, run.color) and sameLink(last.link, run.link)) return;
+                last.font_family.ptr == run.font_family.ptr and std.meta.eql(last.color, run.color) and sameLink(last.link, run.link) and
+                last.transform == run.transform and last.direction == run.direction and last.lang.ptr == run.lang.ptr and last.noteref == run.noteref) return;
         }
         try b.runs.append(b.temp, run);
     }
@@ -653,12 +802,26 @@ const Builder = struct {
         b.space = false;
     }
 
-    fn cell(b: *Builder) OOM!void {
-        const block = b.open orelse return;
-        if (b.text.items.len == block.start) return;
-        try b.text.append(b.a, '\t');
-        b.runs.items[b.runs.items.len - 1].end = @intCast(b.text.items.len);
+    /// Starts a cell, and the row's block with its first, so that empty cells
+    /// keep their column. A row with no words is dropped by `close`.
+    fn openCell(b: *Builder, el: *const xmldoc.Element, in: Context) OOM!usize {
+        if (b.open == null) b.open = try b.start(in, in.shape.kind);
+        if (b.cells.items.len != 0) {
+            b.cells.items[b.cells.items.len - 1].end = @intCast(b.text.items.len);
+            if (b.runs.items.len == 0) try b.style_(in);
+            try b.text.append(b.a, '\t');
+            b.runs.items[b.runs.items.len - 1].end = @intCast(b.text.items.len);
+        }
         b.space = false;
+        const columns = std.fmt.parseInt(u16, el.attr("colspan") orelse "1", 10) catch 1;
+        try b.cells.append(b.temp, .{
+            .start = @intCast(b.text.items.len),
+            .end = @intCast(b.text.items.len),
+            .header = mem.eql(u8, el.name.local, "th"),
+            .columns = std.math.clamp(columns, 1, 1000),
+            .rows = std.fmt.parseInt(u16, el.attr("rowspan") orelse "1", 10) catch 1,
+        });
+        return b.cells.items.len - 1;
     }
 
     fn image(b: *Builder, src: ?[]const u8, alt: []const u8, el: *const xmldoc.Element, in: Context) OOM!void {
@@ -685,7 +848,7 @@ const Builder = struct {
         // `alt` must not move when the text grows.
         block.image.?.alt = try b.a.dupe(u8, block.image.?.alt);
         if (in.link) |l| {
-            block.runs = try b.a.dupe(Run, &.{.{ .start = block.start, .end = block.end, .bold = false, .italic = false, .code = false, .font_size = in.computed.font_size, .font_family = "", .color = null, .link = l }});
+            block.runs = try b.a.dupe(Run, &.{.{ .start = block.start, .end = block.end, .bold = false, .italic = false, .code = false, .font_size = in.computed.font_size, .font_family = "", .color = null, .lang = in.lang, .link = l, .noteref = in.noteref }});
         }
         try b.blocks.append(b.a, block);
         if (interrupted) if (in.shape.interrupted) |i| {
@@ -699,6 +862,10 @@ const Builder = struct {
 
     fn rule(b: *Builder, in: Context) OOM!void {
         if (in.computed.invisible) return;
+        if (in.in_row) {
+            b.space = true;
+            return;
+        }
         try b.close();
         var block = try b.start(in, .rule);
         block.end = block.start;

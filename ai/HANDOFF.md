@@ -14,6 +14,10 @@ across threads) and control characters in shown strings, and adds
 MOBI books are converted at open and cut into `partNNNN.xhtml` resources, and
 `zip.Archive.findNormalized` has a new signature.
 
+Branch `rc2-fixes`, **not merged or released**, has what util-terminal reported
+on rc.2: `visibility: hidden`, reversed lists, and (all accepted by the
+maintainer) notes, `text-transform`, table cells, and direction and language.
+
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.
 

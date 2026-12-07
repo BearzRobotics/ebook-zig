@@ -22,6 +22,9 @@ pub const Length = union(enum) {
 pub const Display = enum { @"inline", block, list_item, none };
 pub const Align = enum { start, left, right, center, justify };
 pub const Break = enum { auto, page, avoid };
+pub const Transform = enum { none, uppercase, lowercase, capitalize };
+/// `auto` is HTML's `dir="auto"`: the first strong character decides.
+pub const Direction = enum { ltr, rtl, auto };
 pub const Color = struct { r: u8, g: u8, b: u8, a: u8 = 255 };
 
 pub const Computed = struct {
@@ -40,6 +43,8 @@ pub const Computed = struct {
     preformatted: bool = false,
     /// `visibility: hidden` or `collapse`.
     invisible: bool = false,
+    text_transform: Transform = .none,
+    direction: Direction = .ltr,
 
     // Not inherited.
     display: Display = .@"inline",
@@ -62,6 +67,8 @@ pub const Computed = struct {
             .text_indent = parent.text_indent,
             .preformatted = parent.preformatted,
             .invisible = parent.invisible,
+            .text_transform = parent.text_transform,
+            .direction = parent.direction,
         };
     }
 };
@@ -77,6 +84,8 @@ const Property = enum {
     text_indent,
     white_space,
     visibility,
+    text_transform,
+    direction,
     margin_top,
     margin_right,
     margin_bottom,
@@ -336,7 +345,8 @@ fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), d: css.Declaratio
         .{ "font-style", .font_style },          .{ "color", .color },
         .{ "text-align", .text_align },          .{ "text-indent", .text_indent },
         .{ "white-space", .white_space },        .{ "margin-top", .margin_top },
-        .{ "visibility", .visibility },          .{ "margin-right", .margin_right },
+        .{ "visibility", .visibility },          .{ "text-transform", .text_transform },
+        .{ "direction", .direction },            .{ "margin-right", .margin_right },
         .{ "margin-bottom", .margin_bottom },    .{ "margin-left", .margin_left },
         .{ "break-before", .break_before },      .{ "break-after", .break_after },
         .{ "page-break-before", .break_before }, .{ "page-break-after", .break_after },
@@ -478,6 +488,8 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
                 .text_indent => out.text_indent = f.text_indent,
                 .white_space => out.preformatted = f.preformatted,
                 .visibility => out.invisible = f.invisible,
+                .text_transform => out.text_transform = f.text_transform,
+                .direction => out.direction = f.direction,
                 .margin_top => out.margin_top = f.margin_top,
                 .margin_right => out.margin_right = f.margin_right,
                 .margin_bottom => out.margin_bottom = f.margin_bottom,
@@ -529,6 +541,17 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
         .visibility => if (keyword(v)) |k| {
             if (std.ascii.eqlIgnoreCase(k, "visible")) out.invisible = false;
             if (eqlAny(k, &.{ "hidden", "collapse" })) out.invisible = true;
+        },
+        .text_transform => if (keyword(v)) |k| {
+            inline for (std.enums.values(Transform)) |t| {
+                if (std.ascii.eqlIgnoreCase(k, @tagName(t))) out.text_transform = t;
+            }
+        },
+        // `auto` is not a CSS value; it comes from the `dir` hint.
+        .direction => if (keyword(v)) |k| {
+            inline for (std.enums.values(Direction)) |d| {
+                if (std.ascii.eqlIgnoreCase(k, @tagName(d))) out.direction = d;
+            }
         },
         inline .margin_top, .margin_right, .margin_bottom, .margin_left => |p| {
             if (length(v, out.font_size, root_size)) |l| @field(out, @tagName(p)) = l;

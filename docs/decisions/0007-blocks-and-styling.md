@@ -58,6 +58,25 @@ Selectors, cascade and inheritance for a subset; no layout.
 - Matching has a work limit, so a hostile sheet cannot make it quadratic
   without bound.
 
+## Added after 0.1.0-rc.2
+Requested by util-terminal and accepted by the maintainer (2026-12-07).
+
+- **Notes.** `notes[]` gives each footnote and endnote's id and blocks; a run
+  that calls for one has `noteref`. Taken from `epub:type`, the `doc-footnote`,
+  `doc-endnote` and `doc-noteref` roles, and DTBook's `note`, `annotation`,
+  `noteref` and `annoref`. Books often hide notes so that a reader can pop them
+  up, so a hidden note is **not** left out like other hidden content: its blocks
+  are there and `hidden` says not to show them in place. Notes marked only by
+  class names or plain links, as in MOBI, are not recognized.
+- **`text-transform`** is reported on runs, not applied, so `text` and its
+  offsets stay as the book wrote them.
+- **Table cells.** A row lists its cells: range, header or not, column and row
+  spans. Columns a row span takes from later rows are the viewer's to work out.
+  A picture in a cell is only its alternative text (none for inline SVG).
+- **Direction and language** on blocks and runs, from `dir`, CSS `direction`,
+  `lang` and `xml:lang`. Nothing is guessed: no `lang` gives "", and
+  `dir="auto"` is passed on as `auto`. No bidirectional reordering is done.
+
 ## Alternatives
 - **A tree with styles attached.** Keeps everything, but both viewers would
   flatten it again, and it is awkward to send between processes.

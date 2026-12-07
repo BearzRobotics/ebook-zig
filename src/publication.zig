@@ -13,6 +13,7 @@ const Error = diagnostics.Error;
 const Limits = @import("limits.zig").Limits;
 const detect = @import("detect.zig");
 const zip = @import("zip.zig");
+const shown = @import("text.zig");
 const Epub = @import("formats/epub/epub.zig").Epub;
 const package = @import("formats/epub/package.zig");
 const nav = @import("formats/epub/nav.zig");
@@ -61,7 +62,9 @@ pub const Claim = struct {
     value: []const u8,
 };
 
-/// Absent values are "" or empty. All text is UTF-8.
+/// Absent values are "" or empty. All text is UTF-8 without control
+/// characters (`description` keeps tabs and line feeds). The same holds for
+/// the labels of the contents trees.
 pub const Metadata = struct {
     titles: []const []const u8 = &.{},
     contributors: []const Contributor = &.{},
@@ -78,7 +81,8 @@ pub const Metadata = struct {
 };
 
 pub const Resource = struct {
-    /// A path inside the publication; see `local`.
+    /// A path inside the publication; see `local`. It is as stored, so unlike
+    /// the other strings of the model it may hold control characters.
     path: []const u8,
     /// As declared (EPUB) or inferred (others); "" if unknown.
     media_type: []const u8,
@@ -216,6 +220,14 @@ pub const Publication = struct {
             .kf8 => |*k| try b.kf8Book(k),
         }
         if (archiveOf(&source)) |a| try a.seal();
+        // One pass for every format, so that no string is forgotten.
+        const clean_arena = arena.allocator();
+        const description = try shown.clean(clean_arena, p.metadata.description, .many);
+        p.metadata = try scrub(clean_arena, p.metadata);
+        p.metadata.description = description;
+        p.toc = try scrub(clean_arena, p.toc);
+        p.page_list = try scrub(clean_arena, p.page_list);
+        p.landmarks = try scrub(clean_arena, p.landmarks);
         p.arena = arena;
         p.source = source;
         return p;
@@ -849,6 +861,27 @@ const Builder = struct {
         return markup.decodeString(b.a, bytes, m.encoding == .cp1252);
     }
 };
+
+/// `value` with every string in it free of control characters. Recursion
+/// follows the contents tree, which is at most `max_toc_depth` deep.
+fn scrub(a: mem.Allocator, value: anytype) mem.Allocator.Error!@TypeOf(value) {
+    const T = @TypeOf(value);
+    if (T == []const u8) return shown.clean(a, value, .one);
+    switch (@typeInfo(T)) {
+        .pointer => |pointer| {
+            const out = try a.alloc(pointer.child, value.len);
+            for (value, out) |v, *o| o.* = try scrub(a, v);
+            return out;
+        },
+        .@"struct" => |info| {
+            var out = value;
+            inline for (info.field_names) |name| @field(out, name) = try scrub(a, @field(value, name));
+            return out;
+        },
+        .optional => return if (value) |v| try scrub(a, v) else null,
+        else => return value,
+    }
+}
 
 /// DAISY has no manifest, so the type follows the file name.
 fn mediaType(path: []const u8) []const u8 {

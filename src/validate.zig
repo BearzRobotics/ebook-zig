@@ -17,6 +17,7 @@ const Category = diagnostics.Category;
 const Limits = @import("limits.zig").Limits;
 const detect = @import("detect.zig");
 const zip = @import("zip.zig");
+const shown = @import("text.zig");
 const publication = @import("publication.zig");
 const epub_rules = @import("validate/epub.zig");
 
@@ -158,7 +159,8 @@ pub const Collector = struct {
             c.truncated = true;
             return;
         }
-        try c.findings.append(c.a, .{ .rule = rule, .resource = try c.a.dupe(u8, resource), .detail = try c.a.dupe(u8, detail) });
+        // Both come from the book and are likely to be printed.
+        try c.findings.append(c.a, .{ .rule = rule, .resource = try shown.clean(c.a, try c.a.dupe(u8, resource), .one), .detail = try shown.clean(c.a, try c.a.dupe(u8, detail), .one) });
     }
 
     pub fn diagnostic(c: *Collector, rule: Rule, d: Diagnostic) mem.Allocator.Error!void {

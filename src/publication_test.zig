@@ -283,3 +283,30 @@ test "several threads may read one publication" {
         try testing.expect(!failed.load(.monotonic));
     }
 }
+
+test "no control characters reach shown strings" {
+    // DEL and C1 are legal in XML, so a book can carry them to a terminal.
+    const package = "<package xmlns='http://www.idpf.org/2007/opf' version='3.0' unique-identifier='u'>" ++
+        "<metadata xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:identifier id='u'>a&#x9b;b</dc:identifier>" ++
+        "<dc:title>T&#x9d;0;x&#x7f;\ny</dc:title><dc:description>one&#10;two&#x9b;</dc:description></metadata><manifest>" ++
+        "<item id='n' href='nav.xhtml' media-type='application/xhtml+xml' properties='nav'/></manifest><spine><itemref idref='n'/></spine></package>";
+    const navigation = "<html xmlns='http://www.w3.org/1999/xhtml' xmlns:epub='http://www.idpf.org/2007/ops'><body>" ++
+        "<nav epub:type='toc'><ol><li><a href='nav.xhtml'>L&#x9b;31m</a></li></ol></nav></body></html>";
+    const file = try zip.testArchive(&.{
+        .{ .name = "mimetype", .data = "application/epub+zip" },
+        .{ .name = "META-INF/container.xml", .data = container },
+        .{ .name = "p.opf", .data = package },
+        .{ .name = "nav.xhtml", .data = navigation },
+    });
+    defer testing.allocator.free(file);
+    var p = try Publication.open(testing.allocator, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqualStrings("ab", p.metadata.identifier);
+    try testing.expectEqualStrings("T0;x y", p.metadata.titles[0]);
+    try testing.expectEqualStrings("one\ntwo", p.metadata.description);
+    try testing.expectEqualStrings("L31m", p.toc[0].label);
+
+    var diag: Diagnostic = .{};
+    Diagnostic.report(&diag, .zip_entry_not_found, "a\x1b[2Jb\xff", null);
+    try testing.expectEqualStrings("a?[2Jb?", diag.resource());
+}

@@ -8,6 +8,7 @@
 //! problem.
 
 const std = @import("std");
+const shown = @import("text.zig");
 
 /// What kind of problem this is. Mirrors the list in SPEC §7.
 pub const Category = enum {
@@ -211,9 +212,7 @@ pub const Diagnostic = struct {
         const d = diag orelse return;
         d.line = line;
         d.column = column;
-        const n = @min(text.len, detail_capacity);
-        @memcpy(d.detail_buf[0..n], text[0..n]);
-        d.detail_len = @intCast(n);
+        d.detail_len = @intCast(copyShown(&d.detail_buf, text));
     }
 
     /// Records a failure. Safe to call with a null `diag`.
@@ -224,9 +223,24 @@ pub const Diagnostic = struct {
         d.line = 0;
         d.column = 0;
         d.detail_len = 0;
-        const n = @min(resource_name.len, resource_capacity);
-        @memcpy(d.resource_buf[0..n], resource_name[0..n]);
-        d.resource_len = @intCast(n);
+        d.resource_len = @intCast(copyShown(&d.resource_buf, resource_name));
+    }
+
+    /// Copies as much as fits, with `?` for control characters and bytes that
+    /// are not UTF-8: names come from the book and get printed.
+    fn copyShown(to: []u8, from: []const u8) usize {
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < from.len) {
+            var cp = shown.decode(from, &i);
+            if (shown.isControl(cp) or cp == 0xFFFD) cp = '?';
+            var buf: [4]u8 = undefined;
+            const len = std.unicode.utf8Encode(cp, &buf) catch unreachable;
+            if (n + len > to.len) break;
+            @memcpy(to[n..][0..len], buf[0..len]);
+            n += len;
+        }
+        return n;
     }
 
     /// "EBZ-ZIP-009: entry name is not a safe relative path (../x)".

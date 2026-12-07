@@ -86,4 +86,5 @@ test {
     _ = daisy.ncc;
     _ = @import("formats/daisy/book.zig");
     _ = xmldoc;
+    _ = @import("text.zig");
 }

@@ -166,6 +166,12 @@ const Shape = struct {
     interrupted: ?*bool = null,
 };
 
+const Counter = struct {
+    next: u32 = 1,
+    /// `<ol reversed>`.
+    down: bool = false,
+};
+
 /// What an element hands to its children.
 const Context = struct {
     computed: style.Computed,
@@ -173,8 +179,8 @@ const Context = struct {
     root_size: f32 = 1,
     quote_depth: u8 = 0,
     list_depth: u8 = 0,
-    /// The next number of the enclosing ordered list.
-    number: ?*u32 = null,
+    /// The numbering of the enclosing ordered list.
+    number: ?*Counter = null,
     margin_left: f32 = 0,
     margin_right: f32 = 0,
     link: ?Link = null,
@@ -335,11 +341,22 @@ const Builder = struct {
         if (mem.eql(u8, name, "code") or mem.eql(u8, name, "kbd") or mem.eql(u8, name, "samp") or mem.eql(u8, name, "tt")) in.code = true;
         if ((mem.eql(u8, name, "td") or mem.eql(u8, name, "th")) and in.in_row) try b.cell();
 
-        var number: u32 = 1;
+        var number: Counter = .{};
         if (mem.eql(u8, name, "ul") or mem.eql(u8, name, "ol") or (dtbook and mem.eql(u8, name, "list"))) {
             in.list_depth +|= 1;
             const ordered = mem.eql(u8, name, "ol") or (dtbook and mem.eql(u8, el.attr("type") orelse "", "ol"));
-            if (ordered) number = std.fmt.parseInt(u32, el.attr("start") orelse "1", 10) catch 1;
+            if (ordered) {
+                // HTML: a reversed list starts at the number of its items.
+                number.down = el.attr("reversed") != null;
+                if (number.down) {
+                    var items = el.elements();
+                    number.next = 0;
+                    while (items.next()) |item| {
+                        if (mem.eql(u8, item.name.local, "li")) number.next +|= 1;
+                    }
+                }
+                if (el.attr("start")) |v| number.next = std.fmt.parseInt(u32, v, 10) catch number.next;
+            }
             in.number = if (ordered) &number else null;
         }
         if (dtbook and mem.startsWith(u8, name, "level")) in.section +|= 1;
@@ -373,9 +390,9 @@ const Builder = struct {
                 shape.kind = .list_item;
                 shape.made = &made;
                 if (in.number) |n| {
-                    if (el.attr("value")) |v| n.* = std.fmt.parseInt(u32, v, 10) catch n.*;
-                    shape.ordinal = n.*;
-                    n.* +|= 1;
+                    if (el.attr("value")) |v| n.next = std.fmt.parseInt(u32, v, 10) catch n.next;
+                    shape.ordinal = n.next;
+                    n.next = if (n.down) n.next -| 1 else n.next +| 1;
                 }
             } else if (outer.shape.kind == .list_item) {
                 // The item's first block is the item.
@@ -544,6 +561,8 @@ const Builder = struct {
     }
 
     fn add(b: *Builder, raw: []const u8, in: Context) OOM!void {
+        // What is inside may be made visible again.
+        if (in.computed.invisible) return;
         const keep = in.computed.preformatted;
         // One call has one style, so it is looked up once.
         var styled = false;
@@ -643,6 +662,7 @@ const Builder = struct {
     }
 
     fn image(b: *Builder, src: ?[]const u8, alt: []const u8, el: *const xmldoc.Element, in: Context) OOM!void {
+        if (in.computed.invisible) return;
         const interrupted = b.open != null;
         try b.close();
         var block = try b.start(in, .image);
@@ -678,6 +698,7 @@ const Builder = struct {
     }
 
     fn rule(b: *Builder, in: Context) OOM!void {
+        if (in.computed.invisible) return;
         try b.close();
         var block = try b.start(in, .rule);
         block.end = block.start;

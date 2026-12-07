@@ -140,6 +140,19 @@ fn buildOnce(gpa: std.mem.Allocator, p: *Publication) !void {
     b.deinit();
 }
 
+test "invisible content and reversed lists" {
+    var b = try blocksOf("<style>.x { visibility: hidden } .y { visibility: visible }</style>",
+        \\<p class="x" id="h">no <img src="i.png" alt="no"/><span class="y">yes</span></p><hr class="x"/>
+        \\<ol reversed="reversed"><li>c</li><li>b</li><li>a</li></ol>
+        \\<ol reversed="" start="9"><li>i</li><li value="4">j</li><li>k</li></ol>
+    , "");
+    defer b.deinit();
+    try testing.expectEqual(7, b.blocks.len);
+    try testing.expectEqualStrings("yes", textOf(&b, 0));
+    try testing.expectEqual(0, b.anchor("h").?);
+    for ([_]u32{ 3, 2, 1, 9, 4, 3 }, b.blocks[1..]) |want, got| try testing.expectEqual(want, got.ordinal.?);
+}
+
 test "inline SVG gives its pictures and words" {
     var b = try blocksOf("", "<svg xmlns='http://www.w3.org/2000/svg'><title>no</title><style>x{}</style><image href='i.png'/><g><text>Two <tspan>words</tspan></text></g></svg>", "");
     defer b.deinit();

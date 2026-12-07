@@ -51,10 +51,10 @@ Selectors, cascade and inheritance for a subset; no layout.
   and `!important`. `@media` applies only for `all` and `screen` without
   conditions.
 - Properties: `display`, `margin`, `text-indent`, `text-align`, `font-family`,
-  `font-size`, `font-weight`, `font-style`, `color`, `white-space`,
+  `font-size`, `font-weight`, `font-style`, `color`, `white-space`, `visibility`,
   `page-break-*` and `break-*`.
 - Lengths are in ems of the reader's base size, or percentages.
-- `display: none` content is left out of `text`.
+- `display: none` and `visibility: hidden` content is left out of `text`.
 - Matching has a work limit, so a hostile sheet cannot make it quadratic
   without bound.
 

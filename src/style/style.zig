@@ -38,6 +38,8 @@ pub const Computed = struct {
     text_indent: Length = .{ .em = 0 },
     /// `white-space: pre` or `pre-wrap`.
     preformatted: bool = false,
+    /// `visibility: hidden` or `collapse`.
+    invisible: bool = false,
 
     // Not inherited.
     display: Display = .@"inline",
@@ -59,6 +61,7 @@ pub const Computed = struct {
             .text_align = parent.text_align,
             .text_indent = parent.text_indent,
             .preformatted = parent.preformatted,
+            .invisible = parent.invisible,
         };
     }
 };
@@ -73,6 +76,7 @@ const Property = enum {
     text_align,
     text_indent,
     white_space,
+    visibility,
     margin_top,
     margin_right,
     margin_bottom,
@@ -327,15 +331,15 @@ fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), d: css.Declaratio
     const value = trim(d.value);
     if (value.len == 0) return;
     const names = [_]struct { []const u8, Property }{
-        .{ "display", .display },              .{ "font-family", .font_family },
-        .{ "font-size", .font_size },          .{ "font-weight", .font_weight },
-        .{ "font-style", .font_style },        .{ "color", .color },
-        .{ "text-align", .text_align },        .{ "text-indent", .text_indent },
-        .{ "white-space", .white_space },      .{ "margin-top", .margin_top },
-        .{ "margin-right", .margin_right },    .{ "margin-bottom", .margin_bottom },
-        .{ "margin-left", .margin_left },      .{ "break-before", .break_before },
-        .{ "break-after", .break_after },      .{ "page-break-before", .break_before },
-        .{ "page-break-after", .break_after },
+        .{ "display", .display },                .{ "font-family", .font_family },
+        .{ "font-size", .font_size },            .{ "font-weight", .font_weight },
+        .{ "font-style", .font_style },          .{ "color", .color },
+        .{ "text-align", .text_align },          .{ "text-indent", .text_indent },
+        .{ "white-space", .white_space },        .{ "margin-top", .margin_top },
+        .{ "visibility", .visibility },          .{ "margin-right", .margin_right },
+        .{ "margin-bottom", .margin_bottom },    .{ "margin-left", .margin_left },
+        .{ "break-before", .break_before },      .{ "break-after", .break_after },
+        .{ "page-break-before", .break_before }, .{ "page-break-after", .break_after },
     };
     for (names) |n| if (std.ascii.eqlIgnoreCase(d.name, n[0])) {
         return list.append(a, .{ .property = n[1], .value = value, .important = d.important });
@@ -473,6 +477,7 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
                 .text_align => out.text_align = f.text_align,
                 .text_indent => out.text_indent = f.text_indent,
                 .white_space => out.preformatted = f.preformatted,
+                .visibility => out.invisible = f.invisible,
                 .margin_top => out.margin_top = f.margin_top,
                 .margin_right => out.margin_right = f.margin_right,
                 .margin_bottom => out.margin_bottom = f.margin_bottom,
@@ -520,6 +525,10 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
         },
         .white_space => if (keyword(v)) |k| {
             out.preformatted = eqlAny(k, &.{ "pre", "pre-wrap", "break-spaces" });
+        },
+        .visibility => if (keyword(v)) |k| {
+            if (std.ascii.eqlIgnoreCase(k, "visible")) out.invisible = false;
+            if (eqlAny(k, &.{ "hidden", "collapse" })) out.invisible = true;
         },
         inline .margin_top, .margin_right, .margin_bottom, .margin_left => |p| {
             if (length(v, out.font_size, root_size)) |l| @field(out, @tagName(p)) = l;

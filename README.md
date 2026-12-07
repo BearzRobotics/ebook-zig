@@ -48,6 +48,8 @@ for (book.sections) |section| {
 - `book.read(gpa, index, &diag)` gives a resource's bytes (XHTML, pictures,
   style sheets); `book.resolve(index, href)` follows a reference from it;
   `book.cover` is the cover picture's index, if the book names one.
+- `doc.text` keeps the book's soft hyphens (U+00AD): skip them when searching,
+  and show them only where a line breaks.
 - A contents entry is a resource and a fragment: `doc.anchor(fragment)` is its
   offset in `doc.text`. Offsets are not promised to survive a new version of
   the library before 0.1.0.

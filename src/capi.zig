@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! The C interface declared in include/ebook.h. Unstable (SPEC §9.1).
+//! Built only with `zig build -Dcapi`.
+
+const std = @import("std");
+const mem = std.mem;
+const ebook = @import("root.zig");
+
+const gpa = std.heap.smp_allocator;
+const limits: ebook.Limits = .{};
+
+const Status = enum(c_int) { ok, out_of_memory, invalid, unsupported, unsafe, limit, not_found, bad_argument };
+
+const Entry = extern struct {
+    depth: u32,
+    label: [*:0]const u8,
+    resource: i64,
+    fragment: [*:0]const u8,
+};
+
+const Handle = struct {
+    arena: std.heap.ArenaAllocator,
+    publication: ebook.Publication,
+    format: [:0]const u8,
+    title: [:0]const u8,
+    creator: [:0]const u8,
+    language: [:0]const u8,
+    identifier: [:0]const u8,
+    paths: []const [:0]const u8,
+    media_types: []const [:0]const u8,
+    toc: []const Entry,
+};
+
+fn statusOf(err: ebook.Error) Status {
+    return switch (err) {
+        error.OutOfMemory => .out_of_memory,
+        error.Unsupported, error.UnsupportedVersion => .unsupported,
+        error.UnsafePath => .unsafe,
+        error.EntryNotFound => .not_found,
+        error.LimitExceeded => .limit,
+        error.InvalidArchive, error.CorruptEntry, error.InvalidPublication, error.MalformedDocument => .invalid,
+    };
+}
+
+fn say(out: ?[*]u8, size: usize, comptime format: []const u8, args: anytype) void {
+    const buffer = (out orelse return)[0..size];
+    if (size == 0) return;
+    var w: std.Io.Writer = .fixed(buffer[0 .. size - 1]);
+    // A message cut short is still a message.
+    w.print(format, args) catch {};
+    buffer[w.end] = 0;
+}
+
+export fn ebz_abi_version() u32 {
+    return 0;
+}
+
+export fn ebz_open(data: ?[*]const u8, size: usize, out: ?*?*Handle, message: ?[*]u8, message_size: usize) Status {
+    const result = out orelse return .bad_argument;
+    result.* = null;
+    const bytes = data orelse return .bad_argument;
+    var diag: ebook.Diagnostic = .{};
+    result.* = open(bytes[0..size], &diag) catch |err| {
+        if (diag.code != null) say(message, message_size, "{f}", .{diag}) else say(message, message_size, "{t}", .{err});
+        return statusOf(err);
+    };
+    say(message, message_size, "", .{});
+    return .ok;
+}
+
+fn open(bytes: []const u8, diag: *ebook.Diagnostic) ebook.Error!*Handle {
+    const h = try gpa.create(Handle);
+    errdefer gpa.destroy(h);
+    h.arena = .init(gpa);
+    errdefer h.arena.deinit();
+    const a = h.arena.allocator();
+
+    h.publication = try ebook.Publication.open(gpa, try a.dupe(u8, bytes), limits, diag);
+    errdefer h.publication.deinit();
+    const p = &h.publication;
+    const m = p.metadata;
+    h.format = @tagName(p.format);
+    h.title = try a.dupeSentinel(u8, if (m.titles.len != 0) m.titles[0] else "", 0);
+    var creator: []const u8 = "";
+    for (m.contributors) |c| if (c.creator) {
+        creator = c.name;
+        break;
+    };
+    h.creator = try a.dupeSentinel(u8, creator, 0);
+    h.language = try a.dupeSentinel(u8, if (m.languages.len != 0) m.languages[0] else "", 0);
+    h.identifier = try a.dupeSentinel(u8, m.identifier, 0);
+
+    const paths = try a.alloc([:0]const u8, p.resources.len);
+    const types = try a.alloc([:0]const u8, p.resources.len);
+    for (p.resources, paths, types) |r, *path, *media_type| {
+        path.* = try a.dupeSentinel(u8, r.path, 0);
+        media_type.* = try a.dupeSentinel(u8, r.media_type, 0);
+    }
+    h.paths = paths;
+    h.media_types = types;
+
+    var toc: std.ArrayList(Entry) = .empty;
+    try flatten(a, &toc, p.toc, 0);
+    h.toc = toc.items;
+    return h;
+}
+
+/// The depth is bounded by the XML depth limit.
+fn flatten(a: mem.Allocator, out: *std.ArrayList(Entry), nodes: []const ebook.publication.Node, depth: u32) mem.Allocator.Error!void {
+    for (nodes) |n| {
+        try out.append(a, .{
+            .depth = depth,
+            .label = try a.dupeSentinel(u8, n.label, 0),
+            .resource = if (n.target) |t| t.resource else -1,
+            .fragment = try a.dupeSentinel(u8, if (n.target) |t| t.fragment else "", 0),
+        });
+        try flatten(a, out, n.children, depth + 1);
+    }
+}
+
+export fn ebz_close(handle: ?*Handle) void {
+    const h = handle orelse return;
+    h.publication.deinit();
+    h.arena.deinit();
+    gpa.destroy(h);
+}
+
+export fn ebz_format(h: *const Handle) [*:0]const u8 {
+    return h.format;
+}
+export fn ebz_title(h: *const Handle) [*:0]const u8 {
+    return h.title;
+}
+export fn ebz_creator(h: *const Handle) [*:0]const u8 {
+    return h.creator;
+}
+export fn ebz_language(h: *const Handle) [*:0]const u8 {
+    return h.language;
+}
+export fn ebz_identifier(h: *const Handle) [*:0]const u8 {
+    return h.identifier;
+}
+
+export fn ebz_resource_count(h: *const Handle) usize {
+    return h.paths.len;
+}
+export fn ebz_resource_path(h: *const Handle, index: usize) ?[*:0]const u8 {
+    return if (index < h.paths.len) h.paths[index].ptr else null;
+}
+export fn ebz_resource_media_type(h: *const Handle, index: usize) ?[*:0]const u8 {
+    return if (index < h.media_types.len) h.media_types[index].ptr else null;
+}
+
+export fn ebz_read(h: *Handle, index: usize, data: ?*?[*]u8, size: ?*usize) Status {
+    const out = data orelse return .bad_argument;
+    const length = size orelse return .bad_argument;
+    out.* = null;
+    length.* = 0;
+    if (index >= h.paths.len) return .not_found;
+    const bytes = h.publication.read(gpa, @intCast(index), null) catch |err| return statusOf(err);
+    out.* = bytes.ptr;
+    length.* = bytes.len;
+    return .ok;
+}
+
+export fn ebz_free(data: ?[*]u8, size: usize) void {
+    if (data) |d| gpa.free(d[0..size]);
+}
+
+export fn ebz_section_count(h: *const Handle) usize {
+    return h.publication.sections.len;
+}
+export fn ebz_section_document(h: *const Handle, index: usize) i64 {
+    if (index >= h.publication.sections.len) return -1;
+    return if (h.publication.sections[index].document) |d| d else -1;
+}
+export fn ebz_section_overlay(h: *const Handle, index: usize) i64 {
+    if (index >= h.publication.sections.len) return -1;
+    return if (h.publication.sections[index].overlay) |o| o else -1;
+}
+
+export fn ebz_toc_count(h: *const Handle) usize {
+    return h.toc.len;
+}
+export fn ebz_toc_get(h: *const Handle, index: usize, out: ?*Entry) Status {
+    const entry = out orelse return .bad_argument;
+    if (index >= h.toc.len) return .not_found;
+    entry.* = h.toc[index];
+    return .ok;
+}
+
+const FindingFn = *const fn (?*anyopaque, [*:0]const u8, c_int, [*:0]const u8) callconv(.c) void;
+
+export fn ebz_validate(data: ?[*]const u8, size: usize, report: ?FindingFn, context: ?*anyopaque, errors: ?*usize, warnings: ?*usize) Status {
+    const bytes = data orelse return .bad_argument;
+    var found = ebook.validate.validate(gpa, bytes[0..size], limits) catch return .out_of_memory;
+    defer found.deinit();
+    if (errors) |n| n.* = found.count(.@"error");
+    if (warnings) |n| n.* = found.count(.warning);
+    const call = report orelse return .ok;
+    const a = found.arena.allocator();
+    for (found.findings) |f| {
+        const info = f.rule.info();
+        const id = a.dupeSentinel(u8, info.id, 0) catch return .out_of_memory;
+        const text = std.fmt.allocPrintSentinel(a, "{f}", .{f}, 0) catch return .out_of_memory;
+        call(context, id, @intFromBool(info.severity == .@"error"), text);
+    }
+    return .ok;
+}

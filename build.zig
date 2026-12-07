@@ -59,4 +59,45 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(checker);
+
+    // `zig-out/bin/ebookfuzz`: damage real publications and open them.
+    const fuzzer = b.addExecutable(.{
+        .name = "ebookfuzz",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/ebookfuzz.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "ebook", .module = mod }, .{ .name = "xml", .module = xml_dep.module("xml") } },
+        }),
+    });
+    b.installArtifact(fuzzer);
+
+    // `zig build -Dcapi`: static and shared libraries with include/ebook.h.
+    // The interface is unstable. Zig consumers need none of this.
+    if (b.option(bool, "capi", "Also build the C interface (unstable)") orelse false) {
+        inline for (.{ .static, .dynamic }) |linkage| {
+            const lib = b.addLibrary(.{
+                .name = "ebook",
+                .linkage = linkage,
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/capi.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .pic = true,
+                    .imports = &.{.{ .name = "xml", .module = xml_dep.module("xml") }},
+                }),
+            });
+            lib.installHeader(b.path("include/ebook.h"), "ebook.h");
+            b.installArtifact(lib);
+
+            const check = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+            check.addCSourceFile(.{ .file = b.path("tests/capi/test.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
+            check.addIncludePath(b.path("include"));
+            check.linkLibrary(lib);
+            const run = b.addRunArtifact(b.addExecutable(.{ .name = "capitest-" ++ @tagName(linkage), .root_module = check }));
+            run.setStdIn(.{ .lazy_path = b.path("tests/capi/book.epub") });
+            run.expectStdOutEqual("epub: 1 resources, 1 sections, 1 contents entries\n");
+            test_step.dependOn(&run.step);
+        }
+    }
 }

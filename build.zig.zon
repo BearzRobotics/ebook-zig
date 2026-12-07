@@ -7,5 +7,5 @@
         // Vendored: no network access is needed to build. See docs/dependencies.md.
         .xml = .{ .path = "vendor/xml-zig" },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "vendor", "ai", "docs", "tests", "README.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "include", "examples", "tools", "vendor", "ai", "docs", "tests", "README.md", "LICENSE" },
 }

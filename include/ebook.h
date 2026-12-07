@@ -1,0 +1,93 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * C interface to ebook-zig. UNSTABLE: names, signatures and values may change
+ * in any release. Check ebz_abi_version() if that matters.
+ *
+ * A handle may be used by one thread at a time. Strings returned for a handle
+ * are NUL terminated UTF-8, belong to it and last until ebz_close().
+ */
+#ifndef EBOOK_ZIG_H
+#define EBOOK_ZIG_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define EBZ_ABI_VERSION 0
+
+typedef struct ebz_publication ebz_publication;
+
+typedef enum {
+    EBZ_OK = 0,
+    EBZ_OUT_OF_MEMORY = 1,
+    EBZ_INVALID = 2,       /* damaged or breaks a rule of its format */
+    EBZ_UNSUPPORTED = 3,   /* a format, version or feature not read */
+    EBZ_UNSAFE = 4,        /* a path that leaves the publication */
+    EBZ_LIMIT = 5,         /* a resource limit was reached */
+    EBZ_NOT_FOUND = 6,
+    EBZ_BAD_ARGUMENT = 7
+} ebz_status;
+
+uint32_t ebz_abi_version(void);
+
+/*
+ * Opens the publication in data[0..size]. The bytes are copied. On failure
+ * *out is NULL and, if message_size > 0, message says why.
+ */
+ebz_status ebz_open(const uint8_t *data, size_t size, ebz_publication **out,
+                    char *message, size_t message_size);
+void ebz_close(ebz_publication *publication);
+
+/* "epub", "daisy_2_02", "daisy_3", "mobi" or "azw3". */
+const char *ebz_format(const ebz_publication *publication);
+
+/* "" when the book does not say. */
+const char *ebz_title(const ebz_publication *publication);
+const char *ebz_creator(const ebz_publication *publication);
+const char *ebz_language(const ebz_publication *publication);
+const char *ebz_identifier(const ebz_publication *publication);
+
+size_t ebz_resource_count(const ebz_publication *publication);
+const char *ebz_resource_path(const ebz_publication *publication, size_t index);
+const char *ebz_resource_media_type(const ebz_publication *publication, size_t index);
+
+/* The bytes of a resource. Release them with ebz_free(). */
+ebz_status ebz_read(ebz_publication *publication, size_t index,
+                    uint8_t **data, size_t *size);
+void ebz_free(uint8_t *data, size_t size);
+
+/* Reading order. Each gives a resource index, or -1 for none. */
+size_t ebz_section_count(const ebz_publication *publication);
+int64_t ebz_section_document(const ebz_publication *publication, size_t index);
+int64_t ebz_section_overlay(const ebz_publication *publication, size_t index);
+
+/* The table of contents, in order; depth 0 is the top level. */
+typedef struct {
+    uint32_t depth;
+    const char *label;
+    int64_t resource;      /* -1 if the entry leads nowhere */
+    const char *fragment;  /* "" if none */
+} ebz_toc_entry;
+
+size_t ebz_toc_count(const ebz_publication *publication);
+ebz_status ebz_toc_get(const ebz_publication *publication, size_t index,
+                       ebz_toc_entry *out);
+
+/*
+ * Calls report once for each finding; the strings last only for that call.
+ * report may be NULL to get only the counts. See docs/standards.md for what is
+ * and is not checked.
+ */
+typedef void (*ebz_finding_fn)(void *context, const char *id, int is_error,
+                               const char *text);
+ebz_status ebz_validate(const uint8_t *data, size_t size,
+                        ebz_finding_fn report, void *context,
+                        size_t *errors, size_t *warnings);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

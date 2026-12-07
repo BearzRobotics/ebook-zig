@@ -94,3 +94,8 @@ playback.
 - AZW3 (2026-12-07): KF8 is reassembled at `open`, because the reading order
   and the targets of its contents are only known then. If that fails the book
   is read as one MOBI document and `problem` says why.
+- For 0.1.0-rc.2 (2026-12-07): a MOBI book is converted at `open` after all, and
+  cut into parts at its page breaks (and between blocks where those are far
+  apart), because one document of tens of megabytes is unusable and the reading
+  order has to be known at `open`. Opening costs more: up to 1.7 s for the
+  largest book tried. `cover` and `resolve` were added.

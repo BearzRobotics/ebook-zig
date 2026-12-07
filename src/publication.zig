@@ -25,6 +25,7 @@ const smil = @import("smil.zig");
 const Mobi = @import("formats/mobi/mobi.zig").Mobi;
 const markup = @import("formats/mobi/markup.zig");
 const kf8 = @import("formats/mobi/kf8.zig");
+const split = @import("formats/mobi/split.zig");
 
 pub const Format = detect.Format;
 
@@ -125,6 +126,13 @@ pub const Publication = struct {
     toc: []const Node,
     page_list: []const Node,
     landmarks: []const Node,
+    /// The cover picture, if the book says which it is.
+    cover: ?u32 = null,
+    /// A MOBI book's text, converted and cut up at `open`; its parts are the
+    /// first resources. Empty if it could not be converted.
+    mobi_parts: []const []const u8 = &.{},
+    /// Resource index by path, and by lower-cased path.
+    by_path: std.StringHashMapUnmanaged(u32) = .empty,
     /// Why navigation or part of the reading order is missing, if it could not
     /// be read; `open` does not fail for that.
     problem: ?Diagnostic,
@@ -220,6 +228,15 @@ pub const Publication = struct {
             .kf8 => |*k| try b.kf8Book(k),
         }
         if (archiveOf(&source)) |a| try a.seal();
+        for ([_]bool{ false, true }) |folded| {
+            // Exact names first, so that they win.
+            for (p.resources, 0..) |r, i| {
+                if (!r.local) continue;
+                const key = if (folded) try std.ascii.allocLowerString(arena.allocator(), r.path) else r.path;
+                const slot = try p.by_path.getOrPut(arena.allocator(), key);
+                if (!slot.found_existing) slot.value_ptr.* = @intCast(i);
+            }
+        }
         // One pass for every format, so that no string is forgotten.
         const clean_arena = arena.allocator();
         const description = try shown.clean(clean_arena, p.metadata.description, .many);
@@ -231,6 +248,36 @@ pub const Publication = struct {
         p.arena = arena;
         p.source = source;
         return p;
+    }
+
+    /// What a reference in `resources[base]` (an `href` or `src`) leads to, the
+    /// same way for every format. Null for a remote or `data:` URL, and for
+    /// anything the publication does not have. The fragment is part of `href`.
+    pub fn resolve(p: *const Publication, base: u32, href: []const u8) ?Target {
+        if (base >= p.resources.len) return null;
+        const hash = mem.indexOfScalar(u8, href, '#');
+        const fragment = if (hash) |h| href[h + 1 ..] else "";
+        var index = base;
+        if (hash != 0) {
+            // Room for the longest path and its lower-cased copy.
+            var buffer: [8 * package.max_path_bytes]u8 = undefined;
+            var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+            const a = fixed.allocator();
+            const from = p.resources[base].path;
+            const dir = from[0 .. mem.lastIndexOfScalar(u8, from, '/') orelse 0];
+            const location = package.resolveHref(a, dir, href) catch return null;
+            if (location != .archive) return null;
+            index = p.by_path.get(location.archive) orelse blk: {
+                const lower = std.ascii.allocLowerString(a, location.archive) catch return null;
+                break :blk p.by_path.get(lower) orelse return null;
+            };
+        }
+        var section: ?u32 = null;
+        for (p.sections, 0..) |s, i| if (s.document == index) {
+            section = @intCast(i);
+            break;
+        };
+        return .{ .resource = index, .fragment = fragment, .section = section };
     }
 
     /// The container of the formats that have one.
@@ -283,6 +330,8 @@ pub const Publication = struct {
                 return gpa.dupe(u8, record);
             },
             .mobi => |*m| {
+                if (index < p.mobi_parts.len) return gpa.dupe(u8, p.mobi_parts[index]);
+                // Not converted at open: say why.
                 if (index == 0) {
                     var x = try m.xhtml(gpa, diag);
                     defer x.deinit();
@@ -301,7 +350,6 @@ fn deinitSource(source: *Source) void {
     }
 }
 
-const mobi_document = "index.xhtml";
 /// The names the converted XHTML gives its pictures.
 const mobi_image_dir = "images/";
 
@@ -318,6 +366,32 @@ const Builder = struct {
 
     fn dupe(b: *Builder, s: []const u8) OOM![]const u8 {
         return b.a.dupe(u8, s);
+    }
+
+    /// The resource at `path`, if it is a picture.
+    fn picture(b: *Builder, path: []const u8) ?u32 {
+        const i = b.paths.get(path) orelse return null;
+        return if (mem.startsWith(u8, b.p.resources[i].media_type, "image/")) i else null;
+    }
+
+    /// EPUB 3's `cover-image`, else EPUB 2's `<meta name="cover">` naming a
+    /// manifest id, which is a convention rather than a rule.
+    fn epubCover(b: *Builder, pkg: *const package.Package) void {
+        const item = for (pkg.items) |*item| {
+            if (item.hasProperty("cover-image")) break item;
+        } else for (pkg.metas) |meta| {
+            if (mem.eql(u8, meta.name, "cover")) break pkg.findItem(meta.content) orelse return;
+        } else return;
+        if (item.location == .archive) b.p.cover = b.picture(item.location.archive);
+    }
+
+    /// EXTH 201: the cover's position among the picture records, from 0.
+    fn mobiCover(b: *Builder, m: *const Mobi) OOM!void {
+        const record = m.exthRecord(201) orelse return;
+        if (record.data.len != 4) return;
+        const offset = mem.readInt(u32, record.data[0..4], .big);
+        if (offset >= m.db.recordCount()) return;
+        b.p.cover = b.picture(try std.fmt.allocPrint(b.a, mobi_image_dir ++ "{d}", .{offset + 1}));
     }
 
     fn setResources(b: *Builder, resources: []const Resource) OOM!void {
@@ -378,6 +452,7 @@ const Builder = struct {
         b.p.sections = sections;
 
         var diag: Diagnostic = .{};
+        b.epubCover(&e.package);
         var navigation: ?nav.Navigation = e.navigation(b.gpa, &diag) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => blk: {
@@ -747,6 +822,7 @@ const Builder = struct {
         }
         b.p.sections = sections;
 
+        try b.mobiCover(&k.mobi);
         b.p.toc = try b.tree(try b.kf8Entries(book.toc));
         b.p.landmarks = try b.tree(try b.kf8Entries(book.landmarks));
         if (book.index_damaged) {
@@ -766,7 +842,7 @@ const Builder = struct {
         return out;
     }
 
-    fn mobiContents(b: *Builder, m: *const Mobi) OOM!void {
+    fn mobiContents(b: *Builder, m: *const Mobi, cut: *const split.Split) OOM!void {
         var diag: Diagnostic = .{};
         const found = m.contents(b.gpa, &diag) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -777,9 +853,7 @@ const Builder = struct {
         const flat = try b.a.alloc(Flat, ncx.entries.len);
         for (ncx.entries, flat) |e, *f| {
             var to: ?Target = null;
-            if (e.get(1, 0)) |position| {
-                to = .{ .resource = 0, .fragment = try std.fmt.allocPrint(b.a, "filepos-{d}", .{position}), .section = 0 };
-            }
+            if (e.get(1, 0)) |position| to = try b.filepos(cut, position);
             const label = ncx.string(e.get(3, 0) orelse std.math.maxInt(u32)) orelse "";
             f.* = .{ .node = .{ .label = try b.decode(m, label), .target = to }, .parent = e.get(21, 0) };
         }
@@ -789,8 +863,23 @@ const Builder = struct {
     fn mobi(b: *Builder, m: *Mobi) Error!void {
         try b.mobiMetadata(m);
 
+        var diag: Diagnostic = .{};
+        var converted: ?markup.Xhtml = m.xhtml(b.gpa, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => blk: {
+                b.note(diag);
+                break :blk null;
+            },
+        };
+        defer if (converted) |*x| x.deinit();
+        var cut: split.Split = .{ .parts = &.{}, .ids = .empty };
+        if (converted) |x| cut = try split.split(b.a, x.bytes, split.target_bytes);
+        b.p.mobi_parts = cut.parts;
+
         var resources: std.ArrayList(Resource) = .empty;
-        try resources.append(b.a, .{ .path = mobi_document, .media_type = "application/xhtml+xml" });
+        // A book that cannot be converted keeps one document to ask about.
+        const documents = @max(cut.parts.len, 1);
+        for (0..documents) |i| try resources.append(b.a, .{ .path = try split.partName(b.a, i), .media_type = "application/xhtml+xml" });
         if (m.first_image_record != 0 and m.first_image_record < m.db.recordCount()) {
             const count: u32 = @intCast(m.db.recordCount() - m.first_image_record);
             for (1..count + 1) |number| {
@@ -800,28 +889,33 @@ const Builder = struct {
             }
         }
         try b.setResources(resources.items);
-        const sections = try b.a.alloc(Section, 1);
-        sections[0] = .{ .document = 0, .overlay = null };
+        const sections = try b.a.alloc(Section, documents);
+        for (sections, 0..) |*s, i| {
+            s.* = .{ .document = @intCast(i), .overlay = null };
+            b.show(s.document, i);
+        }
         b.p.sections = sections;
-        b.show(0, 0);
+        try b.mobiCover(m);
         // KF8 positions mean something else; only a MOBI index applies here.
-        if (m.version < 8) try b.mobiContents(m);
+        if (m.version < 8) try b.mobiContents(m, &cut);
 
-        var diag: Diagnostic = .{};
-        var head = m.head(b.gpa, &diag) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return b.note(diag),
-        };
-        defer head.deinit();
+        const x = converted orelse return;
         var landmarks: std.ArrayList(Node) = .empty;
-        for (head.guide) |ref| {
+        for (x.guide) |ref| {
             const position = ref.filepos orelse continue;
             try landmarks.append(b.a, .{
                 .label = try b.dupe(if (ref.title.len != 0) ref.title else ref.type),
-                .target = .{ .resource = 0, .fragment = try std.fmt.allocPrint(b.a, "filepos-{d}", .{position}), .section = 0 },
+                .target = try b.filepos(&cut, position),
             });
         }
         b.p.landmarks = landmarks.items;
+    }
+
+    /// The part that has the anchor for byte `position` of the text.
+    fn filepos(b: *Builder, cut: *const split.Split, position: u32) OOM!Target {
+        const id = try std.fmt.allocPrint(b.a, "filepos-{d}", .{position});
+        const part = cut.ids.get(id) orelse 0;
+        return .{ .resource = part, .fragment = id, .section = part };
     }
 
     fn mobiMetadata(b: *Builder, m: *const Mobi) OOM!void {

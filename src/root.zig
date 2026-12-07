@@ -87,4 +87,5 @@ test {
     _ = @import("formats/daisy/book.zig");
     _ = xmldoc;
     _ = @import("text.zig");
+    _ = @import("formats/mobi/split.zig");
 }

@@ -310,3 +310,29 @@ test "no control characters reach shown strings" {
     Diagnostic.report(&diag, .zip_entry_not_found, "a\x1b[2Jb\xff", null);
     try testing.expectEqualStrings("a?[2Jb?", diag.resource());
 }
+
+test "references resolve and covers are found" {
+    const package = "<package xmlns='http://www.idpf.org/2007/opf' version='3.0'><metadata><meta name='cover' content='c'/></metadata><manifest>" ++
+        "<item id='n' href='t/nav.xhtml' media-type='application/xhtml+xml' properties='nav'/>" ++
+        "<item id='c' href='i/Cover%201.png' media-type='image/png'/></manifest><spine><itemref idref='n'/></spine></package>";
+    const file = try zip.testArchive(&.{
+        .{ .name = "mimetype", .data = "application/epub+zip" },
+        .{ .name = "META-INF/container.xml", .data = container },
+        .{ .name = "p.opf", .data = package },
+        .{ .name = "t/nav.xhtml", .data = nav_doc },
+        .{ .name = "i/Cover 1.png", .data = "x" },
+    });
+    defer testing.allocator.free(file);
+    var p = try Publication.open(testing.allocator, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(1, p.cover.?);
+    try testing.expectEqual(1, p.resolve(0, "../i/Cover%201.png").?.resource);
+    try testing.expectEqual(1, p.resolve(0, "../I/cover%201.PNG").?.resource);
+    const self = p.resolve(0, "#top").?;
+    try testing.expectEqualStrings("top", self.fragment);
+    try testing.expectEqual(0, self.section.?);
+    for ([_][]const u8{ "http://x/y", "data:,x", "gone", "../../..", "" }) |href| try testing.expectEqual(null, p.resolve(0, href));
+    try testing.expectEqual(null, p.resolve(99, "#a"));
+    const long: [20000]u8 = @splat('a');
+    try testing.expectEqual(null, p.resolve(0, &long));
+}

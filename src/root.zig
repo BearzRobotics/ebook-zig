@@ -6,6 +6,10 @@ pub const diagnostics = @import("diagnostics.zig");
 pub const limits = @import("limits.zig");
 pub const zip = @import("zip.zig");
 pub const detect = @import("detect.zig");
+pub const css = struct {
+    pub const tokenizer = @import("css/tokenizer.zig");
+    pub const parser = @import("css/parser.zig");
+};
 pub const epub = struct {
     pub const ocf = @import("formats/epub/ocf.zig");
     pub const package = @import("formats/epub/package.zig");
@@ -41,6 +45,8 @@ test {
     _ = limits;
     _ = zip;
     _ = detect;
+    _ = css.tokenizer;
+    _ = css.parser;
     _ = epub.ocf;
     _ = epub.package;
     _ = epub.nav;

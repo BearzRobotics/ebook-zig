@@ -25,6 +25,11 @@ pub const Limits = struct {
     max_xml_depth: u32 = 256,
     /// Largest XML document accepted, forwarded to xml-zig's `max_input_bytes`.
     max_xml_bytes: u64 = 64 * mib,
+    /// Largest style sheet accepted. Real ones are far smaller; every byte can
+    /// become a token, so this bounds the parser's memory.
+    max_css_bytes: u64 = 4 * mib,
+    /// Deepest nesting of CSS blocks and functions; bounds recursion.
+    max_css_depth: u32 = 128,
 
     const mib: u64 = 1024 * 1024;
     const gib: u64 = 1024 * mib;

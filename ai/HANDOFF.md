@@ -10,7 +10,7 @@ Read `ai/AGENT.md`, `ai/AGENTS.md`, `ai/SPEC.md`, then this file.
 | Area | Done | Not done |
 |---|---|---|
 | ZIP | Own reader with limits, ZIP64, local header cross-check | Multi-disk, ZIP encryption |
-| EPUB 2/3 | Container, package, navigation (nav + NCX), `encryption.xml` classification, font de-obfuscation, content documents (tree, references, text) | CSS, media overlays, `srcset`, fallback chains |
+| EPUB 2/3 | Container, package, navigation (nav + NCX), `encryption.xml` classification, font de-obfuscation, content documents (tree, references, text), CSS syntax parsing | Selectors, URLs in CSS, media overlays, `srcset`, fallback chains |
 | MOBI | Headers, EXTH, PalmDOC and HUFF/CDIC text, markup to XHTML, raw image records | INDX/NCX |
 | AZW3/KF8 | Opens, text decodes | Skeleton/fragment structure |
 | DAISY 2.02 | NCC, SMIL, `Book` over a ZIP | Unzipped (directory) books |
@@ -35,8 +35,7 @@ Last real-book check: 219/219 EPUB open, 47/47 MOBI convert to well-formed XHTML
 
 ## Maintainer decisions made, not yet implemented
 
-1. **CSS: parse only** (tokenizer and rule model; no cascade, no layout).
-2. **Free test books: downloading is approved.** The maintainer's library is too small
+1. **Free test books: downloading is approved.** The maintainer's library is too small
    to stand for the ecosystem, so collect a larger, varied set from public sources
    (EPUB 2/3 from several producers, fixed layout, media overlays, DAISY 3, MOBI with
    HUFF/CDIC, KF8). Record source, license and SHA-256; keep large files out of the repo.
@@ -49,11 +48,9 @@ the maintainer has not ruled on this. If one is wanted later: lexbor and Gumbo a
 Apache-2.0, which would make the combined program effectively GPL-3 and needs the
 maintainer's explicit yes.
 
-For CSS (parse only), compare writing a CSS Syntax Level 3 tokenizer and parser
-(modest size, no license issue) against lexbor's.
+CSS is parsed by our own code (decision 0003).
 
 ## Suggested order
 
-1. CSS parse-only.
-2. Public corpus (`tests/fetch-corpus.sh`): survey the Gutenberg MOBI and KF8 files.
-3. DAISY 3, then KF8/AZW3 structure and MOBI indexes.
+1. Public corpus (`tests/fetch-corpus.sh`): survey the Gutenberg MOBI and KF8 files.
+2. DAISY 3, then KF8/AZW3 structure and MOBI indexes.

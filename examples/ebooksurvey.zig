@@ -126,6 +126,7 @@ fn survey(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, w: *s
     if (invalid != 0) try w.writeAll("invalid-href ");
     if (remote != 0) try w.writeAll("remote-resource ");
     try surveyContent(gpa, &epub, w);
+    try surveyCss(gpa, &epub, w);
     // Every spine document must be readable.
     var unreadable = false;
     for (epub.package.spine) |r| {
@@ -188,6 +189,46 @@ fn surveyContent(gpa: std.mem.Allocator, epub: *ebook.epub.Epub, w: *std.Io.Writ
     if (text_bytes == 0) try w.writeAll("content:no-text ");
     if (missing_link) try w.writeAll("content:dangling-link ");
     if (missing_resource) try w.writeAll("content:missing-resource ");
+}
+
+/// Parses every style sheet in the manifest. One word per sheet, so the totals
+/// count sheets, not books.
+fn surveyCss(gpa: std.mem.Allocator, epub: *ebook.epub.Epub, w: *std.Io.Writer) !void {
+    for (epub.package.items) |*item| {
+        if (!std.mem.eql(u8, item.media_type, "text/css")) continue;
+        const bytes = epub.readItem(gpa, item, null) catch {
+            try w.writeAll("css-sheet:unreadable ");
+            continue;
+        };
+        defer gpa.free(bytes);
+        var sheet = ebook.css.parser.parse(.stylesheet, gpa, bytes, "css", epub.archive.limits, null) catch |err| {
+            try w.print("css-sheet:{t} ", .{err});
+            continue;
+        };
+        defer sheet.deinit();
+        try w.writeAll("css-sheet:parsed ");
+        if (sheet.value.len == 0 and std.mem.indexOfScalar(u8, bytes, '{') != null) try w.writeAll("css-sheet:no-rules ");
+        if (badRules(sheet.value)) try w.writeAll("css-sheet:bad-token ");
+    }
+}
+
+fn badValues(values: []const ebook.css.parser.Value) bool {
+    for (values) |v| switch (v) {
+        .token => |t| switch (t.type) {
+            .bad_string, .bad_url, .close_curly, .close_paren, .close_square => return true,
+            else => {},
+        },
+        .group => |g| if (badValues(g.values)) return true,
+    };
+    return false;
+}
+
+fn badRules(rules: []const ebook.css.parser.Rule) bool {
+    for (rules) |r| {
+        if (badValues(r.prelude) or badRules(r.rules)) return true;
+        for (r.declarations) |d| if (badValues(d.value)) return true;
+    }
+    return false;
 }
 
 /// Counts links in the tree that lead nowhere inside the publication.

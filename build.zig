@@ -24,6 +24,18 @@ pub fn build(b: *std.Build) void {
     const unit = b.addTest(.{ .root_module = mod });
     test_step.dependOn(&b.addRunArtifact(unit).step);
 
+    // The vendored CSS conformance cases (tests/css-parsing-tests/).
+    const css_tests = b.createModule(.{
+        .root_source_file = b.path("tests/css_conformance.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "ebook", .module = mod }},
+    });
+    for ([_][]const u8{ "component_value_list.json", "one_component_value.json", "blocks_contents.json", "stylesheet.json", "rule_list.json" }) |name| {
+        css_tests.addAnonymousImport(name, .{ .root_source_file = b.path(b.fmt("tests/css-parsing-tests/{s}", .{name})) });
+    }
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = css_tests })).step);
+
     // `zig-out/bin/ebooksurvey FILE`: what happened when a publication was opened.
     const survey = b.addExecutable(.{
         .name = "ebooksurvey",

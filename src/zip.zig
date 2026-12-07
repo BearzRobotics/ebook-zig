@@ -32,6 +32,7 @@ const diagnostics = @import("diagnostics.zig");
 const Diagnostic = diagnostics.Diagnostic;
 const Error = diagnostics.Error;
 const Limits = @import("limits.zig").Limits;
+const fold = @import("unicode/fold.zig");
 
 const eocd_sig = "PK\x05\x06";
 const eocd_len = 22;
@@ -284,6 +285,28 @@ pub const Archive = struct {
         const key = std.ascii.lowerString(buf[0..name.len], name);
         const i = (a.fold_index.?.get(key) orelse return null) orelse return null;
         return &a.entries[i];
+    }
+
+    /// Like `find`, but a name spelled in another Unicode normalization form
+    /// (precomposed against decomposed) is found too. Only names that are not
+    /// plain ASCII are compared that way, one by one.
+    pub fn findNormalized(a: *const Archive, name: []const u8) mem.Allocator.Error!?*const Entry {
+        if (a.find(name)) |e| return e;
+        if (isAscii(name)) return null;
+        const wanted = try fold.nfdUtf8(a.gpa, name);
+        defer a.gpa.free(wanted);
+        for (a.entries) |*e| {
+            if (isAscii(e.name)) continue;
+            const have = try fold.nfdUtf8(a.gpa, e.name);
+            defer a.gpa.free(have);
+            if (mem.eql(u8, have, wanted)) return e;
+        }
+        return null;
+    }
+
+    fn isAscii(name: []const u8) bool {
+        for (name) |c| if (c >= 0x80) return false;
+        return true;
     }
 
     /// Returns the entry's uncompressed bytes; the caller frees them with `gpa`.

@@ -46,8 +46,11 @@ pub const ReferenceKind = enum {
     /// `audio`, `video`, `source`, `track`.
     media,
     script,
-    /// Other `link` relations, `iframe`, `embed`, `object`, SVG `use`.
+    /// `iframe`, `embed`, `object`, SVG `use`.
     other,
+    /// A `link` that is not a style sheet: it names something but nothing is
+    /// loaded to show the page.
+    metadata,
 };
 
 pub const Reference = struct {
@@ -200,7 +203,7 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
             } else if (mem.eql(u8, name, "img")) {
                 if (el.attr("src")) |v| found[0] = .{ .image, v };
             } else if (mem.eql(u8, name, "link")) {
-                if (el.attr("href")) |v| found[0] = .{ if (isStylesheet(el.attr("rel") orelse "")) .stylesheet else .other, v };
+                if (el.attr("href")) |v| found[0] = .{ if (isStylesheet(el.attr("rel") orelse "")) .stylesheet else .metadata, v };
             } else if (mem.eql(u8, name, "script")) {
                 if (el.attr("src")) |v| found[0] = .{ .script, v };
             } else if (oneOf(name, &.{ "audio", "video", "source", "track" })) {
@@ -217,10 +220,10 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
             } else if (mem.eql(u8, name, "img")) {
                 if (el.attr("src")) |v| found[0] = .{ .image, v };
             } else if (mem.eql(u8, name, "link")) {
-                if (el.attr("href")) |v| found[0] = .{ if (isStylesheet(el.attr("rel") orelse "")) .stylesheet else .other, v };
+                if (el.attr("href")) |v| found[0] = .{ if (isStylesheet(el.attr("rel") orelse "")) .stylesheet else .metadata, v };
             }
         } else if (mem.eql(u8, el.name.uri, svg_ns)) {
-            const kind: ?ReferenceKind = if (mem.eql(u8, name, "a")) .link else if (mem.eql(u8, name, "image")) .image else if (mem.eql(u8, name, "use")) .other else null;
+            const kind: ?ReferenceKind = if (mem.eql(u8, name, "a")) .link else if (mem.eql(u8, name, "image")) .image else if (mem.eql(u8, name, "use")) .other else if (mem.eql(u8, name, "font-face-uri")) .css_url else null;
             if (kind) |k| if (el.attr("href") orelse el.attrNs(xlink_ns, "href")) |v| {
                 found[0] = .{ k, v };
             };
@@ -229,7 +232,12 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
             // `srcset` is HTML only.
             if (el.attr("srcset")) |srcset| {
                 var candidates: Srcset = .{ .rest = srcset };
-                while (candidates.next()) |url| try references.append(a, try reference(a, .image, base, own_path, url));
+                while (candidates.next()) |url| {
+                    try references.append(a, try reference(a, .image, base, own_path, url));
+                    // A base64 `data:` URL broken over lines: the rest of the
+                    // value is its data, not more candidates.
+                    if (mem.startsWith(u8, url, "data:") and mem.endsWith(u8, url, ";base64")) break;
+                }
             }
         }
         for (found) |maybe| {

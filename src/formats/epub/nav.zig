@@ -250,9 +250,22 @@ fn setTarget(a: mem.Allocator, base: []const u8, node: *Node, href: []const u8) 
     };
 }
 
-/// Text content with white space runs collapsed to single spaces.
+/// Text that stands for the element: its character data, and the `alt` of
+/// pictures in it. An element with neither is named by its `title`.
+fn appendLabel(a: mem.Allocator, out: *std.ArrayList(u8), el: *const xmldoc.Element) mem.Allocator.Error!void {
+    if (mem.eql(u8, el.name.local, "img")) return out.appendSlice(a, el.attr("alt") orelse "");
+    for (el.children) |child| switch (child) {
+        .element => |e| try appendLabel(a, out, e),
+        .text, .cdata => |t| try out.appendSlice(a, t),
+        .comment, .processing_instruction => {},
+    };
+}
+
+/// The label with white space runs collapsed to single spaces.
 fn label(a: mem.Allocator, el: *const xmldoc.Element) mem.Allocator.Error![]const u8 {
-    const raw = try el.textContent(a);
+    var found: std.ArrayList(u8) = .empty;
+    try appendLabel(a, &found, el);
+    const raw = if (mem.trim(u8, found.items, " \t\r\n").len != 0) found.items else el.attr("title") orelse "";
     var out: std.ArrayList(u8) = .empty;
     var pending_space = false;
     for (raw) |c| switch (c) {
@@ -393,4 +406,16 @@ test "out of memory is clean" {
             break;
         } else |err| try testing.expectEqual(error.OutOfMemory, err);
     }
+}
+
+test "a picture in an entry is named by its alt text or the link's title" {
+    var n = try parseNavDocument(testing.allocator,
+        \\<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol>
+        \\<li><a href="a.xhtml"><img src="a.png" alt="First"/></a></li>
+        \\<li><a href="b.xhtml" title="Second"><img src="b.png"/></a></li>
+        \\</ol></nav></body></html>
+    , "nav.xhtml", .{}, null);
+    defer n.deinit();
+    try testing.expectEqualStrings("First", n.toc[0].label);
+    try testing.expectEqualStrings("Second", n.toc[1].label);
 }

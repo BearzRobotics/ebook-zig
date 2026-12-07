@@ -47,4 +47,16 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(survey);
+
+    // `zig-out/bin/ebookcheck FILE`: validate a publication.
+    const checker = b.addExecutable(.{
+        .name = "ebookcheck",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/ebookcheck.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "ebook", .module = mod }, .{ .name = "xml", .module = xml_dep.module("xml") } },
+        }),
+    });
+    b.installArtifact(checker);
 }

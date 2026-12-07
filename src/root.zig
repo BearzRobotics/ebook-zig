@@ -34,6 +34,7 @@ pub const mobi = struct {
 };
 pub const smil = @import("smil.zig");
 pub const playback = @import("playback.zig");
+pub const validate = @import("validate.zig");
 pub const daisy = struct {
     pub const smil = @import("smil.zig");
     pub const daisy3 = @import("formats/daisy/daisy3.zig");
@@ -68,6 +69,9 @@ test {
     _ = mobi.index;
     _ = mobi.kf8;
     _ = playback;
+    _ = validate;
+    _ = @import("validate_test.zig");
+    _ = @import("unicode/fold.zig");
     _ = daisy.daisy3;
     _ = @import("publication_test.zig");
     _ = epub.rendering;

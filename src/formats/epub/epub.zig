@@ -147,7 +147,9 @@ pub const Epub = struct {
             Diagnostic.report(diag, .epub_resource_protected, path, null);
             return error.Unsupported;
         };
-        const bytes = try e.archive.readByName(gpa, path, diag);
+        // The name may be spelled in another Unicode normalization form.
+        const found = try e.archive.findNormalized(path);
+        const bytes = if (found) |entry| try e.archive.read(gpa, entry, diag) else try e.archive.readByName(gpa, path, diag);
         errdefer gpa.free(bytes);
         if (listed) |l| {
             // `font_obfuscation` is only given to algorithms `Scheme` knows.

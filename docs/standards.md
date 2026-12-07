@@ -47,7 +47,34 @@ This shows the container and package
 layer survives real files; it says nothing about content documents, which are
 not parsed yet.
 
-Known gap: file names are matched byte for byte. EPUBCheck's tests expect a precomposed and a decomposed spelling of the same name to match (Unicode normalization), which is not implemented.
+A precomposed and a decomposed spelling of the same file name match when an
+EPUB resource is read; the ZIP layer itself still matches byte for byte.
+
+## Validation (2026-12-07)
+
+`ebook.validate` (decision 0006) checks a subset of the rules; a report without
+errors does **not** mean a publication conforms. EPUBCheck is the reference.
+
+Measured on the test files of EPUBCheck 5.x, packed as EPUBs, by whether any
+error was reported (not whether it was the same error EPUBCheck gives):
+
+| EPUBCheck expects | Files | Result |
+|---|---|---|
+| an error | 231 | 128 reported with an error |
+| valid | 175 | 1 reported with an error |
+| a warning | 31 | 3 reported with any finding |
+
+The one disagreement is a module script in a document without the `scripted`
+property, which EPUB 3.3 §6.3.2 counts as scripting.
+
+Not checked: schema validity of XHTML, SVG, package and NCX; CSS properties;
+fallbacks for foreign resources used inside content; media types of audio and
+video; the extension specifications. DAISY, MOBI and AZW3 are only checked for
+what stops or hampers reading.
+
+On real books: of 391 Gutenberg EPUBs 2 had errors (`file:` links); of 45 IDPF
+samples 1. Of 219 EPUBs in a private library, many had errors, mostly NCX ids
+that are not XML names or an NCX identifier differing from the package's.
 
 Project Gutenberg MOBI and KF8 (partial download, 2026-12-06): 138 MOBI and 138 KF8 files open, decompress (all PalmDOC) and convert to XHTML that parses. For KF8 that says little: its skeleton and fragments are not reassembled, and every file needed attribute repairs. None uses HUFF/CDIC.
 

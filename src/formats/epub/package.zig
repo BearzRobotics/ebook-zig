@@ -254,8 +254,8 @@ pub const Package = struct {
             .path = try a.dupe(u8, path),
             .version = version,
             .version_text = try a.dupe(u8, version_text),
-            .unique_identifier = try a.dupe(u8, root.attr("unique-identifier") orelse ""),
-            .id = try a.dupe(u8, root.attr("id") orelse ""),
+            .unique_identifier = try idAttr(a, root, "unique-identifier"),
+            .id = try idAttr(a, root, "id"),
             .lang = try a.dupe(u8, root.attrNs(xmldoc.xml_namespace, "lang") orelse ""),
             .dir = try a.dupe(u8, root.attr("dir") orelse ""),
             .prefix = try a.dupe(u8, root.attr("prefix") orelse ""),
@@ -264,7 +264,7 @@ pub const Package = struct {
             .links = &.{},
             .ignored_metadata_elements = 0,
             .items = &.{},
-            .spine_toc = try a.dupe(u8, spine_el.attr("toc") orelse ""),
+            .spine_toc = try idAttr(a, spine_el, "toc"),
             .page_progression_direction = parseDirection(spine_el.attr("page-progression-direction")),
             .spine = &.{},
             .guide = &.{},
@@ -279,12 +279,12 @@ pub const Package = struct {
             if (!el.name.is(opf_ns, "item")) continue;
             const href = el.attr("href") orelse "";
             try items.append(a, .{
-                .id = try a.dupe(u8, el.attr("id") orelse ""),
+                .id = try idAttr(a, el, "id"),
                 .href = try a.dupe(u8, href),
                 .media_type = try a.dupe(u8, el.attr("media-type") orelse ""),
                 .properties = try a.dupe(u8, el.attr("properties") orelse ""),
-                .fallback = try a.dupe(u8, el.attr("fallback") orelse ""),
-                .media_overlay = try a.dupe(u8, el.attr("media-overlay") orelse ""),
+                .fallback = try idAttr(a, el, "fallback"),
+                .media_overlay = try idAttr(a, el, "media-overlay"),
                 .location = try resolveHref(a, base, href),
             });
         }
@@ -299,12 +299,12 @@ pub const Package = struct {
         it = spine_el.elements();
         while (it.next()) |el| {
             if (!el.name.is(opf_ns, "itemref")) continue;
-            const idref = el.attr("idref") orelse "";
+            const idref = mem.trim(u8, el.attr("idref") orelse "", " \t\r\n");
             const linear = el.attr("linear") orelse "yes";
             try refs.append(a, .{
                 .idref = try a.dupe(u8, idref),
                 .linear = !mem.eql(u8, linear, "no"),
-                .id = try a.dupe(u8, el.attr("id") orelse ""),
+                .id = try idAttr(a, el, "id"),
                 .properties = try a.dupe(u8, el.attr("properties") orelse ""),
                 .item = pkg.item_index.get(idref),
             });
@@ -343,7 +343,7 @@ pub const Package = struct {
                 try dc.append(a, .{
                     .term = try a.dupe(u8, child.name.local),
                     .value = try text(a, child),
-                    .id = try a.dupe(u8, child.attr("id") orelse ""),
+                    .id = try idAttr(a, child, "id"),
                     .lang = try a.dupe(u8, child.attrNs(xmldoc.xml_namespace, "lang") orelse ""),
                     .attrs = try copyAttrs(a, child),
                 });
@@ -351,7 +351,7 @@ pub const Package = struct {
                 try metas.append(a, .{
                     .property = try a.dupe(u8, child.attr("property") orelse ""),
                     .refines = try a.dupe(u8, child.attr("refines") orelse ""),
-                    .id = try a.dupe(u8, child.attr("id") orelse ""),
+                    .id = try idAttr(a, child, "id"),
                     .scheme = try a.dupe(u8, child.attr("scheme") orelse ""),
                     .name = try a.dupe(u8, child.attr("name") orelse ""),
                     .content = try a.dupe(u8, child.attr("content") orelse ""),
@@ -365,7 +365,7 @@ pub const Package = struct {
                     .media_type = try a.dupe(u8, child.attr("media-type") orelse ""),
                     .properties = try a.dupe(u8, child.attr("properties") orelse ""),
                     .refines = try a.dupe(u8, child.attr("refines") orelse ""),
-                    .id = try a.dupe(u8, child.attr("id") orelse ""),
+                    .id = try idAttr(a, child, "id"),
                 });
             } else {
                 p.ignored_metadata_elements += 1;
@@ -450,6 +450,14 @@ pub fn isContentDocument(media_type: []const u8) bool {
     return mem.eql(u8, media_type, "application/xhtml+xml") or mem.eql(u8, media_type, "image/svg+xml");
 }
 
+test "ids are compared without surrounding white space" {
+    var p = try Package.parse(std.testing.allocator,
+        \\<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><manifest><item id=" a " href="a.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a "/></spine></package>
+    , "p.opf", .{}, null);
+    defer p.deinit();
+    try std.testing.expectEqual(0, p.spine[0].item.?);
+}
+
 test "refinements, prefixes and fallback chains" {
     var p = try Package.parse(std.testing.allocator,
         \\<package xmlns="http://www.idpf.org/2007/opf" version="3.0" prefix="foaf: http://xmlns.com/foaf/spec/">
@@ -503,6 +511,12 @@ fn parseDirection(v: ?[]const u8) Direction {
 fn text(a: mem.Allocator, el: *const xmldoc.Element) mem.Allocator.Error![]const u8 {
     const raw = try el.textContent(a);
     return mem.trim(u8, raw, " \t\r\n");
+}
+
+/// An attribute of type ID or IDREF, whose surrounding white space is not
+/// part of the value (XML 1.0 §3.3.3).
+fn idAttr(a: mem.Allocator, el: *const xmldoc.Element, name: []const u8) mem.Allocator.Error![]const u8 {
+    return a.dupe(u8, mem.trim(u8, el.attr(name) orelse "", " \t\r\n"));
 }
 
 fn copyAttrs(a: mem.Allocator, el: *const xmldoc.Element) mem.Allocator.Error![]const Attr {

@@ -4,14 +4,11 @@ The order in which to close the gaps. Scope is set by `ai/SPEC.md`; what works
 today is in `docs/standards.md`. This is a proposal until the maintainer
 accepts it. Sizes are rough: S is one sitting, M a few, L a project of its own.
 
-## 1. Finish measuring (S)
+## 1. Finish measuring (mostly done)
 
-- Finish the Gutenberg download and record checksums. A first survey of 138
-  MOBI and 138 KF8 files found nothing that reorders the stages below.
-- Look for a real HUFF/CDIC book; that decoder is unverified, and no
-  Gutenberg file surveyed uses it.
-
-First, because the results may reorder stages 5 and 6.
+The public corpus is downloaded and checksummed (`tests/corpus/SHA256SUMS`).
+Left: a real HUFF/CDIC book; that decoder is unverified, and no Gutenberg file
+surveyed uses it.
 
 ## 2. Close the small EPUB gaps (done 2026-12-06)
 
@@ -37,11 +34,11 @@ INDX tables of contents, KF8 reassembly, styles and fonts. Left: the KF8 half
 of combined MOBI+KF8 files (their MOBI half is read), and real samples with
 embedded fonts or HUFF/CDIC compression, both unverified.
 
-## 6. Validation and diagnostics (L)
+## 6. Validation and diagnostics (done 2026-12-07, partial coverage)
 
-SPEC §7. Today the library reads; it does not judge. EPUBCheck's test files
-(already fetched) give expected results to work against. Includes Unicode
-normalization of file names, which needs tables Zig does not provide.
+`ebook.validate` and the `ebookcheck` example (decision 0006), with Unicode
+normalization of file names. Left: the rules listed as not checked in
+`docs/standards.md`.
 
 ## 7. Before calling anything complete (SPEC §13)
 

@@ -31,6 +31,8 @@ const css_references = @import("../../css/references.zig");
 
 pub const xhtml_ns = "http://www.w3.org/1999/xhtml";
 pub const svg_ns = "http://www.w3.org/2000/svg";
+/// DAISY 3 text documents (ANSI/NISO Z39.86-2005 §4) are read here too.
+pub const dtbook_ns = "http://www.daisy.org/z3986/2005/dtbook/";
 const xlink_ns = "http://www.w3.org/1999/xlink";
 
 pub const ReferenceKind = enum {
@@ -114,7 +116,8 @@ pub const Content = struct {
                 .element => |e| {
                     const name = e.name.local;
                     if (oneOf(name, &.{ "script", "style" })) continue;
-                    const html = mem.eql(u8, e.name.uri, xhtml_ns);
+                    const dtbook = mem.eql(u8, e.name.uri, dtbook_ns);
+                    const html = dtbook or mem.eql(u8, e.name.uri, xhtml_ns);
                     if (html and mem.eql(u8, name, "br")) text.newline();
                     if (html and mem.eql(u8, name, "img")) try text.add(e.attr("alt") orelse "", false);
                     const block = oneOf(name, &block_elements);
@@ -129,10 +132,15 @@ pub const Content = struct {
 };
 
 const block_elements = [_][]const u8{
-    "address", "article", "aside",      "blockquote", "caption", "dd",   "details", "dialog", "div",
-    "dl",      "dt",      "figcaption", "figure",     "footer",  "h1",   "h2",      "h3",     "h4",
-    "h5",      "h6",      "header",     "hr",         "li",      "main", "nav",     "ol",     "p",
-    "pre",     "section", "summary",    "table",      "td",      "th",   "tr",      "ul",
+    "address",    "article",    "aside",      "blockquote", "caption",     "dd",   "details",   "dialog", "div",
+    "dl",         "dt",         "figcaption", "figure",     "footer",      "h1",   "h2",        "h3",     "h4",
+    "h5",         "h6",         "header",     "hr",         "li",          "main", "nav",       "ol",     "p",
+    "pre",        "section",    "summary",    "table",      "td",          "th",   "tr",        "ul",
+    // DTBook.
+        "annotation",
+    "bodymatter", "bridgehead", "docauthor",  "doctitle",   "frontmatter", "hd",   "imggroup",  "level",  "level1",
+    "level2",     "level3",     "level4",     "level5",     "level6",      "line", "linegroup", "list",   "note",
+    "prodnote",   "rearmatter", "sidebar",
 };
 
 fn oneOf(name: []const u8, set: []const []const u8) bool {
@@ -203,6 +211,14 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
             } else if (mem.eql(u8, name, "object")) {
                 if (el.attr("data")) |v| found[0] = .{ .other, v };
             }
+        } else if (mem.eql(u8, el.name.uri, dtbook_ns)) {
+            if (mem.eql(u8, name, "a")) {
+                if (el.attr("href")) |v| found[0] = .{ .link, v };
+            } else if (mem.eql(u8, name, "img")) {
+                if (el.attr("src")) |v| found[0] = .{ .image, v };
+            } else if (mem.eql(u8, name, "link")) {
+                if (el.attr("href")) |v| found[0] = .{ if (isStylesheet(el.attr("rel") orelse "")) .stylesheet else .other, v };
+            }
         } else if (mem.eql(u8, el.name.uri, svg_ns)) {
             const kind: ?ReferenceKind = if (mem.eql(u8, name, "a")) .link else if (mem.eql(u8, name, "image")) .image else if (mem.eql(u8, name, "use")) .other else null;
             if (kind) |k| if (el.attr("href") orelse el.attrNs(xlink_ns, "href")) |v| {
@@ -210,6 +226,7 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
             };
         }
         if (mem.eql(u8, el.name.uri, xhtml_ns) and oneOf(name, &.{ "img", "source" })) {
+            // `srcset` is HTML only.
             if (el.attr("srcset")) |srcset| {
                 var candidates: Srcset = .{ .rest = srcset };
                 while (candidates.next()) |url| try references.append(a, try reference(a, .image, base, own_path, url));
@@ -243,15 +260,25 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
     }
 
     var title: []const u8 = "";
-    if (document.root.childNs(xhtml_ns, "head")) |head| if (head.childNs(xhtml_ns, "title")) |t| {
+    if (titleElement(document.root)) |t| {
         var out: Io.Writer.Allocating = .init(a);
         var text: Text = .{ .w = &out.writer };
         const raw = try t.textContent(a);
         text.add(raw, false) catch return error.OutOfMemory;
         title = out.written();
-    };
+    }
 
     return .{ .arena = arena, .document = document, .title = title, .references = references.items, .viewport = viewportOf(document.root) };
+}
+
+/// `head/title`; in DTBook, else the `doctitle` of the front matter.
+fn titleElement(root: *const xmldoc.Element) ?*const xmldoc.Element {
+    for ([_][]const u8{ xhtml_ns, dtbook_ns }) |ns| {
+        if (root.childNs(ns, "head")) |head| if (head.childNs(ns, "title")) |t| return t;
+    }
+    const book = root.childNs(dtbook_ns, "book") orelse return null;
+    const front = book.childNs(dtbook_ns, "frontmatter") orelse return null;
+    return front.childNs(dtbook_ns, "doctitle");
 }
 
 /// The URLs of a `srcset` value. A URL runs to white space; commas that end it

@@ -18,6 +18,8 @@ const nav = @import("formats/epub/nav.zig");
 const accessibility = @import("formats/epub/accessibility.zig");
 const daisy = @import("formats/daisy/book.zig");
 const ncc = @import("formats/daisy/ncc.zig");
+const daisy3 = @import("formats/daisy/daisy3.zig");
+const smil = @import("smil.zig");
 const Mobi = @import("formats/mobi/mobi.zig").Mobi;
 const markup = @import("formats/mobi/markup.zig");
 
@@ -26,6 +28,7 @@ pub const Format = detect.Format;
 pub const Source = union(enum) {
     epub: Epub,
     daisy: daisy.Book,
+    daisy3: daisy3.Book,
     mobi: Mobi,
 };
 
@@ -56,6 +59,8 @@ pub const Metadata = struct {
     subjects: []const []const u8 = &.{},
     rights: []const u8 = "",
     accessibility: []const Claim = &.{},
+    /// Total playing time as the book declares it.
+    duration_us: ?u64 = null,
 };
 
 pub const Resource = struct {
@@ -106,15 +111,16 @@ pub const Publication = struct {
     /// be read; `open` does not fail for that.
     problem: ?Diagnostic,
 
-    /// Opens an EPUB, DAISY 2.02, MOBI or AZW3 publication. `bytes` must
+    /// Opens an EPUB, DAISY 2.02, DAISY 3, MOBI or AZW3 publication. `bytes` must
     /// outlive it.
     pub fn open(gpa: mem.Allocator, bytes: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Publication {
         const format = try detect.detect(gpa, bytes, limits);
         var source: Source = switch (format) {
             .epub => .{ .epub = try Epub.open(gpa, bytes, limits, diag) },
             .daisy_2_02 => .{ .daisy = try daisy.Book.open(gpa, bytes, limits, diag) },
+            .daisy_3 => .{ .daisy3 = try daisy3.Book.open(gpa, bytes, limits, diag) },
             .mobi, .azw3 => .{ .mobi = try Mobi.open(gpa, bytes, limits, diag) },
-            .daisy_3, .zip, .unknown => {
+            .zip, .unknown => {
                 // A damaged ZIP is "unknown"; let its reader say what is wrong.
                 if (format == .unknown and mem.startsWith(u8, bytes, "PK")) {
                     var archive = try @import("zip.zig").Archive.open(gpa, bytes, limits, diag);
@@ -145,6 +151,7 @@ pub const Publication = struct {
         switch (source) {
             .epub => |*e| try b.epub(e),
             .daisy => |*d| try b.daisyBook(d),
+            .daisy3 => |*d| try b.daisy3Book(d),
             .mobi => |*m| try b.mobi(m),
         }
         p.arena = arena;
@@ -169,6 +176,7 @@ pub const Publication = struct {
             // Resources are the manifest, in order.
             .epub => |*e| return e.readItem(gpa, &e.package.items[index], diag),
             .daisy => |*d| return d.readResource(gpa, p.resources[index].path, diag),
+            .daisy3 => |*d| return d.readItem(gpa, &d.package.items[index], diag),
             .mobi => |*m| {
                 if (index == 0) {
                     var x = try m.xhtml(gpa, diag);
@@ -348,6 +356,14 @@ const Builder = struct {
             while (it.next()) |value| try claims.append(b.a, .{ .property = property, .value = try b.dupe(value) });
         }
         m.accessibility = claims.items;
+
+        // Media overlays name narrators and the total time (§9.3.5.2).
+        const media = "http://www.idpf.org/epub/vocab/overlays/#";
+        var narrators = pkg.statements(media, "narrator");
+        while (narrators.next()) |name| try contributors.append(b.a, .{ .name = try b.dupe(name), .role = "nrt", .file_as = "", .creator = false });
+        m.contributors = contributors.items;
+        var durations = pkg.statements(media, "duration");
+        if (durations.next()) |d| m.duration_us = smil.parseClock(d);
     }
 
     /// `role` or `file-as`: an EPUB 3 refinement, else the EPUB 2 attribute.
@@ -409,15 +425,15 @@ const Builder = struct {
     fn textDocument(b: *Builder, book: *daisy.Book, overlay: u32) Error!?u32 {
         const path = b.p.resources[overlay].path;
         var diag: Diagnostic = .{};
-        var smil = book.readSmil(b.gpa, path, &diag) catch |err| switch (err) {
+        var timing = book.readSmil(b.gpa, path, &diag) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 b.note(diag);
                 return null;
             },
         };
-        defer smil.deinit();
-        for (smil.pars) |par| {
+        defer timing.deinit();
+        for (timing.pars) |par| {
             if (par.text_src.len == 0) continue;
             const r = try b.daisyResource(book, try book.resolveFrom(b.a, path, par.text_src)) orelse continue;
             if (!std.ascii.eqlIgnoreCase(b.p.resources[r].path, book.ncc_path)) return r;
@@ -467,6 +483,106 @@ const Builder = struct {
             };
         }
         if (titles.items.len == 0 and n.title.len != 0) try titles.append(b.a, try b.dupe(n.title));
+        m.titles = titles.items;
+        m.languages = languages.items;
+        m.subjects = subjects.items;
+        m.contributors = contributors.items;
+        if (n.metaValue("ncc:totalTime")) |t| m.duration_us = smil.parseClock(t);
+    }
+
+    // --------------------------------------------------------- DAISY 3
+
+    fn daisy3Book(b: *Builder, book: *daisy3.Book) Error!void {
+        const pkg = &book.package;
+        try b.daisy3Metadata(pkg);
+
+        // Resources are the manifest, in order.
+        const resources = try b.a.alloc(Resource, pkg.items.len);
+        for (pkg.items, resources) |item, *r| r.* = .{
+            .path = try b.dupe(switch (item.location) {
+                .archive => |path| path,
+                .remote, .invalid => item.href,
+            }),
+            .media_type = try b.dupe(item.media_type),
+            .local = item.location == .archive,
+        };
+        try b.setResources(resources);
+
+        const sections = try b.a.alloc(Section, pkg.spine.len);
+        for (pkg.spine, sections, 0..) |found, *s, i| {
+            s.* = .{ .document = null, .overlay = found };
+            const item = &pkg.items[found orelse continue];
+            var diag: Diagnostic = .{};
+            if (book.readSmil(b.gpa, item, &diag)) |opened| {
+                var timing = opened;
+                defer timing.deinit();
+                s.document = try b.firstText(item.location.archive, &timing);
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => b.note(diag),
+            }
+            b.show(s.overlay, i);
+            b.show(s.document, i);
+        }
+        b.p.sections = sections;
+
+        var diag: Diagnostic = .{};
+        var navigation: ?nav.Navigation = book.navigation(b.gpa, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => blk: {
+                b.note(diag);
+                break :blk null;
+            },
+        };
+        if (navigation) |*n| {
+            defer n.deinit();
+            b.p.toc = try b.navNodes(n.toc);
+            b.p.page_list = try b.navNodes(n.page_list);
+        }
+    }
+
+    /// The first resource a SMIL file's text points into.
+    fn firstText(b: *Builder, smil_path: []const u8, timing: *const smil.Smil) OOM!?u32 {
+        const base = smil_path[0 .. mem.lastIndexOfScalar(u8, smil_path, '/') orelse 0];
+        for (timing.pars) |par| {
+            if (par.text_src.len == 0) continue;
+            switch (try package.resolveHref(b.a, base, par.text_src)) {
+                .archive => |path| if (b.paths.get(path)) |r| return r,
+                .remote, .invalid => {},
+            }
+        }
+        return null;
+    }
+
+    fn daisy3Metadata(b: *Builder, pkg: *const daisy3.Package) OOM!void {
+        const m = &b.p.metadata;
+        var titles: std.ArrayList([]const u8) = .empty;
+        var languages: std.ArrayList([]const u8) = .empty;
+        var subjects: std.ArrayList([]const u8) = .empty;
+        var contributors: std.ArrayList(Contributor) = .empty;
+        for (pkg.dc) |e| {
+            if (e.value.len == 0) continue;
+            const creator = mem.eql(u8, e.term, "creator");
+            if (mem.eql(u8, e.term, "title")) try titles.append(b.a, try b.dupe(e.value));
+            if (mem.eql(u8, e.term, "language")) try languages.append(b.a, try b.dupe(e.value));
+            if (mem.eql(u8, e.term, "subject")) try subjects.append(b.a, try b.dupe(e.value));
+            if (creator or mem.eql(u8, e.term, "contributor")) try contributors.append(b.a, .{
+                .name = try b.dupe(e.value),
+                .role = try b.dupe(e.role),
+                .file_as = try b.dupe(e.file_as),
+                .creator = creator,
+            });
+            if (mem.eql(u8, e.term, "identifier") and mem.eql(u8, e.id, pkg.unique_identifier)) m.identifier = try b.dupe(e.value);
+            const single: ?*[]const u8 = if (mem.eql(u8, e.term, "publisher")) &m.publisher else if (mem.eql(u8, e.term, "date")) &m.date else if (mem.eql(u8, e.term, "description")) &m.description else if (mem.eql(u8, e.term, "rights")) &m.rights else null;
+            if (single) |field| if (field.len == 0) {
+                field.* = try b.dupe(e.value);
+            };
+        }
+        for (pkg.meta) |meta| {
+            if (mem.eql(u8, meta.name, "dtb:narrator") and meta.content.len != 0)
+                try contributors.append(b.a, .{ .name = try b.dupe(meta.content), .role = "nrt", .file_as = "", .creator = false });
+        }
+        if (pkg.metaValue("dtb:totalTime")) |t| m.duration_us = smil.parseClock(t);
         m.titles = titles.items;
         m.languages = languages.items;
         m.subjects = subjects.items;

@@ -30,6 +30,8 @@ fn surveyPublication(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Li
     if (p.landmarks.len != 0) try w.writeAll("pub:landmarks ");
     if (hasDeadEnd(p.toc)) try w.writeAll("pub:toc-entry-without-target ");
 
+    try surveyOverlays(gpa, &p, limits, w);
+
     // Every MOBI landmark should find its anchor in the converted text.
     if (p.format == .mobi or p.format == .azw3) {
         const text = p.read(gpa, 0, null) catch return w.writeAll("pub:text-unreadable ");
@@ -38,6 +40,59 @@ fn surveyPublication(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Li
             var needle: [48]u8 = undefined;
             const id = try std.fmt.bufPrint(&needle, "id=\"{s}\"", .{l.target.?.fragment});
             if (std.mem.indexOf(u8, text, id) == null) return w.writeAll("pub:landmark-without-anchor ");
+        }
+    }
+}
+
+/// Parses every SMIL file of the reading order and checks that the audio and
+/// text it names are in the publication. DAISY 3 text is parsed too.
+fn surveyOverlays(gpa: std.mem.Allocator, p: *ebook.Publication, limits: ebook.Limits, w: *std.Io.Writer) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var paths: std.StringHashMapUnmanaged(void) = .empty;
+    for (p.resources) |r| {
+        const lower = try std.ascii.allocLowerString(arena.allocator(), r.path);
+        try paths.put(arena.allocator(), lower, {});
+    }
+    var parsed = false;
+    var failed = false;
+    var missing = false;
+    var clips = false;
+    for (p.sections) |s| {
+        const index = s.overlay orelse continue;
+        const bytes = p.read(gpa, index, null) catch {
+            failed = true;
+            continue;
+        };
+        defer gpa.free(bytes);
+        const path = p.resources[index].path;
+        var timing = ebook.smil.parse(gpa, bytes, path, limits, null) catch {
+            failed = true;
+            continue;
+        };
+        defer timing.deinit();
+        parsed = true;
+        const base = path[0 .. std.mem.lastIndexOfScalar(u8, path, '/') orelse 0];
+        for (timing.pars) |par| for (par.clips) |clip| {
+            clips = true;
+            const at = try ebook.epub.package.resolveHref(arena.allocator(), base, clip.src);
+            if (at != .archive) continue;
+            const lower = try std.ascii.allocLowerString(arena.allocator(), at.archive);
+            if (!paths.contains(lower)) missing = true;
+        };
+    }
+    if (parsed) try w.writeAll("overlay:parsed ");
+    if (clips) try w.writeAll("overlay:has-audio ");
+    if (failed) try w.writeAll("overlay:some-failed ");
+    if (missing) try w.writeAll("overlay:audio-missing ");
+    if (p.format == .daisy_3) {
+        for (p.sections) |s| {
+            const index = s.document orelse continue;
+            const bytes = try p.read(gpa, index, null);
+            defer gpa.free(bytes);
+            var doc = ebook.epub.content.parse(gpa, bytes, p.resources[index].path, limits, null) catch return w.writeAll("dtbook:failed ");
+            doc.deinit();
+            return w.writeAll("dtbook:parsed ");
         }
     }
 }

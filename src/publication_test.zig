@@ -5,6 +5,7 @@ const testing = std.testing;
 const Diagnostic = @import("diagnostics.zig").Diagnostic;
 const Publication = @import("publication.zig").Publication;
 const zip = @import("zip.zig");
+const daisy3 = @import("formats/daisy/daisy3.zig");
 
 const container = "<container xmlns='urn:oasis:names:tc:opendocument:xmlns:container'><rootfiles><rootfile full-path='p.opf' media-type='application/oebps-package+xml'/></rootfiles></container>";
 const opf =
@@ -108,6 +109,22 @@ test "DAISY 2.02" {
     try testing.expectEqualStrings("One A", p.toc[0].children[0].label);
     try testing.expect(p.toc[1].children[0].target == null);
     try testing.expectEqual(1, p.page_list[0].target.?.section.?);
+}
+
+test "DAISY 3" {
+    const file = try daisy3.testBook();
+    defer testing.allocator.free(file);
+    var p = try Publication.open(testing.allocator, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(.daisy_3, p.format);
+    try testing.expectEqualStrings("Three", p.metadata.titles[0]);
+    try testing.expectEqualStrings("id-3", p.metadata.identifier);
+    try testing.expectEqual(2_000_000, p.metadata.duration_us.?);
+    try testing.expectEqual(2, p.sections.len);
+    try testing.expectEqualStrings("d/t.xml", p.resources[p.sections[0].document.?].path);
+    try testing.expectEqualStrings("d/s1.smil", p.resources[p.sections[0].overlay.?].path);
+    try testing.expectEqual(0, p.toc[0].target.?.section.?);
+    try testing.checkAllAllocationFailures(testing.allocator, openAndClose, .{file});
 }
 
 test "other input" {

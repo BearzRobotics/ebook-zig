@@ -19,7 +19,7 @@ const Limits = @import("../../limits.zig").Limits;
 const zip = @import("../../zip.zig");
 const package = @import("../epub/package.zig");
 const ncc_mod = @import("ncc.zig");
-const smil = @import("smil.zig");
+const smil = @import("../../smil.zig");
 
 pub const Book = struct {
     gpa: mem.Allocator,

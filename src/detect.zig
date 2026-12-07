@@ -14,7 +14,7 @@
 //!   DAISY 2.02, ANSI/NISO Z39.86-2002) at its top level or inside a single
 //!   wrapping directory, which is how books are usually zipped. Heuristic.
 //! - DAISY 3: a ZIP with a package file (`.opf`) at the same depth whose
-//!   `dc:Format` names `Z39.86-2005`. Heuristic: DAISY 3 packages use the OEB
+//!   `dc:Format` names `Z39.86-2005` (or the 2002 edition). Heuristic: DAISY 3 packages use the OEB
 //!   1.2 package format, not the EPUB one.
 //! - MOBI / AZW3: a Palm database whose type and creator are `BOOK` `MOBI`,
 //!   told apart by the version field of the MOBI header (8 for KF8). Mobipocket
@@ -83,7 +83,8 @@ fn detectDaisy(gpa: mem.Allocator, ar: *zip.Archive) error{OutOfMemory}!Format {
         else => return .zip,
     };
     defer gpa.free(data);
-    return if (mem.indexOf(u8, data, "Z39.86-2005") != null) .daisy_3 else .zip;
+    const daisy3 = mem.indexOf(u8, data, "Z39.86-2005") != null or mem.indexOf(u8, data, "Z39.86-2002") != null;
+    return if (daisy3) .daisy_3 else .zip;
 }
 
 fn detectPalm(bytes: []const u8) ?Format {

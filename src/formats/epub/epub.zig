@@ -14,6 +14,7 @@ const Limits = @import("../../limits.zig").Limits;
 const zip = @import("../../zip.zig");
 const ocf = @import("ocf.zig");
 const package = @import("package.zig");
+const smil = @import("../../smil.zig");
 const nav = @import("nav.zig");
 const encryption = @import("encryption.zig");
 const content = @import("content.zig");
@@ -97,6 +98,14 @@ pub const Epub = struct {
             }
         }
         return null;
+    }
+
+    /// Reads and parses a media overlay document (§9), usually named by a
+    /// content item's `media_overlay`.
+    pub fn readOverlay(e: *Epub, gpa: mem.Allocator, item: *const package.Item, diag: ?*Diagnostic) Error!smil.Smil {
+        const bytes = try e.readItem(gpa, item, diag);
+        defer gpa.free(bytes);
+        return smil.parse(gpa, bytes, item.location.archive, e.archive.limits, diag);
     }
 
     /// Reads and parses an XHTML or SVG manifest item. Any other media type

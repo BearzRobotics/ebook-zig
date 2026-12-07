@@ -30,8 +30,10 @@ pub const mobi = struct {
     pub const huffcdic = @import("formats/mobi/huffcdic.zig");
     pub const Mobi = @import("formats/mobi/mobi.zig").Mobi;
 };
+pub const smil = @import("smil.zig");
 pub const daisy = struct {
-    pub const smil = @import("formats/daisy/smil.zig");
+    pub const smil = @import("smil.zig");
+    pub const daisy3 = @import("formats/daisy/daisy3.zig");
     pub const ncc = @import("formats/daisy/ncc.zig");
     pub const Book = @import("formats/daisy/book.zig").Book;
 };
@@ -60,6 +62,7 @@ test {
     _ = epub.obfuscation;
     _ = epub.content;
     _ = publication;
+    _ = daisy.daisy3;
     _ = @import("publication_test.zig");
     _ = epub.rendering;
     _ = epub.accessibility;

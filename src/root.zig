@@ -31,6 +31,7 @@ pub const mobi = struct {
     pub const Mobi = @import("formats/mobi/mobi.zig").Mobi;
 };
 pub const smil = @import("smil.zig");
+pub const playback = @import("playback.zig");
 pub const daisy = struct {
     pub const smil = @import("smil.zig");
     pub const daisy3 = @import("formats/daisy/daisy3.zig");
@@ -62,6 +63,7 @@ test {
     _ = epub.obfuscation;
     _ = epub.content;
     _ = publication;
+    _ = playback;
     _ = daisy.daisy3;
     _ = @import("publication_test.zig");
     _ = epub.rendering;

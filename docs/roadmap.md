@@ -23,17 +23,13 @@ accessibility metadata, fixed-layout settings, `srcset` and `image-set()`.
 `ebook.Publication` (SPEC §4.3, decision 0004). DAISY 3 and KF8 should fit into
 it as they are added.
 
-## 4. DAISY and media overlays
+## 4. DAISY and media overlays (done 2026-12-06)
 
-| Item | Size |
-|---|---|
-| DAISY 3: package, NCX, SMIL, DTBook | L |
-| EPUB media overlays (SMIL 3.0), sharing clock and clip handling | M |
-| Unzipped (directory) books | S |
-| Audio and text synchronization interface (SPEC §4.5) | M |
-| Establish what DAISY 4 is (SPEC §3.2) | S |
-
-More DAISY 3 samples are needed; we have one.
+DAISY 3, EPUB media overlays, unzipped books and playback synchronization
+(decision 0005). DAISY 4: the DAISY Consortium's pages name DAISY 3 as the
+current version and have no DAISY 4 specification, so it is not a target.
+Left: more DAISY 3 samples (we have one), the DAISY 3 resource file and
+bookmarks.
 
 ## 5. MOBI and AZW3 (L)
 

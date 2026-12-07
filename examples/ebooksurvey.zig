@@ -31,6 +31,7 @@ fn surveyPublication(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Li
     if (hasDeadEnd(p.toc)) try w.writeAll("pub:toc-entry-without-target ");
 
     try surveyOverlays(gpa, &p, limits, w);
+    try surveyTimeline(gpa, &p, w);
 
     // Every MOBI landmark should find its anchor in the converted text.
     if (p.format == .mobi or p.format == .azw3) {
@@ -95,6 +96,32 @@ fn surveyOverlays(gpa: std.mem.Allocator, p: *ebook.Publication, limits: ebook.L
             return w.writeAll("dtbook:parsed ");
         }
     }
+}
+
+/// Builds the playback timeline and compares it with what the book declares.
+fn surveyTimeline(gpa: std.mem.Allocator, p: *ebook.Publication, w: *std.Io.Writer) !void {
+    var t = ebook.playback.Timeline.build(gpa, p, null) catch |err| return w.print("timeline:{t} ", .{err});
+    defer t.deinit();
+    if (t.segments.len == 0) return;
+    try w.writeAll("timeline:built ");
+    if (!t.complete) try w.writeAll("timeline:some-lengths-unknown ");
+    for (t.segments) |s| if (s.text == null) {
+        try w.writeAll("timeline:some-segments-without-text ");
+        break;
+    };
+    for (p.toc) |entry| {
+        const target = entry.target orelse continue;
+        // Only chapters that have audio can be found.
+        if (target.section == null or p.sections[target.section.?].overlay == null) continue;
+        if (t.segmentFor(target) == null) {
+            try w.writeAll("timeline:toc-entry-not-found ");
+            break;
+        }
+    }
+    const declared = p.metadata.duration_us orelse return;
+    const off = @max(declared, t.duration_us) - @min(declared, t.duration_us);
+    // Books round their totals; allow 1% or 2 seconds.
+    try w.writeAll(if (off <= @max(2_000_000, declared / 100)) "duration:matches " else "duration:differs ");
 }
 
 fn hasDeadEnd(nodes: []const ebook.publication.Node) bool {

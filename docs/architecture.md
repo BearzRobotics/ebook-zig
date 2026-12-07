@@ -20,6 +20,8 @@ Only what exists is described here; the plan is in `ai/SPEC.md`.
 | File | Role |
 |---|---|
 | `src/root.zig` | Public surface; re-exports. |
+| `src/smil.zig` | SMIL in its three book dialects. |
+| `src/playback.zig` | `Timeline` and `Player`: text/audio synchronization without an audio device. |
 | `src/publication.zig` | `Publication`: one view of any supported format (decision 0004), built on the format modules. |
 | `src/limits.zig` | `Limits`: every resource bound, with defaults. |
 | `src/diagnostics.zig` | `Error`, `Code` (stable ids `EBZ-...`), `Category` (SPEC §7), `Diagnostic` (fixed size, no allocation). |

@@ -53,3 +53,10 @@ Project Gutenberg MOBI and KF8 (partial download, 2026-12-06): 138 MOBI and 138 
 Common publication model (2026-12-06): `Publication.open` opened 268 private,
 723 Gutenberg, 45 IDPF, 209 W3C and 9 DAISY-corpus publications. MOBI and AZW3
 have no table of contents yet. Every MOBI landmark found its anchor.
+
+Playback timelines (2026-12-06): built for 4 IDPF, 21 W3C and 9 DAISY books.
+Totals match the declared duration in the IDPF and DAISY books; 12 W3C test
+books declare a duration that their own clips do not add up to.
+
+DAISY 4: https://daisy.org/activities/standards/daisy/ names DAISY 3 as the
+current version; no DAISY 4 specification was found there (checked 2026-12-06).

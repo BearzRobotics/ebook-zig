@@ -18,6 +18,8 @@ const package = @import("../formats/epub/package.zig");
 const content = @import("../formats/epub/content.zig");
 const nav = @import("../formats/epub/nav.zig");
 const rendering = @import("../formats/epub/rendering.zig");
+const encryption_xml = @import("../formats/epub/encryption.zig");
+const css = @import("../css/parser.zig");
 const validate = @import("../validate.zig");
 const Collector = validate.Collector;
 
@@ -35,6 +37,7 @@ pub fn check(gpa: mem.Allocator, c: *Collector, bytes: []const u8, limits: Limit
     var k: Checker = .{ .gpa = gpa, .a = scratch.allocator(), .c = c, .epub = &epub, .pkg = &epub.package, .limits = limits };
 
     try k.container();
+    try k.encryption();
     try k.fileNames();
     try k.metadata();
     try k.manifest();
@@ -47,6 +50,9 @@ pub fn check(gpa: mem.Allocator, c: *Collector, bytes: []const u8, limits: Limit
 }
 
 const Document = struct {
+    /// The `content` of the first viewport meta.
+    viewport_meta: ?[]const u8 = null,
+    switches: bool = false,
     ids: std.StringHashMapUnmanaged(void) = .empty,
     references: []const content.Reference = &.{},
     scripted: bool = false,
@@ -106,6 +112,39 @@ const Checker = struct {
         if (k.epub.container.mimetype == .ok and archive.bytes.len > 30) {
             if (mem.readInt(u16, archive.bytes[28..30], .little) != 0) try k.add(.mimetype, "mimetype", "has an extra field");
         }
+    }
+
+    /// §4.2.6.3.2: ids and the compression property.
+    fn encryption(k: *Checker) Error!void {
+        const path = encryption_xml.path;
+        if (!k.epub3() or k.epub.encryption == null) return;
+        var diag: Diagnostic = .{};
+        const bytes = k.epub.archive.readByName(k.gpa, path, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return k.c.diagnostic(.unreadable, diag),
+        };
+        defer k.gpa.free(bytes);
+        var doc = xmldoc.parse(k.gpa, bytes, path, k.limits, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return k.c.diagnostic(.document_malformed, diag),
+        };
+        defer doc.deinit();
+        var ids: std.StringHashMapUnmanaged(void) = .empty;
+        try k.encryptionElement(&ids, doc.root);
+    }
+
+    fn encryptionElement(k: *Checker, ids: *std.StringHashMapUnmanaged(void), el: *const xmldoc.Element) OOM!void {
+        if (k.c.truncated) return;
+        const path = encryption_xml.path;
+        if (el.attr("Id")) |id| try k.unique(ids, try k.a.dupe(u8, id), path);
+        if (el.name.is("http://www.idpf.org/2016/encryption#compression", "Compression")) {
+            const method = el.attr("Method") orelse "";
+            if (!mem.eql(u8, method, "0") and !mem.eql(u8, method, "8")) try k.add(.property_value, path, "Compression Method");
+            const length = std.fmt.parseInt(u64, el.attr("OriginalLength") orelse "", 10) catch 0;
+            if (length == 0) try k.add(.property_value, path, "Compression OriginalLength");
+        }
+        var it = el.elements();
+        while (it.next()) |child| try k.encryptionElement(ids, child);
     }
 
     /// §4.2.3.
@@ -185,6 +224,13 @@ const Checker = struct {
         for (pkg.items) |e| try k.unique(&ids, e.id, path);
         for (pkg.spine) |e| try k.unique(&ids, e.id, path);
 
+        // §5.5.6: a linked resource inside the container says what it is.
+        if (k.epub3()) for (pkg.links) |link| {
+            if (link.media_type.len != 0 or link.href.len == 0 or link.href[0] == '#') continue;
+            const base = path[0 .. mem.lastIndexOfScalar(u8, path, '/') orelse 0];
+            if (try package.resolveHref(k.a, base, link.href) == .archive) try k.add(.property_value, path, "local link without media-type");
+        };
+
         for (pkg.metas) |m| {
             if (m.property.len != 0 and m.value.len == 0) try k.add(.property_value, path, "meta property without a value");
             if (m.refines.len > 1 and m.refines[0] == '#' and !ids.contains(m.refines[1..])) try k.add(.missing_fragment, path, m.refines);
@@ -260,6 +306,8 @@ const Checker = struct {
         if (covers > 1) try k.add(.cover_image, path, "more than one");
         if (k.epub3() and navs != 1) try k.print(.navigation_document, path, "{d} items have the nav property", .{navs});
 
+        try k.obfuscation();
+
         // Files the manifest does not mention.
         var packages: std.StringHashMapUnmanaged(void) = .empty;
         for (k.epub.container.rootfiles) |r| try packages.put(k.a, r.full_path, {});
@@ -269,6 +317,18 @@ const Checker = struct {
             const is_package = packages.contains(e.name);
             // Other renditions have manifests of their own.
             if (!is_package and k.epub.container.rootfiles.len == 1) try k.add(.unlisted_file, e.name, "");
+        }
+    }
+
+    /// §4.4.5: only fonts are obfuscated. Needs the manifest map.
+    fn obfuscation(k: *Checker) OOM!void {
+        const enc = k.epub.encryption orelse return;
+        if (!k.epub3()) return;
+        for (enc.entries) |e| {
+            if (!mem.eql(u8, e.algorithm, encryption_xml.idpf_obfuscation)) continue;
+            const target = e.resource orelse continue;
+            const i = k.items.get(try k.norm(target)) orelse continue;
+            if (!isCoreFont(k.pkg.items[i].media_type)) try k.add(.property_value, encryption_xml.path, "obfuscated resource is not a core font");
         }
     }
 
@@ -397,6 +457,40 @@ const Checker = struct {
         };
     }
 
+    /// §3.9 and appendix B.
+    fn doctype(k: *Checker, item: *const package.Item, bytes: []const u8) OOM!void {
+        const allowed = [_]struct { []const u8, []const u8, []const u8 }{
+            .{ "image/svg+xml", "-//W3C//DTD SVG 1.1//EN", "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd" },
+            .{ "application/x-dtbncx+xml", "-//NISO//DTD ncx 2005-1//EN", "http://www.daisy.org/z3986/2005/ncx-2005-1.dtd" },
+        };
+        var prolog = content.Prolog.init(bytes);
+        const text = while (prolog.next()) |found| {
+            if (found == .doctype) break found.doctype;
+        } else return;
+        const path = item.location.archive;
+        if (mem.indexOfScalar(u8, text, '[')) |open| {
+            var subset = text[open..];
+            while (mem.indexOf(u8, subset, "<!ENTITY")) |at| {
+                const end = mem.indexOfScalarPos(u8, subset, at, '>') orelse subset.len;
+                const declaration = subset[at..end];
+                if (mem.indexOf(u8, declaration, " SYSTEM ") != null or mem.indexOf(u8, declaration, " PUBLIC ") != null)
+                    try k.add(.doctype, path, "external entity declaration");
+                subset = subset[end..];
+            }
+        }
+        // `name [PUBLIC "p" "s" | SYSTEM "s"] [subset]`
+        var head = mem.trim(u8, text[0 .. mem.indexOfScalar(u8, text, '[') orelse text.len], " \t\r\n");
+        const space = mem.indexOfAny(u8, head, " \t\r\n") orelse return;
+        head = mem.trimStart(u8, head[space..], " \t\r\n");
+        if (!mem.startsWith(u8, head, "PUBLIC") and !mem.startsWith(u8, head, "SYSTEM")) return;
+        // HTML's own way of writing a plain doctype.
+        if (mem.indexOf(u8, head, "about:legacy-compat") != null) return;
+        for (allowed) |a| {
+            if (mem.eql(u8, item.media_type, a[0]) and mem.indexOf(u8, head, a[1]) != null and mem.indexOf(u8, head, a[2]) != null) return;
+        }
+        try k.add(.doctype, path, "external identifier");
+    }
+
     fn documents(k: *Checker) Error!void {
         // Parse everything first: links need the ids of their targets.
         for (k.pkg.items, 0..) |*item, i| {
@@ -417,7 +511,10 @@ const Checker = struct {
             };
             defer parsed.deinit();
             var d: Document = .{ .has_viewport = parsed.viewport != null };
-            try k.scan(&d, parsed.document.root, item.location.archive);
+            if (k.epub3()) try k.doctype(item, bytes);
+            var scratch = std.heap.ArenaAllocator.init(k.gpa);
+            defer scratch.deinit();
+            try k.scan(&d, &scratch, parsed.document.root, null, item.location.archive);
             d.references = try k.copy(parsed.references);
             k.kept += d.references.len + d.ids.count();
             try k.parsed.put(k.a, @intCast(i), d);
@@ -444,6 +541,17 @@ const Checker = struct {
                     },
                 };
                 defer sheet.deinit();
+                if (k.epub3()) {
+                    // UTF-16 starts with a byte order mark; else a label.
+                    const label = "@charset \"";
+                    if (mem.startsWith(u8, bytes, label)) {
+                        const rest = bytes[label.len..];
+                        const value = rest[0 .. mem.indexOfScalar(u8, rest, '"') orelse 0];
+                        if (!std.ascii.eqlIgnoreCase(value, "utf-8") and !std.ascii.eqlIgnoreCase(value, "utf-16"))
+                            try k.add(.css, item.location.archive, "encoding is not UTF-8 or UTF-16");
+                    }
+                    try k.styleSheet(bytes, item.location.archive);
+                }
                 var remote = false;
                 for (sheet.references) |ref| {
                     try k.reference(item.location.archive, ref);
@@ -462,11 +570,25 @@ const Checker = struct {
 
         // Fixed-layout pages say how big they are (§8.2.2.6).
         const global = rendering.global(k.pkg);
+        // Many pages may share one fallback.
+        var sized: std.AutoHashMapUnmanaged(u32, void) = .empty;
         for (k.pkg.spine) |*ref| {
-            const i = ref.item orelse continue;
-            const d = k.parsed.get(i) orelse continue;
-            if (k.epub3() and rendering.override(global, k.pkg, ref).layout == .pre_paginated and !d.has_viewport)
-                try k.add(.viewport, k.pkg.items[i].location.archive, "");
+            if (!k.epub3() or rendering.override(global, k.pkg, ref).layout != .pre_paginated) continue;
+            // The page shown may be a fallback of the spine item.
+            var i: u32 = ref.item orelse continue;
+            for (0..package.max_fallback_chain) |_| {
+                const item = &k.pkg.items[i];
+                if ((try sized.getOrPut(k.a, i)).found_existing) break;
+                if (k.parsed.get(i)) |d| {
+                    if (!d.has_viewport) try k.add(.viewport, item.location.archive, "");
+                    if (d.viewport_meta) |meta| {
+                        if (!viewportSyntax(meta)) try k.add(.viewport, item.location.archive, "width and height are each one positive number");
+                    }
+                }
+                if (item.fallback.len == 0) break;
+                const next = k.pkg.findItem(item.fallback) orelse break;
+                i = @intCast(next - k.pkg.items.ptr);
+            }
         }
     }
 
@@ -486,7 +608,7 @@ const Checker = struct {
 
     /// Ids and the features a document uses. The depth is bounded by
     /// `Limits.max_xml_depth`.
-    fn scan(k: *Checker, d: *Document, el: *const xmldoc.Element, path: []const u8) OOM!void {
+    fn scan(k: *Checker, d: *Document, scratch: *std.heap.ArenaAllocator, el: *const xmldoc.Element, parent: ?*const xmldoc.Element, path: []const u8) OOM!void {
         if (el.attr("id") orelse el.attrNs(xmldoc.xml_namespace, "id")) |raw| {
             const id = mem.trim(u8, raw, " \t\r\n");
             const slot = try d.ids.getOrPut(k.a, id);
@@ -501,12 +623,160 @@ const Checker = struct {
         if (svg and mem.eql(u8, name, "svg")) d.svg = true;
         if ((html or svg) and mem.eql(u8, name, "script") and isJavaScript(el.attr("type") orelse "")) d.scripted = true;
         if (html and mem.eql(u8, name, "form")) d.scripted = true;
+        if (el.name.is(ops_ns, "switch")) d.switches = true;
+        if (k.epub3()) {
+            try k.embedded(scratch, el, parent, path);
+            if (html) {
+                // HTML: where both are given they agree.
+                if (el.attr("lang")) |lang| if (el.attrNs(xmldoc.xml_namespace, "lang")) |xml_lang| {
+                    if (!std.ascii.eqlIgnoreCase(lang, xml_lang)) try k.add(.property_value, path, "lang and xml:lang differ");
+                };
+                if (mem.eql(u8, name, "meta") and d.viewport_meta == null and std.ascii.eqlIgnoreCase(el.attr("name") orelse "", "viewport"))
+                    d.viewport_meta = try k.a.dupe(u8, el.attr("content") orelse "");
+            }
+            if ((html or svg) and mem.eql(u8, name, "style")) {
+                const text = try el.textContent(scratch.allocator());
+                try k.styleSheet(text, path);
+            }
+        }
         for (el.attributes) |attr| {
             // Event handler attributes.
             if (attr.name.uri.len == 0 and attr.name.local.len > 2 and mem.startsWith(u8, attr.name.local, "on")) d.scripted = true;
         }
         var it = el.elements();
-        while (it.next()) |child| try k.scan(d, child, path);
+        while (it.next()) |child| try k.scan(d, scratch, child, el, path);
+    }
+
+    /// Foreign resources need a fallback where they are shown (§3.3 to §3.5).
+    /// Called for every element.
+    fn embedded(k: *Checker, scratch: *std.heap.ArenaAllocator, el: *const xmldoc.Element, parent: ?*const xmldoc.Element, path: []const u8) OOM!void {
+        const name = el.name.local;
+        if (el.name.is(content.svg_ns, "image")) {
+            if (el.attr("href") orelse el.attrNs("http://www.w3.org/1999/xlink", "href")) |url| try k.needs(scratch, path, url, .{});
+            return;
+        }
+        if (el.name.is(mathml_ns, "math")) {
+            if (el.attr("altimg")) |url| try k.needs(scratch, path, url, .{});
+            return;
+        }
+        if (!mem.eql(u8, el.name.uri, content.xhtml_ns)) return;
+        const in_picture = if (parent) |p| p.name.is(content.xhtml_ns, "picture") else false;
+        if (mem.eql(u8, name, "img")) {
+            const use: Use = .{ .manifest_fallback = !in_picture };
+            if (el.attr("src")) |url| try k.needs(scratch, path, url, use);
+            try k.candidates(scratch, path, el.attr("srcset") orelse "", use);
+        } else if (mem.eql(u8, name, "source") and in_picture) {
+            // A `type` lets the reader skip what it cannot show.
+            if (el.attr("type") == null) {
+                const use: Use = .{ .manifest_fallback = false };
+                if (el.attr("src")) |url| try k.needs(scratch, path, url, use);
+                try k.candidates(scratch, path, el.attr("srcset") orelse "", use);
+            }
+        } else if (mem.eql(u8, name, "input")) {
+            if (std.ascii.eqlIgnoreCase(el.attr("type") orelse "", "image")) {
+                if (el.attr("src")) |url| try k.needs(scratch, path, url, .{});
+            }
+        } else if (mem.eql(u8, name, "embed") or mem.eql(u8, name, "iframe")) {
+            if (el.attr("src")) |url| try k.needs(scratch, path, url, .{});
+        } else if (mem.eql(u8, name, "script")) {
+            // Other types are data blocks, which are exempt.
+            if (isJavaScript(el.attr("type") orelse "")) {
+                if (el.attr("src")) |url| try k.needs(scratch, path, url, .{});
+            }
+        } else if (mem.eql(u8, name, "object")) {
+            // Its content is shown if the object cannot be.
+            for (el.children) |child| switch (child) {
+                .element => |e| if (!mem.eql(u8, e.name.local, "param")) return,
+                .text, .cdata => |t| if (mem.trim(u8, t, " \t\r\n").len != 0) return,
+                else => {},
+            };
+            if (el.attr("data")) |url| try k.needs(scratch, path, url, .{});
+        } else if (mem.eql(u8, name, "video") or mem.eql(u8, name, "audio")) {
+            const video = name[0] == 'v';
+            if (el.attr("poster")) |url| try k.needs(scratch, path, url, .{});
+            if (el.attr("src")) |url| return k.needs(scratch, path, url, .{ .video = video });
+            // One playable `source` is enough.
+            var first: ?[]const u8 = null;
+            var it = el.elements();
+            while (it.next()) |child| {
+                if (!child.name.is(content.xhtml_ns, "source")) continue;
+                const url = child.attr("src") orelse continue;
+                if (try k.playable(scratch, path, url, .{ .video = video })) return;
+                first = first orelse url;
+            }
+            if (first) |url| try k.add(.foreign_resource, path, shortened(url));
+        }
+    }
+
+    const Use = struct {
+        /// Where a `video` element plays it, all but audio is exempt.
+        video: bool = false,
+        /// `picture` allows only core media types.
+        manifest_fallback: bool = true,
+    };
+
+    fn candidates(k: *Checker, scratch: *std.heap.ArenaAllocator, path: []const u8, srcset: []const u8, use: Use) OOM!void {
+        var it: content.Srcset = .{ .rest = srcset };
+        while (it.next()) |url| {
+            if (k.c.truncated) return;
+            try k.needs(scratch, path, url, use);
+            if (mem.startsWith(u8, url, "data:") and mem.endsWith(u8, url, ";base64")) return;
+        }
+    }
+
+    fn needs(k: *Checker, scratch: *std.heap.ArenaAllocator, from: []const u8, url: []const u8, use: Use) OOM!void {
+        if (!try k.playable(scratch, from, url, use)) try k.add(.foreign_resource, from, shortened(url));
+    }
+
+    /// Whether `url` can be shown or has a fallback that can. True when its
+    /// type is not known: other rules report missing and unlisted resources.
+    fn playable(k: *Checker, scratch: *std.heap.ArenaAllocator, from: []const u8, url: []const u8, use: Use) OOM!bool {
+        _ = scratch.reset(.retain_capacity);
+        if (std.ascii.startsWithIgnoreCase(url, "data:")) {
+            const type_ = url[5 .. mem.indexOfAnyPos(u8, url, 5, ";,") orelse url.len];
+            return type_.len == 0 or isCore(type_) or (use.video and !mem.startsWith(u8, type_, "audio/"));
+        }
+        const base = from[0 .. mem.lastIndexOfScalar(u8, from, '/') orelse 0];
+        var item: *const package.Item = switch (try package.resolveHref(scratch.allocator(), base, url)) {
+            .archive => |t| &k.pkg.items[k.items.get(try fold.nfdUtf8(scratch.allocator(), t)) orelse return true],
+            .remote => {
+                const type_ = k.remote_items.get(withoutFragment(url)) orelse return true;
+                return isCore(type_) or isFont(type_) or (use.video and !mem.startsWith(u8, type_, "audio/"));
+            },
+            .invalid => return true,
+        };
+        for (0..package.max_fallback_chain) |_| {
+            const type_ = item.media_type;
+            if (isCore(type_) or isFont(type_) or (use.video and !mem.startsWith(u8, type_, "audio/"))) return true;
+            if (!use.manifest_fallback or item.fallback.len == 0) return false;
+            item = k.pkg.findItem(item.fallback) orelse return false;
+        }
+        return false;
+    }
+
+    /// §6.3.1.2.
+    fn styleSheet(k: *Checker, text: []const u8, path: []const u8) OOM!void {
+        var diag: Diagnostic = .{};
+        var sheet = css.parse(.stylesheet, k.gpa, text, path, k.limits, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Reported where the sheet is read for its references.
+            else => return,
+        };
+        defer sheet.deinit();
+        try k.cssRules(sheet.value, path);
+    }
+
+    /// Recursion is bounded by the parser's nesting limit.
+    fn cssRules(k: *Checker, rules: []const css.Rule, path: []const u8) OOM!void {
+        for (rules) |rule| {
+            if (k.c.truncated) return;
+            for (rule.declarations) |d| {
+                for ([_][]const u8{ "direction", "unicode-bidi" }) |property| {
+                    if (std.ascii.eqlIgnoreCase(d.name, property)) try k.add(.css, path, property);
+                }
+            }
+            try k.cssRules(rule.rules, path);
+        }
     }
 
     fn isJavaScript(media_type: []const u8) bool {
@@ -521,6 +791,7 @@ const Checker = struct {
             .{ "svg", d.svg and !svg_document, !svg_document },
             .{ "mathml", d.mathml, true },
             .{ "remote-resources", remote, true },
+            .{ "switch", d.switches, true },
         };
         for (used) |u| {
             const name, const uses, const applies = u;
@@ -532,6 +803,7 @@ const Checker = struct {
     }
 
     fn reference(k: *Checker, from: []const u8, ref: content.Reference) OOM!void {
+        if (ref.href.len == 0 and ref.kind == .css_url) return k.add(.bad_url, from, "empty url()");
         switch (ref.location) {
             .remote => {
                 if (std.ascii.startsWithIgnoreCase(ref.href, "file:")) return k.add(.bad_url, from, "file: URL");
@@ -629,6 +901,7 @@ const Checker = struct {
         const bytes = try k.read(item) orelse return;
         defer k.gpa.free(bytes);
         const path = item.location.archive;
+        if (k.epub3()) try k.doctype(item, bytes);
         var diag: Diagnostic = .{};
         var doc = xmldoc.parse(k.gpa, bytes, path, k.limits, &diag) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -684,6 +957,9 @@ const Checker = struct {
     fn overlays(k: *Checker) Error!void {
         const media = "http://www.idpf.org/epub/vocab/overlays/#";
         var any = false;
+        var parsed_overlays: std.StringHashMapUnmanaged(void) = .empty;
+        // Documents that the overlay they name does read.
+        var read_by: std.AutoHashMapUnmanaged(u32, void) = .empty;
         for (k.pkg.items, 0..) |*item, index| {
             if (!mem.eql(u8, item.media_type, "application/smil+xml") or !try k.isFirst(item, index)) continue;
             any = true;
@@ -717,6 +993,7 @@ const Checker = struct {
                     // §9.3.5.1: the document names this overlay.
                     switch (try package.resolveHref(scratch.allocator(), base, src)) {
                         .archive => |t| if (k.items.get(try fold.nfdUtf8(scratch.allocator(), t))) |i| {
+                            if (mem.eql(u8, k.pkg.items[i].media_overlay, item.id)) try read_by.put(k.a, i, {});
                             if (!mem.eql(u8, k.pkg.items[i].media_overlay, item.id)) try k.add(.media_overlay, k.pkg.path, "a document does not name the overlay that reads it");
                         },
                         .remote, .invalid => {},
@@ -726,7 +1003,13 @@ const Checker = struct {
                     if (clip.begin_us != null and clip.end_us != null and clip.end_us.? <= clip.begin_us.?)
                         try k.add(.media_overlay, path, "clip ends before it begins");
                     switch (try package.resolveHref(scratch.allocator(), base, clip.src)) {
-                        .archive => |t| if (try k.epub.archive.findNormalized(t) == null) try k.add(.missing_resource, path, clip.src),
+                        .archive => |t| if (try k.epub.archive.findNormalized(t) == null) {
+                            try k.add(.missing_resource, path, clip.src);
+                        } else if (k.items.get(try fold.nfdUtf8(scratch.allocator(), t))) |i| {
+                            // §9.2.2: overlay audio is a core media type.
+                            const type_ = k.pkg.items[i].media_type;
+                            if (!mem.startsWith(u8, type_, "audio/") or !isCore(type_)) try k.add(.media_overlay, path, "audio is not a core media type");
+                        },
                         .remote => {
                             remote_audio = true;
                             if (!k.remote_items.contains(withoutFragment(clip.src))) try k.add(.undeclared_resource, path, clip.src);
@@ -735,8 +1018,13 @@ const Checker = struct {
                     }
                 }
             }
+            try parsed_overlays.put(k.a, item.id, {});
             if (remote_audio and !item.hasProperty("remote-resources")) try k.add(.property_undeclared, path, "remote-resources");
             if (k.pkg.refinement(item.id, "media:duration") == null) try k.print(.media_overlay, k.pkg.path, "no media:duration for '{s}'", .{item.id});
+        }
+        for (k.pkg.items, 0..) |*item, i| {
+            if (item.media_overlay.len == 0 or !parsed_overlays.contains(item.media_overlay)) continue;
+            if (try k.isFirst(item, i) and !read_by.contains(@intCast(i))) try k.add(.media_overlay, k.pkg.path, "a document names an overlay that does not read it");
         }
         if (any) {
             var total = k.pkg.statements(media, "duration");
@@ -756,6 +1044,62 @@ const Checker = struct {
     }
 };
 
+/// The core media types of EPUB 3.3 §3.2, and what EPUBCheck 5.4's tests also
+/// accept: AVIF, JPEG XL, `text/ecmascript`, and AAC or Opus in MP4.
+fn isCore(media_type: []const u8) bool {
+    const semicolon = mem.indexOfScalar(u8, media_type, ';');
+    const essence = mem.trim(u8, media_type[0 .. semicolon orelse media_type.len], " ");
+    const parameters = if (semicolon) |s| mem.trim(u8, media_type[s + 1 ..], " ") else "";
+    // For audio the codec is part of the type.
+    if (std.ascii.eqlIgnoreCase(essence, "audio/ogg")) return std.ascii.eqlIgnoreCase(parameters, "codecs=opus");
+    if (std.ascii.eqlIgnoreCase(essence, "audio/mp4")) {
+        if (parameters.len == 0) return true;
+        for ([_][]const u8{ "mp4a", "aac", "opus" }) |codec| if (std.ascii.findIgnoreCase(parameters, codec) != null) return true;
+        return false;
+    }
+    for ([_][]const u8{
+        "image/gif",              "image/jpeg",             "image/png",       "image/svg+xml",
+        "image/webp",             "audio/mpeg",             "text/css",        "application/xhtml+xml",
+        "application/javascript", "application/ecmascript", "text/javascript", "application/x-dtbncx+xml",
+        "application/smil+xml",   "image/avif",             "image/jxl",       "text/ecmascript",
+    }) |core| if (std.ascii.eqlIgnoreCase(essence, core)) return true;
+    return isCoreFont(essence);
+}
+
+fn isCoreFont(media_type: []const u8) bool {
+    for ([_][]const u8{ "font/ttf", "font/otf", "font/woff", "font/woff2", "application/font-sfnt", "application/vnd.ms-opentype", "application/font-woff" }) |core| {
+        if (std.ascii.eqlIgnoreCase(media_type, core)) return true;
+    }
+    return false;
+}
+
+/// Any font is exempt from fallbacks (§3.4).
+fn isFont(media_type: []const u8) bool {
+    return std.ascii.startsWithIgnoreCase(media_type, "font/") or std.ascii.findIgnoreCase(media_type, "font") != null;
+}
+
+/// §8.2.2.6: at most one width and one height, each a positive number or the
+/// matching `device-` keyword.
+fn viewportSyntax(meta: []const u8) bool {
+    var seen: [2]bool = @splat(false);
+    var it = mem.tokenizeAny(u8, meta, ",;");
+    while (it.next()) |part| {
+        const equals = mem.indexOfScalar(u8, part, '=') orelse continue;
+        const key = mem.trim(u8, part[0..equals], " \t\r\n");
+        const value = mem.trim(u8, part[equals + 1 ..], " \t\r\n");
+        for ([_][]const u8{ "width", "height" }, [_][]const u8{ "device-width", "device-height" }, &seen) |name, keyword, *s| {
+            if (!std.ascii.eqlIgnoreCase(key, name)) continue;
+            if (s.*) return false;
+            s.* = true;
+            if (std.ascii.eqlIgnoreCase(value, keyword)) continue;
+            for (value) |c| if (!std.ascii.isDigit(c) and c != '.' and c != '+') return false;
+            const number = std.fmt.parseFloat(f64, value) catch return false;
+            if (!(number > 0)) return false;
+        }
+    }
+    return true;
+}
+
 fn rasterSignature(media_type: []const u8) ?[]const u8 {
     if (mem.eql(u8, media_type, "image/png")) return "\x89PNG";
     if (mem.eql(u8, media_type, "image/jpeg")) return "\xff\xd8\xff";
@@ -765,6 +1109,13 @@ fn rasterSignature(media_type: []const u8) ?[]const u8 {
 
 fn isRasterImage(media_type: []const u8) bool {
     return mem.startsWith(u8, media_type, "image/") and !mem.eql(u8, media_type, "image/svg+xml");
+}
+
+/// For a finding: a `data:` URL may be the whole document.
+fn shortened(url: []const u8) []const u8 {
+    var end: usize = @min(url.len, 80);
+    while (end < url.len and end > 0 and url[end] & 0xc0 == 0x80) end -= 1;
+    return url[0..end];
 }
 
 fn withoutFragment(url: []const u8) []const u8 {

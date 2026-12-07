@@ -53,6 +53,9 @@ pub const Rule = enum {
     property_unused,
     viewport,
     media_overlay,
+    foreign_resource,
+    css,
+    doctype,
 
     pub const Info = struct {
         id: []const u8,
@@ -95,6 +98,9 @@ pub const Rule = enum {
             .property_unused => .{ .id = "EBZ-VAL-028", .severity = e, .category = .invalid_publication, .message = "manifest item declares a feature its document does not use", .remedy = "remove the property" },
             .viewport => .{ .id = "EBZ-VAL-029", .severity = e, .category = .invalid_publication, .message = "fixed-layout page does not give its size", .remedy = "add a viewport meta or an SVG viewBox" },
             .media_overlay => .{ .id = "EBZ-VAL-030", .severity = e, .category = .invalid_publication, .message = "media overlay breaks a rule", .remedy = "see the detail" },
+            .foreign_resource => .{ .id = "EBZ-VAL-031", .severity = e, .category = .invalid_publication, .message = "resource is not a core media type and has no fallback", .remedy = "use a core media type or add a fallback" },
+            .css => .{ .id = "EBZ-VAL-032", .severity = e, .category = .invalid_publication, .message = "style sheet breaks a rule", .remedy = "see the detail" },
+            .doctype => .{ .id = "EBZ-VAL-033", .severity = e, .category = .invalid_publication, .message = "document type declaration is not allowed", .remedy = "remove the external identifier or entity declaration" },
         };
     }
 };

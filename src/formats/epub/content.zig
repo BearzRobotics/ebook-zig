@@ -34,6 +34,7 @@ pub const svg_ns = "http://www.w3.org/2000/svg";
 /// DAISY 3 text documents (ANSI/NISO Z39.86-2005 §4) are read here too.
 pub const dtbook_ns = "http://www.daisy.org/z3986/2005/dtbook/";
 const xlink_ns = "http://www.w3.org/1999/xlink";
+const mathml_ns = "http://www.w3.org/1998/Math/MathML";
 
 pub const ReferenceKind = enum {
     /// `a` or `area`: somewhere the reader can go.
@@ -48,8 +49,8 @@ pub const ReferenceKind = enum {
     script,
     /// `iframe`, `embed`, `object`, SVG `use`.
     other,
-    /// A `link` that is not a style sheet: it names something but nothing is
-    /// loaded to show the page.
+    /// A `link` that is not a style sheet, or a `cite`: it names something but
+    /// nothing is loaded to show the page.
     metadata,
 };
 
@@ -192,6 +193,16 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
     const own_path = try a.dupe(u8, path);
     var references: std.ArrayList(Reference) = .empty;
 
+    // `<?xml-stylesheet?>` comes before the root element.
+    var before = Prolog.init(bytes);
+    while (before.next()) |item| {
+        if (item != .instruction or !mem.eql(u8, item.instruction.target, "xml-stylesheet")) continue;
+        if (pseudoAttribute(item.instruction.data, "href")) |v| {
+            if (references.items.len > limits.max_references) break;
+            try references.append(a, try reference(a, .stylesheet, base, own_path, try a.dupe(u8, v)));
+        }
+    }
+
     var stack: std.ArrayList(*const xmldoc.Element) = .empty;
     try stack.append(a, document.root);
     while (stack.pop()) |el| {
@@ -208,6 +219,12 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
                 if (el.attr("src")) |v| found[0] = .{ .image, v };
             } else if (mem.eql(u8, name, "link")) {
                 if (el.attr("href")) |v| found[0] = .{ if (isStylesheet(el.attr("rel") orelse "")) .stylesheet else .metadata, v };
+            } else if (oneOf(name, &.{ "blockquote", "q", "ins", "del" })) {
+                if (el.attr("cite")) |v| found[0] = .{ .metadata, v };
+            } else if (mem.eql(u8, name, "input")) {
+                if (std.ascii.eqlIgnoreCase(el.attr("type") orelse "", "image")) {
+                    if (el.attr("src")) |v| found[0] = .{ .image, v };
+                }
             } else if (mem.eql(u8, name, "script")) {
                 if (el.attr("src")) |v| found[0] = .{ .script, v };
             } else if (oneOf(name, &.{ "audio", "video", "source", "track" })) {
@@ -228,9 +245,15 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
             }
         } else if (mem.eql(u8, el.name.uri, svg_ns)) {
             const kind: ?ReferenceKind = if (mem.eql(u8, name, "a")) .link else if (mem.eql(u8, name, "image")) .image else if (mem.eql(u8, name, "use")) .other else if (mem.eql(u8, name, "font-face-uri")) .css_url else null;
-            if (kind) |k| if (el.attr("href") orelse el.attrNs(xlink_ns, "href")) |v| {
-                found[0] = .{ k, v };
-            };
+            // SVG 2 prefers `href`, but a stale `xlink:href` is still a fault.
+            if (kind) |k| {
+                if (el.attr("href")) |v| found[0] = .{ k, v };
+                if (el.attrNs(xlink_ns, "href")) |v| {
+                    if (found[0] == null or !mem.eql(u8, found[0].?[1], v)) found[1] = .{ k, v };
+                }
+            }
+        } else if (mem.eql(u8, el.name.uri, mathml_ns) and mem.eql(u8, name, "math")) {
+            if (el.attr("altimg")) |v| found[0] = .{ .image, v };
         }
         if (mem.eql(u8, el.name.uri, xhtml_ns) and oneOf(name, &.{ "img", "source" })) {
             // `srcset` is HTML only.
@@ -283,6 +306,74 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
     return .{ .arena = arena, .document = document, .title = title, .references = references.items, .viewport = viewportOf(document.root) };
 }
 
+/// What precedes the root element of an XML document: processing instructions
+/// and the document type declaration, which the tree does not keep. Reads
+/// UTF-8 and other ASCII supersets; gives nothing for UTF-16.
+pub const Prolog = struct {
+    rest: []const u8,
+
+    pub const Item = union(enum) {
+        instruction: struct { target: []const u8, data: []const u8 },
+        /// From after `<!DOCTYPE` to before the closing `>`.
+        doctype: []const u8,
+    };
+
+    pub fn init(bytes: []const u8) Prolog {
+        return .{ .rest = if (mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes };
+    }
+
+    pub fn next(p: *Prolog) ?Item {
+        while (true) {
+            p.rest = mem.trimStart(u8, p.rest, " \t\r\n");
+            if (mem.startsWith(u8, p.rest, "<!--")) {
+                const end = mem.indexOfPos(u8, p.rest, 4, "-->") orelse return null;
+                p.rest = p.rest[end + 3 ..];
+            } else if (mem.startsWith(u8, p.rest, "<?")) {
+                const end = mem.indexOfPos(u8, p.rest, 2, "?>") orelse return null;
+                const body = p.rest[2..end];
+                p.rest = p.rest[end + 2 ..];
+                const space = mem.indexOfAny(u8, body, " \t\r\n") orelse body.len;
+                return .{ .instruction = .{ .target = body[0..space], .data = body[space..] } };
+            } else if (mem.startsWith(u8, p.rest, "<!DOCTYPE")) {
+                var quote: u8 = 0;
+                var depth: usize = 0;
+                for (p.rest[9..], 9..) |c, i| {
+                    if (quote != 0) {
+                        if (c == quote) quote = 0;
+                    } else switch (c) {
+                        '"', '\'' => quote = c,
+                        '[' => depth += 1,
+                        ']' => depth -|= 1,
+                        '>' => if (depth == 0) {
+                            const body = p.rest[9..i];
+                            p.rest = p.rest[i + 1 ..];
+                            return .{ .doctype = body };
+                        },
+                        else => {},
+                    }
+                }
+                return null;
+            } else return null;
+        }
+    }
+};
+
+/// `name="value"` in the data of a processing instruction.
+fn pseudoAttribute(data: []const u8, name: []const u8) ?[]const u8 {
+    var at: usize = 0;
+    while (mem.indexOfPos(u8, data, at, name)) |i| {
+        at = i + 1;
+        if (i != 0 and mem.indexOfScalar(u8, " \t\r\n", data[i - 1]) == null) continue;
+        const rest = mem.trimStart(u8, data[i + name.len ..], " \t\r\n");
+        if (rest.len == 0 or rest[0] != '=') continue;
+        const value = mem.trimStart(u8, rest[1..], " \t\r\n");
+        if (value.len == 0 or (value[0] != '"' and value[0] != '\'')) continue;
+        const end = mem.indexOfScalarPos(u8, value, 1, value[0]) orelse return null;
+        return value[1..end];
+    }
+    return null;
+}
+
 /// `head/title`; in DTBook, else the `doctitle` of the front matter.
 fn titleElement(root: *const xmldoc.Element) ?*const xmldoc.Element {
     for ([_][]const u8{ xhtml_ns, dtbook_ns }) |ns| {
@@ -296,10 +387,10 @@ fn titleElement(root: *const xmldoc.Element) ?*const xmldoc.Element {
 /// The URLs of a `srcset` value. A URL runs to white space; commas that end it
 /// separate candidates, otherwise a descriptor runs to the next comma that is
 /// not inside parentheses.
-const Srcset = struct {
+pub const Srcset = struct {
     rest: []const u8,
 
-    fn next(s: *Srcset) ?[]const u8 {
+    pub fn next(s: *Srcset) ?[]const u8 {
         const white = " \t\r\n\x0c";
         var i: usize = 0;
         while (i < s.rest.len and (s.rest[i] == ',' or mem.indexOfScalar(u8, white, s.rest[i]) != null)) i += 1;

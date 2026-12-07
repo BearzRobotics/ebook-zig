@@ -7,6 +7,7 @@ map; `docs/roadmap.md` what is next.
 ## State
 
 All roadmap stages are done and merged into local `main`, **not pushed**.
+More validation rules are on branch `validator-coverage`, not merged.
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.
 

@@ -53,7 +53,9 @@ Nothing here is scheduled.
 
 - A review by a person of the code, and of decisions 0005 and 0006.
 - Real samples of HUFF/CDIC, KF8 fonts and more DAISY 3.
-- The KF8 half of combined MOBI+KF8 files; DAISY 3 resource file and bookmarks.
+- The KF8 half of combined MOBI+KF8 files (none in the private library or the
+  public corpus on 2026-12-07, so there is nothing to test it on); DAISY 3
+  resource file and bookmarks.
 - Validation rules listed as not checked in `docs/standards.md`.
 - Coverage-guided fuzzing, with larger seeds.
 

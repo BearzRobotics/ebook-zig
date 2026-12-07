@@ -87,6 +87,91 @@ test "unreadable input is a finding; findings are capped" {
     try testing.expect(many.truncated);
 }
 
+/// The navigation document as `good_nav`, plus a page `a.xhtml` whose item and
+/// neighbours are given.
+fn page(comptime items: []const u8, comptime head: []const u8, comptime body: []const u8) [2][]const u8 {
+    const opf = comptime good_opf[0..std.mem.indexOf(u8, good_opf, "</manifest>").?] ++
+        "<item id='a' href='a.xhtml' media-type='application/xhtml+xml'/>" ++ items ++
+        "</manifest><spine><itemref idref='n'/><itemref idref='a'/></spine></package>";
+    const doc = "<html xmlns='http://www.w3.org/1999/xhtml'><head><title>A</title>" ++ head ++ "</head><body>" ++ body ++ "</body></html>";
+    return .{ opf, doc };
+}
+
+test "foreign resources need a fallback where they are shown" {
+    const items = "<item id='x' href='i.xyz' media-type='image/x-y' fallback='j'/><item id='j' href='j.png' media-type='image/png'/>" ++
+        "<item id='b' href='b.xyz' media-type='image/x-y'/><item id='s' href='s.foo' media-type='audio/x-foo'/>" ++
+        "<item id='m' href='m.mp3' media-type='audio/mpeg'/><item id='v' href='v.bin' media-type='video/mp4'/>";
+    const files = [_]zip.TestZip.Spec{
+        .{ .name = "i.xyz", .data = "x" }, .{ .name = "j.png", .data = "\x89PNG" }, .{ .name = "b.xyz", .data = "x" },
+        .{ .name = "s.foo", .data = "x" }, .{ .name = "m.mp3", .data = "x" },       .{ .name = "v.bin", .data = "x" },
+    };
+    // A manifest fallback, a second source, content inside an object, video.
+    const fine = page(items, "", "<img src='i.xyz' alt=''/><audio><source src='s.foo'/><source src='m.mp3'/></audio>" ++
+        "<object data='b.xyz'><p>No picture</p></object><video src='v.bin'/>");
+    for ([_][]const u8{
+        "<img src='b.xyz' alt=''/>",
+        "<picture><img src='i.xyz' alt=''/></picture>",
+        "<audio src='s.foo'>No sound</audio>",
+        "<img src='data:image/x-y;base64,AAAA' alt=''/>",
+        "<img src='v.bin' alt=''/>",
+    }) |body| {
+        const opf = page(items, "", "")[0];
+        var doc: std.ArrayList(u8) = .empty;
+        defer doc.deinit(testing.allocator);
+        try doc.print(testing.allocator, "<html xmlns='http://www.w3.org/1999/xhtml'><head><title>A</title></head><body>{s}</body></html>", .{body});
+        var r = try report(opf, good_nav, &(files ++ [_]zip.TestZip.Spec{.{ .name = "a.xhtml", .data = doc.items }}));
+        defer r.deinit();
+        testing.expect(r.has(.foreign_resource)) catch |err| {
+            std.debug.print("accepted: {s}\n", .{body});
+            return err;
+        };
+    }
+    var r = try report(fine[0], good_nav, &(files ++ [_]zip.TestZip.Spec{.{ .name = "a.xhtml", .data = fine[1] }}));
+    defer r.deinit();
+    for (r.findings) |f| std.debug.print("{f}\n", .{f});
+    try testing.expectEqual(0, r.findings.len);
+}
+
+test "style, document type, language and fixed-layout faults" {
+    const opf =
+        \\<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="u">
+        \\<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="u">i</dc:identifier><dc:title>T</dc:title><dc:language>en</dc:language>
+        \\<meta property="dcterms:modified">2026-01-01T00:00:00Z</meta><meta property="rendition:layout">pre-paginated</meta>
+        \\<link rel="record" href="c.css"/></metadata>
+        \\<manifest><item id="n" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+        \\<item id="c" href="c.css" media-type="text/css"/></manifest>
+        \\<spine><itemref idref="n"/></spine></package>
+    ;
+    const nav = "<?xml-stylesheet href='gone.css'?><!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.1//EN' 'x.dtd' [<!ENTITY e SYSTEM 'e'>]>" ++
+        "<html xmlns='http://www.w3.org/1999/xhtml' xmlns:epub='http://www.idpf.org/2007/ops' lang='en' xml:lang='fr'>" ++
+        "<head><title>T</title><meta name='viewport' content='width=600px, height=800'/><style>p { unicode-bidi: isolate }</style></head>" ++
+        "<body><nav epub:type='toc'><ol><li><a href='nav.xhtml'>One</a></li></ol></nav></body></html>";
+    var r = try report(opf, nav, &.{.{ .name = "c.css", .data = "@charset \"latin1\"; @media screen { p { direction: rtl } } p { src: url('') }" }});
+    defer r.deinit();
+    for ([_]validate.Rule{ .css, .doctype, .viewport, .property_value, .missing_resource, .bad_url }) |rule| {
+        testing.expect(r.has(rule)) catch |err| {
+            std.debug.print("not found: {t}\n", .{rule});
+            return err;
+        };
+    }
+
+    // A prolog that stops half way.
+    for ([_][]const u8{ "<!DOCTYPE", "<!DOCTYPE a [", "<?xml-stylesheet", "<!--", "<?xml-stylesheet href=?><a/>" }) |broken| {
+        var damaged = try report(opf, broken, &.{});
+        damaged.deinit();
+    }
+
+    const file = try zip.testArchive(&.{
+        .{ .name = "mimetype", .data = "application/epub+zip" },
+        .{ .name = "META-INF/container.xml", .data = container },
+        .{ .name = "p.opf", .data = opf },
+        .{ .name = "nav.xhtml", .data = nav },
+        .{ .name = "c.css", .data = "p { direction: rtl }" },
+    });
+    defer testing.allocator.free(file);
+    try testing.checkAllAllocationFailures(testing.allocator, run, .{file});
+}
+
 fn run(gpa: std.mem.Allocator, file: []const u8) !void {
     var r = try validate.validate(gpa, file, .{});
     r.deinit();

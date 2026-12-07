@@ -4,7 +4,8 @@
 //!
 //! References:
 //! - PKWARE APPNOTE.TXT 6.3.10, §4.3.7 (local file header), §4.3.12 (central
-//!   directory header), §4.3.16 (end of central directory record).
+//!   directory header), §4.3.14–15 (ZIP64 end record and locator), §4.3.16
+//!   (end of central directory record), §4.5.3 (ZIP64 extra field).
 //! - RFC 1951 (DEFLATE), decoded by `std.compress.flate`.
 //!
 //! Design (decision 0002):
@@ -15,9 +16,12 @@
 //! - Everything an entry header declares is checked against `Limits` before
 //!   any allocation; the inflated output must be exactly the declared size and
 //!   match the CRC-32.
-//! - Not supported, and reported as such rather than guessed at: ZIP64,
-//!   multi-disk archives, ZIP-level encryption, compression methods other than
-//!   stored and deflate.
+//! - Where a ZIP64 value and its classic field are both present, the classic
+//!   field must be all-ones or agree; otherwise a reader that ignores ZIP64
+//!   would see a different archive.
+//! - Not supported, and reported as such rather than guessed at: multi-disk
+//!   archives, ZIP-level encryption, compression methods other than stored and
+//!   deflate.
 
 const std = @import("std");
 const Io = std.Io;
@@ -31,7 +35,12 @@ const Limits = @import("limits.zig").Limits;
 
 const eocd_sig = "PK\x05\x06";
 const eocd_len = 22;
+const zip64_eocd_sig = "PK\x06\x06";
+/// Fixed part of the ZIP64 record (version 1); extensible data may follow.
+const zip64_eocd_len = 56;
 const zip64_locator_sig = "PK\x06\x07";
+const zip64_locator_len = 20;
+const zip64_extra_id = 0x0001;
 const cdh_sig = "PK\x01\x02";
 const cdh_len = 46;
 const lfh_sig = "PK\x03\x04";
@@ -59,9 +68,9 @@ pub const Entry = struct {
     name: []const u8,
     method: Method,
     crc32: u32,
-    compressed_size: u32,
-    uncompressed_size: u32,
-    local_header_offset: u32,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    local_header_offset: u64,
     /// General-purpose flag bit 0.
     encrypted: bool,
     /// Null when the name is usable as a relative path. An entry with a
@@ -93,36 +102,26 @@ pub const Archive = struct {
         if (bytes.len > limits.max_archive_bytes) return fail(diag, .limit_archive_bytes, "", null, error.LimitExceeded);
 
         const eocd_pos = findEocd(bytes) orelse return fail(diag, .zip_not_an_archive, "", null, error.InvalidArchive);
-        const eocd = bytes[eocd_pos..][0..eocd_len];
-        const disk = rd16(eocd[4..]);
-        const cd_disk = rd16(eocd[6..]);
-        const entries_here = rd16(eocd[8..]);
-        const entries_total = rd16(eocd[10..]);
-        const cd_size = rd32(eocd[12..]);
-        const cd_offset = rd32(eocd[16..]);
+        const end = try readEndRecords(bytes, eocd_pos, diag);
 
-        // PKWARE §4.3.15/16: a ZIP64 archive says so with a locator just before
-        // the record, or with all-ones in a field that cannot hold the value.
-        const has_locator = eocd_pos >= 20 and mem.eql(u8, bytes[eocd_pos - 20 ..][0..4], zip64_locator_sig);
-        if (has_locator or entries_total == 0xFFFF or cd_size == 0xFFFF_FFFF or cd_offset == 0xFFFF_FFFF)
-            return fail(diag, .zip_zip64, "", eocd_pos, error.Unsupported);
-        if (disk != 0 or cd_disk != 0 or entries_here != entries_total)
-            return fail(diag, .zip_multi_disk, "", eocd_pos, error.Unsupported);
-
-        if (entries_total > limits.max_archive_entries) return fail(diag, .limit_archive_entries, "", eocd_pos, error.LimitExceeded);
-        // The directory must fit before the record that ends it.
-        if (@as(u64, cd_offset) + cd_size > eocd_pos) return fail(diag, .zip_truncated, "", cd_offset, error.InvalidArchive);
+        if (end.entries > limits.max_archive_entries) return fail(diag, .limit_archive_entries, "", eocd_pos, error.LimitExceeded);
+        // The directory must fit before the records that end it.
+        if (end.cd_offset > end.cd_limit or end.cd_size > end.cd_limit - end.cd_offset)
+            return fail(diag, .zip_truncated, "", end.cd_offset, error.InvalidArchive);
         // Each header takes at least cdh_len bytes, so this bounds the
         // allocation by the file's real size, not by a claimed count.
-        if (@as(u64, entries_total) * cdh_len > cd_size) return fail(diag, .zip_corrupt, "", cd_offset, error.InvalidArchive);
+        if (end.entries > end.cd_size / cdh_len) return fail(diag, .zip_corrupt, "", end.cd_offset, error.InvalidArchive);
+        // Both now fit in the file, so they fit in usize.
+        const entry_count: u32 = @intCast(end.entries);
+        const cd_offset: usize = @intCast(end.cd_offset);
 
-        const entries = try gpa.alloc(Entry, entries_total);
+        const entries = try gpa.alloc(Entry, entry_count);
         errdefer gpa.free(entries);
         var index: std.StringHashMapUnmanaged(u32) = .empty;
         errdefer index.deinit(gpa);
-        try index.ensureTotalCapacity(gpa, entries_total);
+        try index.ensureTotalCapacity(gpa, entry_count);
 
-        const cd = bytes[cd_offset..][0..cd_size];
+        const cd = bytes[cd_offset..][0..@intCast(end.cd_size)];
         var pos: usize = 0;
         for (entries, 0..) |*entry, i| {
             const at = cd_offset + pos;
@@ -142,18 +141,22 @@ pub const Archive = struct {
             if (name_len > limits.max_name_bytes) return fail(diag, .limit_name_bytes, "", at, error.LimitExceeded);
             const total = @as(usize, cdh_len) + name_len + extra_len + comment_len;
             if (cd.len - pos < total) return fail(diag, .zip_truncated, "", at, error.InvalidArchive);
-            if (csize == 0xFFFF_FFFF or usize_ == 0xFFFF_FFFF or lfh_off == 0xFFFF_FFFF)
-                return fail(diag, .zip_zip64, "", at, error.Unsupported);
-            if (entry_disk != 0) return fail(diag, .zip_multi_disk, "", at, error.Unsupported);
-
             const name = h[cdh_len..][0..name_len];
+            const wide = zip64Extra(h[cdh_len + @as(usize, name_len) ..][0..extra_len], .{
+                .uncompressed_size = usize_,
+                .compressed_size = csize,
+                .local_header_offset = lfh_off,
+                .disk = entry_disk,
+            }) orelse return fail(diag, .zip_zip64, name, at, error.InvalidArchive);
+            if (wide.disk != 0) return fail(diag, .zip_multi_disk, name, at, error.Unsupported);
+
             entry.* = .{
                 .name = name,
                 .method = @fromBackingInt(@intCast(method)),
                 .crc32 = rd32(h[16..]),
-                .compressed_size = csize,
-                .uncompressed_size = usize_,
-                .local_header_offset = lfh_off,
+                .compressed_size = wide.compressed_size,
+                .uncompressed_size = wide.uncompressed_size,
+                .local_header_offset = wide.local_header_offset,
                 .encrypted = flags & 1 != 0,
                 .name_problem = checkName(name),
             };
@@ -168,7 +171,7 @@ pub const Archive = struct {
             .limits = limits,
             .entries = entries,
             .index = index,
-            .trailing_bytes = bytes.len - (eocd_pos + eocd_len + rd16(eocd[20..])),
+            .trailing_bytes = bytes.len - (eocd_pos + eocd_len + rd16(bytes[eocd_pos + 20 ..])),
         };
     }
 
@@ -235,7 +238,10 @@ pub const Archive = struct {
         if (entry.method == .stored and data.len != entry.uncompressed_size)
             return fail(diag, .zip_size_mismatch, name, entry.local_header_offset, error.CorruptEntry);
 
-        const out = try gpa.alloc(u8, entry.uncompressed_size);
+        // A caller may raise the limit past what this target can address.
+        const size = std.math.cast(usize, entry.uncompressed_size) orelse
+            return fail(diag, .limit_entry_bytes, name, null, error.LimitExceeded);
+        const out = try gpa.alloc(u8, size);
         errdefer gpa.free(out);
         switch (entry.method) {
             .stored => @memcpy(out, data),
@@ -256,15 +262,122 @@ pub const Archive = struct {
 
     /// The entry's compressed bytes, located through its local header (§4.3.7).
     fn entryData(a: *const Archive, entry: *const Entry, diag: ?*Diagnostic) Error![]const u8 {
-        const off: u64 = entry.local_header_offset;
-        if (off + lfh_len > a.bytes.len) return fail(diag, .zip_truncated, entry.name, off, error.InvalidArchive);
+        const off = entry.local_header_offset;
+        if (a.bytes.len < lfh_len or off > a.bytes.len - lfh_len) return fail(diag, .zip_truncated, entry.name, off, error.InvalidArchive);
         const h = a.bytes[@intCast(off)..];
         if (!mem.eql(u8, h[0..4], lfh_sig)) return fail(diag, .zip_corrupt, entry.name, off, error.InvalidArchive);
         const start = off + lfh_len + rd16(h[26..]) + rd16(h[28..]);
-        if (start + entry.compressed_size > a.bytes.len) return fail(diag, .zip_truncated, entry.name, off, error.InvalidArchive);
-        return a.bytes[@intCast(start)..][0..entry.compressed_size];
+        if (start > a.bytes.len or entry.compressed_size > a.bytes.len - start)
+            return fail(diag, .zip_truncated, entry.name, off, error.InvalidArchive);
+        return a.bytes[@intCast(start)..][0..@intCast(entry.compressed_size)];
     }
 };
+
+/// Where the central directory is, from the end record and, if there is one,
+/// the ZIP64 record that supersedes it.
+const End = struct {
+    entries: u64,
+    cd_size: u64,
+    cd_offset: u64,
+    /// The directory must end at or before this position.
+    cd_limit: u64,
+};
+
+fn readEndRecords(bytes: []const u8, eocd_pos: usize, diag: ?*Diagnostic) Error!End {
+    const eocd = bytes[eocd_pos..][0..eocd_len];
+    const disk = rd16(eocd[4..]);
+    const cd_disk = rd16(eocd[6..]);
+    const entries_here = rd16(eocd[8..]);
+    const entries_total = rd16(eocd[10..]);
+    const cd_size = rd32(eocd[12..]);
+    const cd_offset = rd32(eocd[16..]);
+
+    // §4.3.15: a ZIP64 archive has a locator just before the end record.
+    // Without one the fields mean what they say, so exactly 65535 entries is
+    // an ordinary archive; a false all-ones size or offset fails the bounds.
+    const locator_pos = if (eocd_pos >= zip64_locator_len) eocd_pos - zip64_locator_len else null;
+    if (locator_pos == null or !mem.eql(u8, bytes[locator_pos.?..][0..4], zip64_locator_sig)) {
+        if (disk != 0 or cd_disk != 0 or entries_here != entries_total)
+            return fail(diag, .zip_multi_disk, "", eocd_pos, error.Unsupported);
+        return .{ .entries = entries_total, .cd_size = cd_size, .cd_offset = cd_offset, .cd_limit = eocd_pos };
+    }
+
+    const locator = bytes[locator_pos.?..][0..zip64_locator_len];
+    if (rd32(locator[4..]) != 0 or rd32(locator[16..]) > 1)
+        return fail(diag, .zip_multi_disk, "", locator_pos.?, error.Unsupported);
+    const pos = rd64(locator[8..]);
+    if (locator_pos.? < zip64_eocd_len or pos > locator_pos.? - zip64_eocd_len)
+        return fail(diag, .zip_zip64, "", locator_pos.?, error.InvalidArchive);
+    const r = bytes[@intCast(pos)..][0..zip64_eocd_len];
+    // §4.3.14.1: the size field excludes the signature and itself. The record
+    // must run exactly up to the locator.
+    if (!mem.eql(u8, r[0..4], zip64_eocd_sig) or rd64(r[4..]) != locator_pos.? - pos - 12)
+        return fail(diag, .zip_zip64, "", pos, error.InvalidArchive);
+
+    const disk64 = rd32(r[16..]);
+    const cd_disk64 = rd32(r[20..]);
+    const here64 = rd64(r[24..]);
+    const total64 = rd64(r[32..]);
+    const size64 = rd64(r[40..]);
+    const offset64 = rd64(r[48..]);
+    if (!agrees(u16, disk, disk64) or !agrees(u16, cd_disk, cd_disk64) or
+        !agrees(u16, entries_here, here64) or !agrees(u16, entries_total, total64) or
+        !agrees(u32, cd_size, size64) or !agrees(u32, cd_offset, offset64))
+        return fail(diag, .zip_zip64, "", eocd_pos, error.InvalidArchive);
+    if (disk64 != 0 or cd_disk64 != 0 or here64 != total64)
+        return fail(diag, .zip_multi_disk, "", pos, error.Unsupported);
+    return .{ .entries = total64, .cd_size = size64, .cd_offset = offset64, .cd_limit = pos };
+}
+
+/// §4.4.1.4: a classic field either holds the value or is all-ones.
+fn agrees(comptime T: type, classic: T, wide: u64) bool {
+    return classic == std.math.maxInt(T) or classic == wide;
+}
+
+/// The central-header fields that ZIP64 can widen.
+const Wide = struct {
+    uncompressed_size: u64,
+    compressed_size: u64,
+    local_header_offset: u64,
+    disk: u32,
+};
+
+/// Replaces each all-ones field with its value from the ZIP64 extra field
+/// (§4.5.3), which holds only those fields, in this order. Null if a value is
+/// needed and missing, or the extra field appears twice. An entry with no
+/// all-ones field is returned as is, without parsing its extra data.
+fn zip64Extra(extra: []const u8, classic: Wide) ?Wide {
+    const max32 = std.math.maxInt(u32);
+    var out = classic;
+    if (classic.uncompressed_size != max32 and classic.compressed_size != max32 and
+        classic.local_header_offset != max32 and classic.disk != std.math.maxInt(u16)) return out;
+
+    var found: ?[]const u8 = null;
+    var rest = extra;
+    while (rest.len >= 4) {
+        const len = rd16(rest[2..]);
+        if (len > rest.len - 4) return null;
+        if (rd16(rest) == zip64_extra_id) {
+            if (found != null) return null;
+            found = rest[4..][0..len];
+        }
+        rest = rest[4 + @as(usize, len) ..];
+    }
+
+    var data = found orelse return null;
+    inline for (.{ "uncompressed_size", "compressed_size", "local_header_offset" }) |field| {
+        if (@field(classic, field) == max32) {
+            if (data.len < 8) return null;
+            @field(out, field) = rd64(data);
+            data = data[8..];
+        }
+    }
+    if (classic.disk == std.math.maxInt(u16)) {
+        if (data.len < 4) return null;
+        out.disk = rd32(data);
+    }
+    return out;
+}
 
 /// Inflates a raw DEFLATE stream into exactly `out`; any shorter or longer
 /// stream is a size mismatch.
@@ -332,6 +445,10 @@ fn rd32(b: []const u8) u32 {
     return mem.readInt(u32, b[0..4], .little);
 }
 
+fn rd64(b: []const u8) u64 {
+    return mem.readInt(u64, b[0..8], .little);
+}
+
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
@@ -351,6 +468,8 @@ pub const TestZip = struct {
         crc: ?u32 = null, // declared; defaults to the CRC of `plain`
         plain: ?[]const u8 = null, // what it inflates to; defaults to data
         flags: u16 = 0,
+        /// Put both sizes and the offset in a ZIP64 extra field.
+        zip64: bool = false,
     };
 
     fn add(z: *TestZip, s: Spec) !void {
@@ -379,16 +498,24 @@ pub const TestZip = struct {
         try z.put(gpa, &z.central, u16, s.method);
         try z.put(gpa, &z.central, u32, 0);
         try z.put(gpa, &z.central, u32, crc);
-        try z.put(gpa, &z.central, u32, @intCast(s.data.len));
-        try z.put(gpa, &z.central, u32, usize_);
+        const max32 = std.math.maxInt(u32);
+        try z.put(gpa, &z.central, u32, if (s.zip64) max32 else @intCast(s.data.len));
+        try z.put(gpa, &z.central, u32, if (s.zip64) max32 else usize_);
         try z.put(gpa, &z.central, u16, @intCast(s.name.len));
-        try z.put(gpa, &z.central, u16, 0); // extra
+        try z.put(gpa, &z.central, u16, if (s.zip64) 28 else 0); // extra
         try z.put(gpa, &z.central, u16, 0); // comment
         try z.put(gpa, &z.central, u16, 0); // disk
         try z.put(gpa, &z.central, u16, 0); // internal attributes
         try z.put(gpa, &z.central, u32, 0); // external attributes
-        try z.put(gpa, &z.central, u32, off);
+        try z.put(gpa, &z.central, u32, if (s.zip64) max32 else off);
         try z.central.appendSlice(gpa, s.name);
+        if (s.zip64) {
+            try z.put(gpa, &z.central, u16, zip64_extra_id);
+            try z.put(gpa, &z.central, u16, 24);
+            try z.put(gpa, &z.central, u64, usize_);
+            try z.put(gpa, &z.central, u64, s.data.len);
+            try z.put(gpa, &z.central, u64, off);
+        }
         z.count += 1;
     }
 
@@ -403,6 +530,33 @@ pub const TestZip = struct {
         try z.put(gpa, &z.out, u16, z.count);
         try z.put(gpa, &z.out, u32, @intCast(z.central.items.len));
         try z.put(gpa, &z.out, u32, cd_off);
+        try z.put(gpa, &z.out, u16, 0);
+        return z.out.toOwnedSlice(gpa);
+    }
+
+    /// Like `finish`, with a ZIP64 record and locator, and every classic
+    /// field of the end record all-ones.
+    fn finishZip64(z: *TestZip) ![]u8 {
+        const gpa = testing.allocator;
+        const cd_off = z.out.items.len;
+        try z.out.appendSlice(gpa, z.central.items);
+        const record = z.out.items.len;
+        try z.out.appendSlice(gpa, zip64_eocd_sig);
+        try z.put(gpa, &z.out, u64, zip64_eocd_len - 12);
+        try z.put(gpa, &z.out, u16, 45);
+        try z.put(gpa, &z.out, u16, 45);
+        try z.put(gpa, &z.out, u32, 0);
+        try z.put(gpa, &z.out, u32, 0);
+        try z.put(gpa, &z.out, u64, z.count);
+        try z.put(gpa, &z.out, u64, z.count);
+        try z.put(gpa, &z.out, u64, z.central.items.len);
+        try z.put(gpa, &z.out, u64, cd_off);
+        try z.out.appendSlice(gpa, zip64_locator_sig);
+        try z.put(gpa, &z.out, u32, 0);
+        try z.put(gpa, &z.out, u64, record);
+        try z.put(gpa, &z.out, u32, 1);
+        try z.out.appendSlice(gpa, eocd_sig);
+        try z.out.appendNTimes(gpa, 0xff, 16);
         try z.put(gpa, &z.out, u16, 0);
         return z.out.toOwnedSlice(gpa);
     }
@@ -602,7 +756,7 @@ test "limits: entry size, total inflated, entry count, name length, archive size
     try testing.expectEqual(diagnostics.Code.limit_archive_bytes, d.code.?);
 }
 
-test "unsupported: encryption, method, zip64 markers, multi-disk" {
+test "unsupported: encryption, method, multi-disk" {
     var z: TestZip = .{};
     defer z.deinit();
     try z.add(.{ .name = "enc", .data = "x", .flags = 1 });
@@ -622,10 +776,6 @@ test "unsupported: encryption, method, zip64 markers, multi-disk" {
     const p = findEocd(file).?;
     const copy = try testing.allocator.dupe(u8, file);
     defer testing.allocator.free(copy);
-    mem.writeInt(u32, copy[p + 16 ..][0..4], 0xFFFF_FFFF, .little);
-    try testing.expectError(error.Unsupported, Archive.open(testing.allocator, copy, .{}, &d));
-    try testing.expectEqual(diagnostics.Code.zip_zip64, d.code.?);
-    @memcpy(copy, file);
     mem.writeInt(u16, copy[p + 4 ..][0..2], 1, .little);
     try testing.expectError(error.Unsupported, Archive.open(testing.allocator, copy, .{}, &d));
     try testing.expectEqual(diagnostics.Code.zip_multi_disk, d.code.?);
@@ -690,24 +840,149 @@ test "case-insensitive lookup answers only when unambiguous" {
     try testing.expect((try ar2.findIgnoreCase(&buf)) == null);
 }
 
+/// A two-entry ZIP64 archive; the caller frees it.
+fn testZip64() ![]u8 {
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "mimetype", .data = "application/epub+zip", .zip64 = true });
+    try z.add(.{ .name = "a.txt", .data = &deflate_a, .method = 8, .plain = "a", .zip64 = true });
+    return z.finishZip64();
+}
+
+test "zip64 end record and extra fields" {
+    const file = try testZip64();
+    defer testing.allocator.free(file);
+    var ar = try Archive.open(testing.allocator, file, .{}, null);
+    defer ar.deinit();
+    try testing.expectEqual(@as(usize, 2), ar.entries.len);
+    try testing.expectEqual(@as(u64, 0), ar.trailing_bytes);
+    try testing.expectEqual(@as(u64, 1), ar.find("a.txt").?.uncompressed_size);
+    const a = try ar.readByName(testing.allocator, "a.txt", null);
+    defer testing.allocator.free(a);
+    try testing.expectEqualStrings("a", a);
+
+    var d: Diagnostic = .{};
+    try testing.expectError(error.LimitExceeded, Archive.open(testing.allocator, file, .{ .max_archive_entries = 1 }, &d));
+    try testing.expectEqual(diagnostics.Code.limit_archive_entries, d.code.?);
+}
+
+test "zip64: damaged or contradictory structures are rejected" {
+    const file = try testZip64();
+    defer testing.allocator.free(file);
+    const work = try testing.allocator.dupe(u8, file);
+    defer testing.allocator.free(work);
+    const eocd = findEocd(file).?;
+    const locator = eocd - zip64_locator_len;
+    const record = locator - zip64_eocd_len;
+    const max = std.math.maxInt(u64);
+
+    const Case = struct { at: usize, value: u64, len: usize, code: diagnostics.Code };
+    const cases = [_]Case{
+        .{ .at = locator + 8, .value = max, .len = 8, .code = .zip_zip64 }, // record offset
+        .{ .at = locator + 8, .value = 0, .len = 8, .code = .zip_zip64 }, // not a record there
+        .{ .at = locator + 16, .value = 2, .len = 4, .code = .zip_multi_disk },
+        .{ .at = record + 4, .value = max, .len = 8, .code = .zip_zip64 }, // record size
+        .{ .at = record + 32, .value = max, .len = 8, .code = .zip_multi_disk }, // entry total
+        .{ .at = record + 40, .value = max, .len = 8, .code = .zip_truncated }, // directory size
+        .{ .at = record + 48, .value = max, .len = 8, .code = .zip_truncated }, // directory offset
+        .{ .at = eocd + 10, .value = 1, .len = 2, .code = .zip_zip64 }, // disagrees with 2
+    };
+    for (cases) |c| {
+        @memcpy(work, file);
+        var b: [8]u8 = undefined;
+        mem.writeInt(u64, &b, c.value, .little);
+        @memcpy(work[c.at..][0..c.len], b[0..c.len]);
+        var d: Diagnostic = .{};
+        if (Archive.open(testing.allocator, work, .{}, &d)) |ok| {
+            var a = ok;
+            a.deinit();
+            return error.TestExpectedFailure;
+        } else |_| {}
+        try testing.expectEqual(c.code, d.code.?);
+    }
+
+    // Huge counts that agree with each other stop at the limit, not at the
+    // allocator.
+    @memcpy(work, file);
+    mem.writeInt(u64, work[record + 24 ..][0..8], max, .little);
+    mem.writeInt(u64, work[record + 32 ..][0..8], max, .little);
+    try testing.expectError(error.LimitExceeded, Archive.open(testing.allocator, work, .{}, null));
+}
+
+test "zip64: 64-bit entry values cannot overflow the bounds checks" {
+    const file = try testZip64();
+    defer testing.allocator.free(file);
+    const p = mem.indexOf(u8, file, cdh_sig).?;
+    // First entry's extra data: id, length, then size, compressed size, offset.
+    const extra = p + cdh_len + "mimetype".len + 4;
+    for ([_]usize{ extra + 8, extra + 16 }) |at| {
+        mem.writeInt(u64, file[at..][0..8], std.math.maxInt(u64), .little);
+        var ar = try Archive.open(testing.allocator, file, .{}, null);
+        defer ar.deinit();
+        var d: Diagnostic = .{};
+        if (ar.readByName(testing.allocator, "mimetype", &d)) |data| {
+            testing.allocator.free(data);
+            return error.TestExpectedFailure;
+        } else |_| {}
+        try testing.expectEqual(diagnostics.Code.zip_truncated, d.code.?);
+    }
+}
+
+test "zip64 extra field: only all-ones fields, in order" {
+    const max32 = std.math.maxInt(u32);
+    const classic: Wide = .{ .uncompressed_size = 7, .compressed_size = max32, .local_header_offset = max32, .disk = 0 };
+    // An unrelated field first, then compressed size and offset.
+    const extra = "\x55\x54\x01\x00z" ++ "\x01\x00\x10\x00" ++ "\x02\x00\x00\x00\x00\x00\x00\x00" ++ "\x03\x00\x00\x00\x00\x00\x00\x00";
+    const got = zip64Extra(extra, classic).?;
+    try testing.expectEqual(@as(u64, 7), got.uncompressed_size);
+    try testing.expectEqual(@as(u64, 2), got.compressed_size);
+    try testing.expectEqual(@as(u64, 3), got.local_header_offset);
+
+    try testing.expect(zip64Extra("", classic) == null); // missing
+    try testing.expect(zip64Extra(extra[0 .. extra.len - 1], classic) == null); // overruns
+    try testing.expect(zip64Extra("\x01\x00\x00\x00", classic) == null); // too short
+    try testing.expect(zip64Extra(extra ++ extra, classic) == null); // twice
+    // Not needed, so not parsed: junk extra data stays harmless.
+    const small: Wide = .{ .uncompressed_size = 1, .compressed_size = 1, .local_header_offset = 0, .disk = 0 };
+    try testing.expect(zip64Extra("\x01\x00\xff\xff", small) != null);
+}
+
+test "65535 entries without zip64 is an ordinary field value" {
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "a", .data = "x" });
+    const file = try z.finish();
+    defer testing.allocator.free(file);
+    const p = findEocd(file).?;
+    @memset(file[p + 8 ..][0..4], 0xff);
+    var d: Diagnostic = .{};
+    // The count is taken literally and the directory is too small for it.
+    try testing.expectError(error.InvalidArchive, Archive.open(testing.allocator, file, .{}, &d));
+    try testing.expectEqual(diagnostics.Code.zip_corrupt, d.code.?);
+}
+
 test "fuzz: random corruption never crashes" {
     var z: TestZip = .{};
     defer z.deinit();
     try z.add(.{ .name = "mimetype", .data = "application/epub+zip" });
     try z.add(.{ .name = "a.txt", .data = &deflate_a, .method = 8, .plain = "a" });
-    const file = try z.finish();
-    defer testing.allocator.free(file);
-    const work = try testing.allocator.dupe(u8, file);
-    defer testing.allocator.free(work);
+    const classic = try z.finish();
+    defer testing.allocator.free(classic);
+    const wide = try testZip64();
+    defer testing.allocator.free(wide);
     var prng = std.Random.DefaultPrng.init(0xEB00C);
     const rnd = prng.random();
-    for (0..3000) |_| {
-        @memcpy(work, file);
-        for (0..1 + rnd.uintLessThan(usize, 4)) |_| work[rnd.uintLessThan(usize, work.len)] = rnd.int(u8);
-        var ar = Archive.open(testing.allocator, work, .{}, null) catch continue;
-        defer ar.deinit();
-        for (ar.entries) |*e| {
-            if (ar.read(testing.allocator, e, null)) |data| testing.allocator.free(data) else |_| {}
+    for ([_][]const u8{ classic, wide }) |file| {
+        const work = try testing.allocator.dupe(u8, file);
+        defer testing.allocator.free(work);
+        for (0..3000) |_| {
+            @memcpy(work, file);
+            for (0..1 + rnd.uintLessThan(usize, 4)) |_| work[rnd.uintLessThan(usize, work.len)] = rnd.int(u8);
+            var ar = Archive.open(testing.allocator, work, .{}, null) catch continue;
+            defer ar.deinit();
+            for (ar.entries) |*e| {
+                if (ar.read(testing.allocator, e, null)) |data| testing.allocator.free(data) else |_| {}
+            }
         }
     }
 }

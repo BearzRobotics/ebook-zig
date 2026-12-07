@@ -6,7 +6,7 @@ format is fully supported.** EPUB has container and package *parsing*; nothing e
 
 | Area | Reference | Parsing | Validation | Notes |
 |---|---|---|---|---|
-| ZIP container | PKWARE APPNOTE 6.3.10 | Partial | None | Stored and deflate only. No ZIP64, multi-disk or ZIP encryption (each reported as `Unsupported`). Sizes and CRC-32 are enforced on read. Tested with synthetic archives and corruption fuzzing only; no real-world corpus yet. |
+| ZIP container | PKWARE APPNOTE 6.3.10 | Partial | None | Stored and deflate only. ZIP64 end record, locator and extra field are read; the default `Limits` (2 GiB file, 100 000 entries, 512 MiB entry) still apply. No multi-disk or ZIP encryption (each reported as `Unsupported`). Sizes and CRC-32 are enforced on read. Tested with synthetic archives and corruption fuzzing only; no real-world corpus yet. |
 | DEFLATE | RFC 1951 | Via `std.compress.flate` | — | |
 | XML 1.0 | W3C XML 1.0 | Via xml-zig 0.3.0 | — | DTDs are skipped, never expanded; XHTML named entities supplied from xml-zig's table; encodings UTF-8/16, ASCII, ISO-8859-1, windows-1252. Conformance is xml-zig's (W3C suite is run there, not here: 1445 pass, 0 fail). Every XML-like file of the 219-EPUB / 8-DAISY survey parses. |
 | EPUB OCF | EPUB OCF 3.3 §3-4; OCF 2.0.1 | Partial | None | `mimetype` position/compression/content recorded, not enforced. `container.xml` rootfiles read; only the first package rootfile is opened. Signatures, rights and metadata files are detected, not read. |

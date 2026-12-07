@@ -19,13 +19,15 @@ verified, unsafe names refused on read, duplicates rejected.
   formats and optional libraries) for one container we need read-only, and
   its API owns its own memory model and extraction paths. Vendoring and
   auditing it costs more than the reader. Reconsider if a format needs
-  RAR/7z/tar or ZIP64/encryption support.
+  RAR/7z/tar or encryption support.
 - **std.zip:** does not fit (above).
 
 ## Consequences
-- Unsupported, and reported rather than guessed: ZIP64, multi-disk, ZIP
-  encryption, methods other than stored/deflate. ZIP64 will be needed for
-  publications over 4 GiB or 65 535 entries.
+- Unsupported, and reported rather than guessed: multi-disk, ZIP encryption,
+  methods other than stored/deflate.
+- ZIP64 (APPNOTE 6.3.10 §4.3.14–15, §4.5.3) was added after the first version,
+  for publications over 4 GiB or 65 535 entries. A classic field must be
+  all-ones or equal the ZIP64 value.
 - Whole file must be in memory (`Limits.max_archive_bytes`, 2 GiB default).
   A streaming/`File.Reader` front end can be added without changing `Entry`.
 - No compression-ratio limit: DEFLATE cannot exceed about 1032:1, so declared

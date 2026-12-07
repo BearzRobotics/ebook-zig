@@ -9,7 +9,7 @@ Read `ai/AGENT.md`, `ai/AGENTS.md`, `ai/SPEC.md`, then this file.
 
 | Area | Done | Not done |
 |---|---|---|
-| ZIP | Own reader with limits | ZIP64 |
+| ZIP | Own reader with limits, ZIP64 | Local headers are not cross-checked against the central directory, though `zip.zig` and decision 0002 say they are |
 | EPUB 2/3 | Container, package, navigation (nav + NCX), `encryption.xml` classification | Content documents, CSS, font de-obfuscation, media overlays |
 | MOBI | Headers, EXTH, PalmDOC and HUFF/CDIC text, markup to XHTML, raw image records | INDX/NCX |
 | AZW3/KF8 | Opens, text decodes | Skeleton/fragment structure |
@@ -39,8 +39,7 @@ Last real-book check: 219/219 EPUB open, 47/47 MOBI convert to well-formed XHTML
 1. **CSS: parse only** (tokenizer and rule model; no cascade, no layout).
 2. **Font obfuscation: support undoing it** (EPUB OCF algorithm keyed on the unique
    identifier; also check for the Adobe variant). DRM stays report-only.
-3. **ZIP64: add it.**
-4. **Free test books: downloading is approved.** The maintainer's library is too small
+3. **Free test books: downloading is approved.** The maintainer's library is too small
    to stand for the ecosystem, so collect a larger, varied set from public sources
    (EPUB 2/3 from several producers, fixed layout, media overlays, DAISY 3, MOBI with
    HUFF/CDIC, KF8). Record source, license and SHA-256; keep large files out of the repo.
@@ -69,9 +68,8 @@ For CSS (parse only), compare writing a CSS Syntax Level 3 tokenizer and parser
 
 ## Suggested order
 
-1. ZIP64.
-2. Font de-obfuscation.
-3. Collect the free corpus; run the surveys on it.
-4. EPUB content documents (XML), then CSS parse-only.
-5. Decide on HTML from the corpus results.
-6. DAISY 3, then KF8/AZW3 structure and MOBI indexes.
+1. Font de-obfuscation.
+2. Collect the free corpus; run the surveys on it.
+3. EPUB content documents (XML), then CSS parse-only.
+4. Decide on HTML from the corpus results.
+5. DAISY 3, then KF8/AZW3 structure and MOBI indexes.

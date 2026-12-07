@@ -83,7 +83,7 @@ pub const Code = enum {
             .zip_truncated => .{ .id = "EBZ-ZIP-002", .category = .invalid_publication, .message = "ZIP archive ends before a structure it declares" },
             .zip_corrupt => .{ .id = "EBZ-ZIP-003", .category = .invalid_publication, .message = "ZIP structure is inconsistent" },
             .zip_multi_disk => .{ .id = "EBZ-ZIP-004", .category = .unsupported_feature, .message = "multi-disk ZIP archives are not supported" },
-            .zip_zip64 => .{ .id = "EBZ-ZIP-005", .category = .unsupported_feature, .message = "ZIP64 archives are not supported yet" },
+            .zip_zip64 => .{ .id = "EBZ-ZIP-005", .category = .invalid_publication, .message = "ZIP64 record or extra field is damaged or contradicts the classic fields" },
             .zip_compression_method => .{ .id = "EBZ-ZIP-006", .category = .unsupported_feature, .message = "entry uses a ZIP compression method other than stored or deflate" },
             .zip_encrypted => .{ .id = "EBZ-ZIP-007", .category = .unsupported_feature, .message = "entry is encrypted at the ZIP level" },
             .zip_duplicate_entry => .{ .id = "EBZ-ZIP-008", .category = .invalid_publication, .message = "two entries have the same name" },
@@ -137,7 +137,7 @@ pub const Code = enum {
 pub const Error = error{
     /// Not a ZIP archive, or damaged beyond use.
     InvalidArchive,
-    /// A feature this library does not implement (ZIP64, encryption, ...).
+    /// A feature this library does not implement (multi-disk ZIP, encryption, ...).
     Unsupported,
     /// An entry name that could escape the publication's own directory tree.
     UnsafePath,

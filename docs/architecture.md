@@ -15,6 +15,7 @@ Only what exists is described here; the plan is in `ai/SPEC.md`.
         |          xmldoc.zig ---- vendor/xml-zig
         v
   formats/{epub,daisy,mobi}  ->  publication.zig  ->  playback.zig
+        |                              +------------>  blocks.zig  <- style/, css/
         |
         +-> validate.zig
 ```
@@ -33,6 +34,10 @@ Only what exists is described here; the plan is in `ai/SPEC.md`.
 | `examples/ebookfuzz.zig` | Mutation fuzzer over real publications. |
 | `examples/ebookbench.zig` | Time and peak memory per publication (`docs/performance.md`). |
 | `src/publication.zig` | `Publication`: one view of any supported format (decision 0004), built on the format modules. |
+| `src/blocks.zig` | A content document as styled blocks (`Publication.blocks`, decision 0007). |
+| `src/style/{selector,style}.zig` | Selector matching and the cascade for a few properties. |
+| `src/text.zig` | Keeping control characters out of strings that get shown. |
+| `src/formats/mobi/split.zig` | Cutting converted MOBI text into parts. |
 | `src/limits.zig` | `Limits`: every resource bound, with defaults. |
 | `src/diagnostics.zig` | `Error`, `Code` (stable ids `EBZ-...`), `Category` (SPEC §7), `Diagnostic` (fixed size, no allocation). |
 | `src/zip.zig` | Read-only ZIP over an in-memory file. Rejects unsafe names on read, duplicate names on open. |
@@ -68,4 +73,4 @@ Only what exists is described here; the plan is in `ai/SPEC.md`.
   access. Reading the file is the caller's job.
 
 Format-specific parsing lives in `src/formats/<name>/`, separate from the
-common model (SPEC §4.2–4.3), which does not exist yet. EPUB, DAISY 2.02 and (partly) MOBI have modules.
+common model in `publication.zig` and `blocks.zig` (SPEC §4.2–4.3).

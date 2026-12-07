@@ -13,14 +13,15 @@ tested.
 | | |
 |---|---|
 | Read | EPUB 2 and 3, DAISY 2.02 and 3, MOBI, AZW3/KF8; zipped or, for EPUB and DAISY, unzipped |
-| One model | metadata, resources, reading order, contents, page list, landmarks |
+| One model | metadata, cover, resources, reading order, contents, page list, landmarks |
+| Content | any text document as a flat list of blocks: headings, paragraphs, lists, pictures, links, anchors |
 | Audio books | media overlays and DAISY timing as a timeline and a player state machine; you supply the audio output |
-| Styles | CSS syntax and the resources a sheet refers to |
+| Styles | CSS syntax; computed styles for a small set of properties (`docs/decisions/0007-blocks-and-styling.md`) |
 | Check | a subset of EPUB's rules; basic checks for the other formats |
 | From C | an optional, unstable interface (`include/ebook.h`) |
 
-It does **not** lay out or draw pages, apply CSS, shape text, play audio, run
-scripts, or open DRM-protected content.
+It does **not** lay out or draw pages, apply CSS beyond that small set, shape
+text, play audio, run scripts, or open DRM-protected content.
 
 ## Use
 
@@ -34,10 +35,28 @@ defer book.deinit();
 
 for (book.sections) |section| {
     const index = section.document orelse continue;
-    const xhtml = try book.read(gpa, index, &diag);
-    defer gpa.free(xhtml);
+    var doc = try book.blocks(gpa, index, &diag);
+    defer doc.deinit();
+    for (doc.blocks) |block| {
+        const text = doc.text[block.start..block.end];
+        // Use block.kind, block.style, and block.runs for emphasis and links.
+        _ = text;
+    }
 }
 ```
+
+- `book.read(gpa, index, &diag)` gives a resource's bytes (XHTML, pictures,
+  style sheets); `book.resolve(index, href)` follows a reference from it;
+  `book.cover` is the cover picture's index, if the book names one.
+- A contents entry is a resource and a fragment: `doc.anchor(fragment)` is its
+  offset in `doc.text`. Offsets are not promised to survive a new version of
+  the library before 0.1.0.
+- After `open`, `read`, `blocks` and `resolve` may be called from several
+  threads at once.
+- On failure the error says what kind it is. `diag.code` is **optional**: it is
+  null when the failure has nothing more to say, such as running out of memory.
+
+      if (diag.code) |code| std.log.err("{s} {s}: {s}", .{ code.id(), diag.resource(), code.message() });
 
 To depend on a release from another Zig project:
 

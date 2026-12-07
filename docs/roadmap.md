@@ -47,11 +47,17 @@ Security review and fixes (`docs/security.md`), fuzzing, measurements
 
 This closes the stages, not the specification: no format meets all of SPEC §13.
 
+## 8. From the first consumers (done 2026-12-07)
+
+Asked for by dkde and util-terminal after 0.1.0-rc.1: repeated and threaded
+reading, no control characters in shown strings, cover and reference lookup,
+MOBI books cut into parts, and blocks with basic styling (decision 0007).
+
 ## Next
 
 Nothing here is scheduled.
 
-- A review by a person of the code, and of decisions 0005 and 0006.
+- A review by a person of the code, and of decisions 0005, 0006 and 0007.
 - Real samples of HUFF/CDIC, KF8 fonts and more DAISY 3.
 - The KF8 half of combined MOBI+KF8 files (none in the private library or the
   public corpus on 2026-12-07, so there is nothing to test it on); DAISY 3
@@ -61,6 +67,6 @@ Nothing here is scheduled.
 
 ## Not planned until decided
 
-CSS selectors, cascade and layout; font rendering; text shaping; an HTML5
-parser; JavaScript. The maintainer chose parse-only CSS. Real books so far
-give no reason to add an HTML parser.
+Layout and pagination; more CSS than decision 0007; font rendering; text
+shaping; an HTML5 parser; JavaScript. Real books so far give no reason to add
+an HTML parser.

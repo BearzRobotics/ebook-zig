@@ -194,6 +194,24 @@ test "the matching limit bounds the work, not just the matches" {
     try testing.expectEqual(1, b.blocks[2000].style.margin_top.em);
 }
 
+fn buildOften(p: *Publication, failures: *std.atomic.Value(u32)) void {
+    for (0..20) |_| buildOnce(std.heap.smp_allocator, p) catch {
+        _ = failures.fetchAdd(1, .monotonic);
+    };
+}
+
+test "several threads may build blocks of one publication" {
+    const file = try bookOf("<link rel='stylesheet' href='s.css'/>", "<p><a href='#a' id='a'>x</a></p>", "p { color: red }");
+    defer testing.allocator.free(file);
+    var p = try Publication.open(testing.allocator, file, .{}, null);
+    defer p.deinit();
+    var failures: std.atomic.Value(u32) = .init(0);
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, buildOften, .{ &p, &failures });
+    for (threads) |t| t.join();
+    try testing.expectEqual(0, failures.load(.monotonic));
+}
+
 test "hostile input, wrong resources and out of memory" {
     var deep: std.ArrayList(u8) = .empty;
     defer deep.deinit(testing.allocator);

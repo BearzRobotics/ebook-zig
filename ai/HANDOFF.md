@@ -6,9 +6,18 @@ map; `docs/roadmap.md` what is next.
 
 ## State
 
-All roadmap stages are done and on `main`. 0.1.0-rc.1 is a GitHub pre-release,
-made for feedback from its consumers: dkde's PDF reader and util-terminal's
-document viewer.
+0.1.0-rc.1 is a GitHub pre-release, made for feedback from its consumers:
+dkde's PDF reader and util-terminal's document viewer.
+
+The work their feedback led to, for 0.1.0-rc.2, is finished on branch
+`read-limits`: **not merged, not pushed, no version bump**. It fixes two faults
+in rc.1 (a lifetime read limit that also made reading unsafe across threads,
+and control characters in shown strings) and adds `Publication.cover`,
+`resolve` and `blocks` with basic styling (decision 0007). MOBI books are now
+converted at open and cut into `partNNNN.xhtml` resources, and
+`zip.Archive.findNormalized` has a new signature: say both in the notes, and
+tell dkde and util-terminal when there is a release.
+
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.
 
@@ -16,9 +25,9 @@ No format is complete in the sense of SPEC §13.
 
 ## Waiting for the maintainer
 
-- Feedback from dkde and util-terminal on 0.1.0-rc.1.
-- Decisions 0005 (playback interface) and 0006 (validation) were implemented
-  without a separate review.
+- Whether to merge and publish 0.1.0-rc.2.
+- Decisions 0005 (playback interface), 0006 (validation) and 0007 (blocks and
+  styling) were implemented without a separate review.
 - Unicode 18.0.0 tables were added to the tree (Unicode License V3).
 - Standard Ebooks is not in the test corpus: its robots.txt bars Claude.
 - No HTML parser; lexbor and Gumbo are Apache-2.0 and need an explicit yes.

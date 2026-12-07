@@ -11,6 +11,8 @@ pub const epub = struct {
     pub const package = @import("formats/epub/package.zig");
     pub const nav = @import("formats/epub/nav.zig");
     pub const encryption = @import("formats/epub/encryption.zig");
+    pub const obfuscation = @import("formats/epub/obfuscation.zig");
+    pub const content = @import("formats/epub/content.zig");
     pub const Epub = @import("formats/epub/epub.zig").Epub;
 };
 pub const mobi = struct {
@@ -43,6 +45,8 @@ test {
     _ = epub.package;
     _ = epub.nav;
     _ = epub.encryption;
+    _ = epub.obfuscation;
+    _ = epub.content;
     _ = @import("formats/epub/epub.zig");
     _ = mobi.palmdb;
     _ = mobi.markup;

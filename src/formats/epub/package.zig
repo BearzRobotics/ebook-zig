@@ -35,10 +35,10 @@ pub const opf_ns = "http://www.idpf.org/2007/opf";
 pub const dc_ns = "http://purl.org/dc/elements/1.1/";
 
 pub const Version = enum {
-    /// EPUB 2.0.1: `version="2.0"`. Also `version="1.0"`, which is not a valid
-    /// EPUB version but is what some producers of old OEB-style packages wrote;
-    /// real libraries hold such books. `Package.version_text` keeps what was
-    /// written so validation can still report it.
+    /// EPUB 2.0.1: `version="2.0"`. Also any other number below 3: EPUB
+    /// Reading Systems 3.3 requires attempting to process those, and some
+    /// producers of old OEB-style packages wrote "1.0". `Package.version_text`
+    /// keeps what was written so validation can still report it.
     epub2,
     /// EPUB 3.0 to 3.3: `version="3.0"` (3.1 drafts used "3.1").
     epub3,
@@ -175,11 +175,7 @@ pub const Package = struct {
         const root = doc.root;
         if (!root.name.is(opf_ns, "package")) return invalid(diag, path, "root element is not package in the OPF namespace");
         const version_text = root.attr("version") orelse return invalid(diag, path, "package has no version attribute");
-        const version: Version = if (mem.eql(u8, version_text, "2.0") or mem.eql(u8, version_text, "1.0"))
-            .epub2
-        else if (mem.eql(u8, version_text, "3.0") or mem.eql(u8, version_text, "3.1"))
-            .epub3
-        else {
+        const version = parseVersion(version_text) orelse {
             Diagnostic.report(diag, .epub_version_unsupported, path, null);
             Diagnostic.locate(diag, 0, 0, version_text);
             return error.UnsupportedVersion;
@@ -340,6 +336,18 @@ pub const Package = struct {
         return null;
     }
 };
+
+fn parseVersion(text_: []const u8) ?Version {
+    if (mem.eql(u8, text_, "3.0") or mem.eql(u8, text_, "3.1")) return .epub3;
+    const number = std.fmt.parseFloat(f32, text_) catch return null;
+    return if (number >= 0 and number < 3) .epub2 else null;
+}
+
+test "versions below 3.0 are processed; unknown later ones are not" {
+    for ([_][]const u8{ "0", "1.0", "1.2", "2.0" }) |v| try std.testing.expectEqual(Version.epub2, parseVersion(v).?);
+    for ([_][]const u8{ "3.0", "3.1" }) |v| try std.testing.expectEqual(Version.epub3, parseVersion(v).?);
+    for ([_][]const u8{ "", "x", "-1", "nan", "3.5", "4.0" }) |v| try std.testing.expect(parseVersion(v) == null);
+}
 
 fn invalid(diag: ?*Diagnostic, path: []const u8, why: []const u8) Error {
     Diagnostic.report(diag, .epub_package_invalid, path, null);

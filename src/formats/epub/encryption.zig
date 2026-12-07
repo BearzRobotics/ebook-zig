@@ -2,16 +2,16 @@
 //! `META-INF/encryption.xml`: which resources are encrypted, and how.
 //!
 //! References:
-//! - EPUB OCF 3.3 §3.5.2.2 "Encryption File (encryption.xml)" and §5.3
-//!   "Font obfuscation" (algorithm URI `http://www.idpf.org/2008/embedding`).
+//! - EPUB 3.3 §4.2.6.3.2 (`encryption.xml`) and §4.4 "Font obfuscation"
+//!   (algorithm URI `http://www.idpf.org/2008/embedding`).
 //! - W3C XML Encryption Syntax and Processing 1.0 (`EncryptedData`,
 //!   `EncryptionMethod`, `CipherReference`).
 //! - Adobe's font mangling (`http://ns.adobe.com/pdf/enc#RC`) is a widely used
 //!   producer convention for the same purpose; it is not in the EPUB
-//!   specification. Third-party source: Adobe's "Content Protection for
-//!   EPUB" notes.
+//!   specification (see `obfuscation.zig`).
 //!
-//! This module only **classifies**. Font obfuscation is not content
+//! This module only **classifies**; `obfuscation.zig` undoes font
+//! obfuscation. Font obfuscation is not content
 //! protection; every other algorithm is treated as protection that this
 //! library does not remove (SPEC §6.2: DRM stays separate, and no
 //! circumvention is implemented).
@@ -60,12 +60,23 @@ pub const Encryption = struct {
         e.* = undefined;
     }
 
+    /// The entry for the resource at archive path `p`; null if it is not
+    /// listed. A resource listed more than once counts as protected if any of
+    /// its entries says so.
+    pub fn find(e: *const Encryption, p: []const u8) ?*const Entry {
+        var found: ?*const Entry = null;
+        for (e.entries) |*entry| {
+            const r = entry.resource orelse continue;
+            if (!mem.eql(u8, r, p)) continue;
+            if (entry.kind == .protected) return entry;
+            if (found == null) found = entry;
+        }
+        return found;
+    }
+
     /// How the resource at archive path `p` is protected; null if it is not listed.
     pub fn kindOf(e: *const Encryption, p: []const u8) ?Kind {
-        for (e.entries) |entry| {
-            if (entry.resource) |r| if (mem.eql(u8, r, p)) return entry.kind;
-        }
-        return null;
+        return if (e.find(p)) |entry| entry.kind else null;
     }
 
     /// True if any resource is protected beyond font obfuscation.

@@ -20,7 +20,9 @@ pub fn main(init: std.process.Init) !u8 {
     }
     const path = args[args.len - 1];
     var out_buf: [4096]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &out_buf);
+    // Streaming: a positional writer would start at offset 0 in every run, so
+    // runs redirected to one file would overwrite each other.
+    var stdout = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const w = &stdout.interface;
 
     var file = try std.Io.Dir.cwd().openFile(io, path, .{});
@@ -59,6 +61,31 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
+/// Reads each obfuscated font and checks that it now starts like a font
+/// (OpenType `sfnt` tags, WOFF, WOFF2).
+fn surveyFonts(gpa: std.mem.Allocator, epub: *ebook.epub.Epub, entries: []const ebook.epub.encryption.Entry, w: *std.Io.Writer) !void {
+    for (entries) |listed| {
+        if (listed.kind != .font_obfuscation) continue;
+        const scheme = ebook.epub.obfuscation.Scheme.fromAlgorithm(listed.algorithm).?;
+        const resource = listed.resource orelse continue;
+        const item = for (epub.package.items) |*item| {
+            if (item.location == .archive and std.mem.eql(u8, item.location.archive, resource)) break item;
+        } else {
+            try w.print("font-{t}:not-in-manifest ", .{scheme});
+            continue;
+        };
+        const bytes = epub.readItem(gpa, item, null) catch |err| {
+            try w.print("font-{t}:{t} ", .{ scheme, err });
+            continue;
+        };
+        defer gpa.free(bytes);
+        const ok = for ([_][]const u8{ "\x00\x01\x00\x00", "OTTO", "true", "ttcf", "wOFF", "wOF2" }) |magic| {
+            if (std.mem.startsWith(u8, bytes, magic)) break true;
+        } else false;
+        try w.print("font-{t}:{s} ", .{ scheme, if (ok) "restored" else "not-a-font" });
+    }
+}
+
 fn survey(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, w: *std.Io.Writer) !void {
     var diag: ebook.Diagnostic = .{};
     var epub = ebook.epub.Epub.open(gpa, bytes, limits, &diag) catch |err| {
@@ -73,6 +100,7 @@ fn survey(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, w: *s
     if (epub.encryption) |enc| {
         try w.writeAll(if (enc.hasProtectedResources()) "encryption:protected " else "encryption:font-obfuscation-only ");
     }
+    if (epub.encryption) |enc| try surveyFonts(gpa, &epub, enc.entries, w);
     if (epub.container.has_signatures) try w.writeAll("signatures ");
     if (epub.package.uniqueIdentifier() == null) try w.writeAll("no-unique-identifier ");
     if (epub.package.firstDc("title") == null) try w.writeAll("no-title ");
@@ -97,6 +125,7 @@ fn survey(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, w: *s
     if (missing != 0) try w.writeAll("missing-resource ");
     if (invalid != 0) try w.writeAll("invalid-href ");
     if (remote != 0) try w.writeAll("remote-resource ");
+    try surveyContent(gpa, &epub, w);
     // Every spine document must be readable.
     var unreadable = false;
     for (epub.package.spine) |r| {
@@ -127,6 +156,38 @@ fn survey(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, w: *s
     var dead: usize = 0;
     countDead(&epub, navigation.toc, &dead);
     if (dead != 0) try w.writeAll("toc-dangling-link ");
+}
+
+/// Parses every XHTML and SVG item of the spine, extracts its text and checks
+/// that what it refers to inside the publication exists.
+fn surveyContent(gpa: std.mem.Allocator, epub: *ebook.epub.Epub, w: *std.Io.Writer) !void {
+    var failed = false;
+    var other_type = false;
+    var missing_link = false;
+    var missing_resource = false;
+    var text_bytes: u64 = 0;
+    for (epub.package.spine) |r| {
+        const i = r.item orelse continue;
+        var doc = epub.readContent(gpa, &epub.package.items[i], null) catch |err| {
+            // A spine item of another type relies on its fallback.
+            if (err == error.Unsupported) other_type = true else failed = true;
+            continue;
+        };
+        defer doc.deinit();
+        var buf: [256]u8 = undefined;
+        var count: std.Io.Writer.Discarding = .init(&buf);
+        try doc.writeText(gpa, &count.writer);
+        text_bytes += count.fullCount();
+        for (doc.references) |ref| {
+            if (ref.location != .archive or epub.archive.find(ref.location.archive) != null) continue;
+            if (ref.kind == .link) missing_link = true else missing_resource = true;
+        }
+    }
+    try w.writeAll(if (failed) "content:some-failed " else "content:all-parse ");
+    if (other_type) try w.writeAll("content:non-content-in-spine ");
+    if (text_bytes == 0) try w.writeAll("content:no-text ");
+    if (missing_link) try w.writeAll("content:dangling-link ");
+    if (missing_resource) try w.writeAll("content:missing-resource ");
 }
 
 /// Counts links in the tree that lead nowhere inside the publication.

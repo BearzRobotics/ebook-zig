@@ -260,15 +260,22 @@ pub const Archive = struct {
         return a.read(gpa, entry, diag);
     }
 
-    /// The entry's compressed bytes, located through its local header (§4.3.7).
+    /// The entry's compressed bytes, located through its local header (§4.3.7),
+    /// which must describe the same entry as the central directory.
     fn entryData(a: *const Archive, entry: *const Entry, diag: ?*Diagnostic) Error![]const u8 {
         const off = entry.local_header_offset;
         if (a.bytes.len < lfh_len or off > a.bytes.len - lfh_len) return fail(diag, .zip_truncated, entry.name, off, error.InvalidArchive);
         const h = a.bytes[@intCast(off)..];
         if (!mem.eql(u8, h[0..4], lfh_sig)) return fail(diag, .zip_corrupt, entry.name, off, error.InvalidArchive);
-        const start = off + lfh_len + rd16(h[26..]) + rd16(h[28..]);
+        const name_len = rd16(h[26..]);
+        const extra_len = rd16(h[28..]);
+        const start = off + lfh_len + name_len + extra_len;
         if (start > a.bytes.len or entry.compressed_size > a.bytes.len - start)
             return fail(diag, .zip_truncated, entry.name, off, error.InvalidArchive);
+        const name = h[lfh_len..][0..name_len];
+        const extra = h[lfh_len + @as(usize, name_len) ..][0..extra_len];
+        if (!localHeaderAgrees(h[0..lfh_len], name, extra, entry))
+            return fail(diag, .zip_header_mismatch, entry.name, off, error.InvalidArchive);
         return a.bytes[@intCast(start)..][0..@intCast(entry.compressed_size)];
     }
 };
@@ -377,6 +384,23 @@ fn zip64Extra(extra: []const u8, classic: Wide) ?Wide {
         out.disk = rd32(data);
     }
     return out;
+}
+
+/// Whether a local header names the same entry, method, sizes and CRC-32 as
+/// the central directory. With general-purpose bit 3 (§4.4.4) the sizes and
+/// CRC-32 follow the data instead, so there is nothing here to compare.
+fn localHeaderAgrees(h: *const [lfh_len]u8, name: []const u8, extra: []const u8, entry: *const Entry) bool {
+    if (!mem.eql(u8, name, entry.name) or rd16(h[8..]) != @backingInt(entry.method)) return false;
+    if (rd16(h[6..]) & 8 != 0) return true;
+    const sizes = zip64Extra(extra, .{
+        .uncompressed_size = rd32(h[22..]),
+        .compressed_size = rd32(h[18..]),
+        .local_header_offset = 0,
+        .disk = 0,
+    }) orelse return false;
+    return rd32(h[14..]) == entry.crc32 and
+        sizes.compressed_size == entry.compressed_size and
+        sizes.uncompressed_size == entry.uncompressed_size;
 }
 
 /// Inflates a raw DEFLATE stream into exactly `out`; any shorter or longer
@@ -959,6 +983,35 @@ test "65535 entries without zip64 is an ordinary field value" {
     // The count is taken literally and the directory is too small for it.
     try testing.expectError(error.InvalidArchive, Archive.open(testing.allocator, file, .{}, &d));
     try testing.expectEqual(diagnostics.Code.zip_corrupt, d.code.?);
+}
+
+test "a local header that disagrees with the central directory is refused" {
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "a", .data = "x" });
+    const file = try z.finish();
+    defer testing.allocator.free(file);
+    const work = try testing.allocator.dupe(u8, file);
+    defer testing.allocator.free(work);
+
+    // Method, CRC-32, compressed size, size and name in the local header.
+    for ([_]usize{ 8, 14, 18, 22, lfh_len }) |at| {
+        @memcpy(work, file);
+        work[at] ^= 1;
+        var ar = try Archive.open(testing.allocator, work, .{}, null);
+        defer ar.deinit();
+        var d: Diagnostic = .{};
+        try testing.expectError(error.InvalidArchive, ar.readByName(testing.allocator, "a", &d));
+        try testing.expectEqual(diagnostics.Code.zip_header_mismatch, d.code.?);
+    }
+
+    // With bit 3 set the local sizes and CRC-32 are allowed to be zero.
+    @memcpy(work, file);
+    work[6] |= 8;
+    @memset(work[14..26], 0);
+    var ar = try Archive.open(testing.allocator, work, .{}, null);
+    defer ar.deinit();
+    testing.allocator.free(try ar.readByName(testing.allocator, "a", null));
 }
 
 test "fuzz: random corruption never crashes" {

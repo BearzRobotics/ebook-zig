@@ -16,6 +16,8 @@ const ocf = @import("ocf.zig");
 const package = @import("package.zig");
 const nav = @import("nav.zig");
 const encryption = @import("encryption.zig");
+const content = @import("content.zig");
+const obfuscation = @import("obfuscation.zig");
 
 pub const Epub = struct {
     gpa: mem.Allocator,
@@ -80,19 +82,18 @@ pub const Epub = struct {
         e.* = undefined;
     }
 
-    /// Reads the table of contents. EPUB 3 uses the item with the `nav`
-    /// property; EPUB 2, or an EPUB 3 book without one, uses the NCX named by
-    /// `spine@toc`. Null if the package names neither. A navigation resource
+    /// Reads the table of contents from the item with the `nav` property
+    /// (EPUB 3), else from the NCX named by `spine@toc`. Null if the package names neither. A navigation resource
     /// that is named but missing or malformed is an error, not null.
     pub fn navigation(e: *Epub, gpa: mem.Allocator, diag: ?*Diagnostic) Error!?nav.Navigation {
         const pkg = &e.package;
-        if (pkg.version == .epub3) {
-            for (pkg.items) |*item| {
-                if (!item.hasProperty("nav")) continue;
-                const bytes = try e.readItem(gpa, item, diag);
-                defer gpa.free(bytes);
-                return try nav.parseNavDocument(gpa, bytes, item.location.archive, e.archive.limits, diag);
-            }
+        // Not tied to `version`: a package that declares an odd old version
+        // may still carry a nav document, and EPUB 2 has no such property.
+        for (pkg.items) |*item| {
+            if (!item.hasProperty("nav")) continue;
+            const bytes = try e.readItem(gpa, item, diag);
+            defer gpa.free(bytes);
+            return try nav.parseNavDocument(gpa, bytes, item.location.archive, e.archive.limits, diag);
         }
         if (pkg.spine_toc.len != 0) {
             if (pkg.findItem(pkg.spine_toc)) |item| {
@@ -104,26 +105,49 @@ pub const Epub = struct {
         return null;
     }
 
+    /// Reads and parses an XHTML or SVG manifest item. Any other media type
+    /// is `error.Unsupported`; follow the item's `fallback` for those.
+    pub fn readContent(e: *Epub, gpa: mem.Allocator, item: *const package.Item, diag: ?*Diagnostic) Error!content.Content {
+        if (!mem.eql(u8, item.media_type, "application/xhtml+xml") and !mem.eql(u8, item.media_type, "image/svg+xml")) {
+            Diagnostic.report(diag, .epub_not_content_document, item.href, null);
+            return error.Unsupported;
+        }
+        const bytes = try e.readItem(gpa, item, diag);
+        defer gpa.free(bytes);
+        return content.parse(gpa, bytes, item.location.archive, e.archive.limits, diag);
+    }
+
     /// Reads a manifest item's bytes; the caller frees them with `gpa`. An item
     /// that is remote or has an unusable `href` is `error.EntryNotFound`. An
     /// item protected by anything other than font obfuscation is
     /// `error.Unsupported`: its bytes would be ciphertext, and this library
-    /// does not decrypt. Obfuscated fonts are returned as stored (mangled);
-    /// see `encryption.Kind`.
+    /// does not decrypt. Font obfuscation is undone; if the package has no
+    /// identifier to make the key from, that is `error.InvalidPublication`.
+    /// `archive.readByName` gives the bytes as stored.
     pub fn readItem(e: *Epub, gpa: mem.Allocator, item: *const package.Item, diag: ?*Diagnostic) Error![]u8 {
-        switch (item.location) {
-            .archive => |path| {
-                if (e.encryption) |enc| if (enc.kindOf(path)) |kind| if (kind == .protected) {
-                    Diagnostic.report(diag, .epub_resource_protected, path, null);
-                    return error.Unsupported;
-                };
-                return e.archive.readByName(gpa, path, diag);
-            },
+        const path = switch (item.location) {
+            .archive => |p| p,
             .remote, .invalid => {
                 Diagnostic.report(diag, .zip_entry_not_found, item.href, null);
                 return error.EntryNotFound;
             },
+        };
+        const listed = if (e.encryption) |*enc| enc.find(path) else null;
+        if (listed) |l| if (l.kind == .protected) {
+            Diagnostic.report(diag, .epub_resource_protected, path, null);
+            return error.Unsupported;
+        };
+        const bytes = try e.archive.readByName(gpa, path, diag);
+        errdefer gpa.free(bytes);
+        if (listed) |l| {
+            // `font_obfuscation` is only given to algorithms `Scheme` knows.
+            const scheme = obfuscation.Scheme.fromAlgorithm(l.algorithm).?;
+            if (!obfuscation.apply(scheme, &e.package, bytes)) {
+                Diagnostic.report(diag, .epub_font_key_missing, path, null);
+                return error.InvalidPublication;
+            }
         }
+        return bytes;
     }
 };
 
@@ -160,6 +184,12 @@ test "open, read an item, close" {
     const data = try epub.readItem(testing.allocator, &epub.package.items[item], null);
     defer testing.allocator.free(data);
     try testing.expectEqualStrings("<html/>", data);
+    var doc = try epub.readContent(testing.allocator, &epub.package.items[item], null);
+    defer doc.deinit();
+    try testing.expectEqualStrings("html", doc.document.root.name.local);
+    var d: Diagnostic = .{};
+    try testing.expectError(error.Unsupported, epub.readContent(testing.allocator, &epub.package.items[1], &d));
+    try testing.expectEqual(diagnostics.Code.epub_not_content_document, d.code.?);
     try testing.expectError(error.EntryNotFound, epub.readItem(testing.allocator, &epub.package.items[1], null));
 }
 
@@ -195,7 +225,7 @@ test "navigation: nav document, NCX, none" {
     }
 }
 
-test "protected resources are refused, obfuscated fonts are returned as stored" {
+test "protected resources are refused; an obfuscated font without a key is an error" {
     const enc_xml =
         \\<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
         \\<enc:EncryptedData><enc:EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/><enc:CipherData><enc:CipherReference URI="OEBPS/f.otf"/></enc:CipherData></enc:EncryptedData>
@@ -215,12 +245,48 @@ test "protected resources are refused, obfuscated fonts are returned as stored" 
     var epub = try Epub.open(testing.allocator, file, .{}, null);
     defer epub.deinit();
     try testing.expect(epub.encryption.?.hasProtectedResources());
-    const font = try epub.readItem(testing.allocator, &epub.package.items[0], null);
-    defer testing.allocator.free(font);
-    try testing.expectEqualStrings("mangled", font);
+    // This package has no unique identifier.
     var d: Diagnostic = .{};
+    try testing.expectError(error.InvalidPublication, epub.readItem(testing.allocator, &epub.package.items[0], &d));
+    try testing.expectEqual(diagnostics.Code.epub_font_key_missing, d.code.?);
     try testing.expectError(error.Unsupported, epub.readItem(testing.allocator, &epub.package.items[1], &d));
     try testing.expectEqual(diagnostics.Code.epub_resource_protected, d.code.?);
+}
+
+test "obfuscated fonts are restored, with both schemes" {
+    const enc_xml =
+        \\<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+        \\<enc:EncryptedData><enc:EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/><enc:CipherData><enc:CipherReference URI="OEBPS/i.otf"/></enc:CipherData></enc:EncryptedData>
+        \\<enc:EncryptedData><enc:EncryptionMethod Algorithm="http://ns.adobe.com/pdf/enc#RC"/><enc:CipherData><enc:CipherReference URI="OEBPS/a.otf"/></enc:CipherData></enc:EncryptedData>
+        \\</encryption>
+    ;
+    const opf_fonts = "<package xmlns='http://www.idpf.org/2007/opf' version='3.0' unique-identifier='id'><metadata xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:identifier id='id'>urn:uuid:00112233-4455-6677-8899-aabbccddeeff</dc:identifier></metadata><manifest><item id='i' href='i.otf' media-type='font/otf'/><item id='a' href='a.otf' media-type='font/otf'/></manifest><spine/></package>";
+    const plain: [1200]u8 = @splat('f');
+
+    var pkg = try package.Package.parse(testing.allocator, opf_fonts, "OEBPS/content.opf", .{}, null);
+    defer pkg.deinit();
+    var idpf = plain;
+    var adobe = plain;
+    try testing.expect(obfuscation.apply(.idpf, &pkg, &idpf));
+    try testing.expect(obfuscation.apply(.adobe, &pkg, &adobe));
+    try testing.expectEqual(@as(u8, 'f' ^ 0x11), adobe[1]);
+
+    const file = try zip.testArchive(&.{
+        .{ .name = "mimetype", .data = ocf.mimetype_content },
+        .{ .name = "META-INF/container.xml", .data = container_xml },
+        .{ .name = "META-INF/encryption.xml", .data = enc_xml },
+        .{ .name = "OEBPS/content.opf", .data = opf_fonts },
+        .{ .name = "OEBPS/i.otf", .data = &idpf },
+        .{ .name = "OEBPS/a.otf", .data = &adobe },
+    });
+    defer testing.allocator.free(file);
+    var epub = try Epub.open(testing.allocator, file, .{}, null);
+    defer epub.deinit();
+    for (epub.package.items) |*item| {
+        const font = try epub.readItem(testing.allocator, item, null);
+        defer testing.allocator.free(font);
+        try testing.expectEqualSlices(u8, &plain, font);
+    }
 }
 
 test "failures free everything (leak-checked) and say why" {

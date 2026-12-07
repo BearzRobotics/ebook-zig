@@ -64,6 +64,7 @@ pub fn main(init: std.process.Init) !u8 {
             slowest = took;
             std.debug.print("round {d}: slowest so far, {d} ms, {d} bytes\n", .{ round, took, input.len });
         }
+        if (round % 5000 == 4999) std.debug.print("{d} rounds done\n", .{round + 1});
         gpa.free(input);
         if (debug.deinit() == .leak) {
             std.debug.print("round {d}: leak\n", .{round});

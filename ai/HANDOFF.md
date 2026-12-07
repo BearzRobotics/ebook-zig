@@ -22,6 +22,9 @@ encoder; no book available so far uses it.
 Last real-book check: 219/219 EPUB open, 47/47 MOBI convert to well-formed XHTML,
 6/6 DAISY 2.02 samples open.
 
+`ebook.Publication` gives one view of EPUB, DAISY 2.02, MOBI and AZW3
+(decision 0004).
+
 ## Before moving the machine / loose ends
 
 - ebook-zig: https://github.com/BearzRobotics/ebook-zig (public), branch `main`.

@@ -1,0 +1,582 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! One view of a publication whatever its format (SPEC §4.3, decision 0004):
+//! metadata, resources, reading order and navigation. They are built at `open`;
+//! resource bytes are read on demand. Anything this model does not carry is
+//! reachable through `source`.
+
+const std = @import("std");
+const mem = std.mem;
+
+const diagnostics = @import("diagnostics.zig");
+const Diagnostic = diagnostics.Diagnostic;
+const Error = diagnostics.Error;
+const Limits = @import("limits.zig").Limits;
+const detect = @import("detect.zig");
+const Epub = @import("formats/epub/epub.zig").Epub;
+const package = @import("formats/epub/package.zig");
+const nav = @import("formats/epub/nav.zig");
+const accessibility = @import("formats/epub/accessibility.zig");
+const daisy = @import("formats/daisy/book.zig");
+const ncc = @import("formats/daisy/ncc.zig");
+const Mobi = @import("formats/mobi/mobi.zig").Mobi;
+const markup = @import("formats/mobi/markup.zig");
+
+pub const Format = detect.Format;
+
+pub const Source = union(enum) {
+    epub: Epub,
+    daisy: daisy.Book,
+    mobi: Mobi,
+};
+
+pub const Contributor = struct {
+    name: []const u8,
+    /// A MARC relator code such as `aut` or `ill` where the book gives one.
+    role: []const u8,
+    /// The name as it should be sorted.
+    file_as: []const u8,
+    /// A primary creator, not a secondary contributor.
+    creator: bool,
+};
+
+pub const Claim = struct {
+    property: accessibility.Property,
+    value: []const u8,
+};
+
+/// Absent values are "" or empty. All text is UTF-8.
+pub const Metadata = struct {
+    titles: []const []const u8 = &.{},
+    contributors: []const Contributor = &.{},
+    languages: []const []const u8 = &.{},
+    identifier: []const u8 = "",
+    publisher: []const u8 = "",
+    date: []const u8 = "",
+    description: []const u8 = "",
+    subjects: []const []const u8 = &.{},
+    rights: []const u8 = "",
+    accessibility: []const Claim = &.{},
+};
+
+pub const Resource = struct {
+    /// A path inside the publication; see `local`.
+    path: []const u8,
+    /// As declared (EPUB) or inferred (others); "" if unknown.
+    media_type: []const u8,
+    /// False when `path` is the reference as written, because it is remote or
+    /// not a safe path. Such a resource cannot be read.
+    local: bool = true,
+};
+
+/// One step of the reading order. Indexes are into `resources`.
+pub const Section = struct {
+    /// The text; null for audio without a text document.
+    document: ?u32,
+    /// The SMIL file that synchronizes audio with the text, if any.
+    overlay: ?u32,
+    linear: bool = true,
+};
+
+pub const Target = struct {
+    resource: u32,
+    /// Part after `#`; "".
+    fragment: []const u8,
+    /// The section that shows the resource, if one does.
+    section: ?u32,
+};
+
+pub const Node = struct {
+    label: []const u8,
+    /// Null for a heading that leads nowhere in this publication.
+    target: ?Target,
+    children: []const Node = &.{},
+};
+
+pub const Publication = struct {
+    arena: std.heap.ArenaAllocator,
+    format: Format,
+    source: Source,
+    metadata: Metadata,
+    resources: []const Resource,
+    sections: []const Section,
+    toc: []const Node,
+    page_list: []const Node,
+    landmarks: []const Node,
+    /// Why navigation or part of the reading order is missing, if it could not
+    /// be read; `open` does not fail for that.
+    problem: ?Diagnostic,
+
+    /// Opens an EPUB, DAISY 2.02, MOBI or AZW3 publication. `bytes` must
+    /// outlive it.
+    pub fn open(gpa: mem.Allocator, bytes: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Publication {
+        const format = try detect.detect(gpa, bytes, limits);
+        var source: Source = switch (format) {
+            .epub => .{ .epub = try Epub.open(gpa, bytes, limits, diag) },
+            .daisy_2_02 => .{ .daisy = try daisy.Book.open(gpa, bytes, limits, diag) },
+            .mobi, .azw3 => .{ .mobi = try Mobi.open(gpa, bytes, limits, diag) },
+            .daisy_3, .zip, .unknown => {
+                // A damaged ZIP is "unknown"; let its reader say what is wrong.
+                if (format == .unknown and mem.startsWith(u8, bytes, "PK")) {
+                    var archive = try @import("zip.zig").Archive.open(gpa, bytes, limits, diag);
+                    archive.deinit();
+                }
+                Diagnostic.report(diag, .format_unsupported, @tagName(format), null);
+                return error.Unsupported;
+            },
+        };
+        errdefer deinitSource(&source);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+
+        var p: Publication = .{
+            // Moved in last: the allocator points at the local until then.
+            .arena = undefined,
+            .format = format,
+            .source = undefined,
+            .metadata = .{},
+            .resources = &.{},
+            .sections = &.{},
+            .toc = &.{},
+            .page_list = &.{},
+            .landmarks = &.{},
+            .problem = null,
+        };
+        var b: Builder = .{ .a = arena.allocator(), .gpa = gpa, .p = &p };
+        switch (source) {
+            .epub => |*e| try b.epub(e),
+            .daisy => |*d| try b.daisyBook(d),
+            .mobi => |*m| try b.mobi(m),
+        }
+        p.arena = arena;
+        p.source = source;
+        return p;
+    }
+
+    pub fn deinit(p: *Publication) void {
+        deinitSource(&p.source);
+        p.arena.deinit();
+        p.* = undefined;
+    }
+
+    /// The bytes of `resources[index]`, which the caller frees. EPUB font
+    /// obfuscation is undone; a MOBI book's text is converted to XHTML.
+    pub fn read(p: *Publication, gpa: mem.Allocator, index: u32, diag: ?*Diagnostic) Error![]u8 {
+        if (index >= p.resources.len) {
+            Diagnostic.report(diag, .zip_entry_not_found, "", null);
+            return error.EntryNotFound;
+        }
+        switch (p.source) {
+            // Resources are the manifest, in order.
+            .epub => |*e| return e.readItem(gpa, &e.package.items[index], diag),
+            .daisy => |*d| return d.readResource(gpa, p.resources[index].path, diag),
+            .mobi => |*m| {
+                if (index == 0) {
+                    var x = try m.xhtml(gpa, diag);
+                    defer x.deinit();
+                    return gpa.dupe(u8, x.bytes);
+                }
+                const number = std.fmt.parseInt(u32, p.resources[index].path[mobi_image_dir.len..], 10) catch unreachable;
+                return gpa.dupe(u8, m.image(number).?);
+            },
+        }
+    }
+};
+
+fn deinitSource(source: *Source) void {
+    switch (source.*) {
+        inline else => |*s| s.deinit(),
+    }
+}
+
+const mobi_document = "index.xhtml";
+/// The names the converted XHTML gives its pictures.
+const mobi_image_dir = "images/";
+
+const Builder = struct {
+    a: mem.Allocator,
+    gpa: mem.Allocator,
+    p: *Publication,
+    /// Resource index by path.
+    paths: std.StringHashMapUnmanaged(u32) = .empty,
+    /// First section that shows each resource.
+    shown_in: []?u32 = &.{},
+
+    const OOM = mem.Allocator.Error;
+
+    fn dupe(b: *Builder, s: []const u8) OOM![]const u8 {
+        return b.a.dupe(u8, s);
+    }
+
+    fn setResources(b: *Builder, resources: []const Resource) OOM!void {
+        b.p.resources = resources;
+        for (resources, 0..) |r, i| {
+            if (!r.local) continue;
+            const slot = try b.paths.getOrPut(b.a, r.path);
+            if (!slot.found_existing) slot.value_ptr.* = @intCast(i);
+        }
+        b.shown_in = try b.a.alloc(?u32, resources.len);
+        @memset(b.shown_in, null);
+    }
+
+    fn show(b: *Builder, resource: ?u32, section: usize) void {
+        const r = resource orelse return;
+        if (b.shown_in[r] == null) b.shown_in[r] = @intCast(section);
+    }
+
+    fn target(b: *Builder, path: ?[]const u8, fragment: []const u8) OOM!?Target {
+        const r = b.paths.get(path orelse return null) orelse return null;
+        return .{ .resource = r, .fragment = try b.dupe(fragment), .section = b.shown_in[r] };
+    }
+
+    /// Records why something is missing; the first reason is kept.
+    fn note(b: *Builder, diag: Diagnostic) void {
+        if (b.p.problem == null) b.p.problem = diag;
+    }
+
+    // ------------------------------------------------------------ EPUB
+
+    fn epub(b: *Builder, e: *Epub) Error!void {
+        const pkg = &e.package;
+        try b.epubMetadata(pkg);
+
+        const resources = try b.a.alloc(Resource, pkg.items.len);
+        for (pkg.items, resources) |item, *r| r.* = .{
+            .path = try b.dupe(switch (item.location) {
+                .archive => |path| path,
+                .remote, .invalid => item.href,
+            }),
+            .media_type = try b.dupe(item.media_type),
+            .local = item.location == .archive,
+        };
+        try b.setResources(resources);
+
+        // One section per spine entry, so the indexes match.
+        const sections = try b.a.alloc(Section, pkg.spine.len);
+        for (pkg.spine, sections, 0..) |ref, *s, i| {
+            s.* = .{ .document = null, .overlay = null, .linear = ref.linear };
+            const item = &pkg.items[ref.item orelse continue];
+            s.document = indexOf(pkg, pkg.contentDocument(item) orelse item);
+            if (item.media_overlay.len != 0) {
+                if (pkg.findItem(item.media_overlay)) |o| s.overlay = indexOf(pkg, o);
+            }
+            b.show(s.document, i);
+            b.show(ref.item, i);
+        }
+        b.p.sections = sections;
+
+        var diag: Diagnostic = .{};
+        var navigation: ?nav.Navigation = e.navigation(b.gpa, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => blk: {
+                b.note(diag);
+                break :blk null;
+            },
+        };
+        if (navigation) |*n| {
+            defer n.deinit();
+            b.p.toc = try b.navNodes(n.toc);
+            b.p.page_list = try b.navNodes(n.page_list);
+            b.p.landmarks = try b.navNodes(n.landmarks);
+        }
+        if (b.p.landmarks.len == 0) try b.guide(pkg);
+    }
+
+    fn indexOf(pkg: *const package.Package, item: *const package.Item) u32 {
+        return @intCast(item - pkg.items.ptr);
+    }
+
+    fn navNodes(b: *Builder, from: []const nav.Node) OOM![]const Node {
+        const out = try b.a.alloc(Node, from.len);
+        for (from, out) |n, *node| node.* = .{
+            .label = try b.dupe(n.label),
+            .target = try b.target(n.path, n.fragment),
+            .children = try b.navNodes(n.children),
+        };
+        return out;
+    }
+
+    /// The EPUB 2 `guide`, used as landmarks.
+    fn guide(b: *Builder, pkg: *const package.Package) OOM!void {
+        const base = if (mem.lastIndexOfScalar(u8, pkg.path, '/')) |i| pkg.path[0..i] else "";
+        const out = try b.a.alloc(Node, pkg.guide.len);
+        for (pkg.guide, out) |ref, *node| {
+            const path: ?[]const u8 = switch (try package.resolveHref(b.a, base, ref.href)) {
+                .archive => |path| path,
+                .remote, .invalid => null,
+            };
+            const hash = mem.indexOfScalar(u8, ref.href, '#');
+            node.* = .{
+                .label = try b.dupe(if (ref.title.len != 0) ref.title else ref.type),
+                .target = try b.target(path, if (hash) |h| ref.href[h + 1 ..] else ""),
+            };
+        }
+        b.p.landmarks = out;
+    }
+
+    fn epubMetadata(b: *Builder, pkg: *const package.Package) OOM!void {
+        const m = &b.p.metadata;
+        var titles: std.ArrayList([]const u8) = .empty;
+        var languages: std.ArrayList([]const u8) = .empty;
+        var subjects: std.ArrayList([]const u8) = .empty;
+        var contributors: std.ArrayList(Contributor) = .empty;
+        for (pkg.dc) |*e| {
+            if (e.value.len == 0) continue;
+            const creator = mem.eql(u8, e.term, "creator");
+            if (mem.eql(u8, e.term, "title")) try titles.append(b.a, try b.dupe(e.value));
+            if (mem.eql(u8, e.term, "language")) try languages.append(b.a, try b.dupe(e.value));
+            if (mem.eql(u8, e.term, "subject")) try subjects.append(b.a, try b.dupe(e.value));
+            if (creator or mem.eql(u8, e.term, "contributor")) try contributors.append(b.a, .{
+                .name = try b.dupe(e.value),
+                .role = try b.dupe(detailOf(pkg, e, "role")),
+                .file_as = try b.dupe(detailOf(pkg, e, "file-as")),
+                .creator = creator,
+            });
+        }
+        m.titles = titles.items;
+        m.languages = languages.items;
+        m.subjects = subjects.items;
+        m.contributors = contributors.items;
+        if (pkg.uniqueIdentifier()) |id| m.identifier = try b.dupe(id.value);
+        if (pkg.firstDc("publisher")) |e| m.publisher = try b.dupe(e.value);
+        if (pkg.firstDc("date")) |e| m.date = try b.dupe(e.value);
+        if (pkg.firstDc("description")) |e| m.description = try b.dupe(e.value);
+        if (pkg.firstDc("rights")) |e| m.rights = try b.dupe(e.value);
+
+        var claims: std.ArrayList(Claim) = .empty;
+        for (std.enums.values(accessibility.Property)) |property| {
+            var it = accessibility.values(pkg, property);
+            while (it.next()) |value| try claims.append(b.a, .{ .property = property, .value = try b.dupe(value) });
+        }
+        m.accessibility = claims.items;
+    }
+
+    /// `role` or `file-as`: an EPUB 3 refinement, else the EPUB 2 attribute.
+    fn detailOf(pkg: *const package.Package, e: *const package.DcElement, name: []const u8) []const u8 {
+        var it = pkg.refinements(e.id);
+        while (it.next()) |meta| if (mem.eql(u8, meta.property, name)) return meta.value;
+        for (e.attrs) |attr| {
+            const local = attr.name[if (mem.indexOfScalar(u8, attr.name, ':')) |i| i + 1 else 0..];
+            if (mem.eql(u8, attr.uri, package.opf_ns) and mem.eql(u8, local, name)) return attr.value;
+        }
+        return "";
+    }
+
+    // ------------------------------------------------------ DAISY 2.02
+
+    fn daisyBook(b: *Builder, book: *daisy.Book) Error!void {
+        try b.daisyMetadata(&book.ncc);
+
+        var resources: std.ArrayList(Resource) = .empty;
+        for (book.archive.entries) |*entry| {
+            if (entry.isDirectory()) continue;
+            try resources.append(b.a, .{ .path = try b.dupe(entry.name), .media_type = mediaType(entry.name) });
+        }
+        try b.setResources(resources.items);
+
+        // Reading order is the order of the SMIL files the NCC leads into.
+        var smil_files: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+        for (book.ncc.items) |item| {
+            const r = try b.daisyResource(book, item.path) orelse continue;
+            if (std.ascii.endsWithIgnoreCase(b.p.resources[r].path, ".smil")) try smil_files.put(b.a, r, {});
+        }
+        const sections = try b.a.alloc(Section, smil_files.count());
+        for (smil_files.keys(), sections, 0..) |overlay, *s, i| {
+            s.* = .{ .document = try b.textDocument(book, overlay), .overlay = overlay };
+            b.show(overlay, i);
+            b.show(s.document, i);
+        }
+        b.p.sections = sections;
+
+        var headings: std.ArrayList(ncc.Item) = .empty;
+        var pages: std.ArrayList(Node) = .empty;
+        for (book.ncc.items) |item| switch (item.kind) {
+            .heading => try headings.append(b.a, item),
+            .page_front, .page_normal, .page_special => try pages.append(b.a, try b.daisyNode(book, item)),
+            .other => {},
+        };
+        var next: usize = 0;
+        b.p.toc = try b.headingTree(book, headings.items, &next, 0);
+        b.p.page_list = pages.items;
+    }
+
+    fn daisyResource(b: *Builder, book: *daisy.Book, path: ?[]const u8) OOM!?u32 {
+        const entry = try book.find(path orelse return null) orelse return null;
+        return b.paths.get(entry.name);
+    }
+
+    /// The first text document a SMIL file names. The NCC does not count: an
+    /// audio book without full text points its text at the NCC.
+    fn textDocument(b: *Builder, book: *daisy.Book, overlay: u32) Error!?u32 {
+        const path = b.p.resources[overlay].path;
+        var diag: Diagnostic = .{};
+        var smil = book.readSmil(b.gpa, path, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                b.note(diag);
+                return null;
+            },
+        };
+        defer smil.deinit();
+        for (smil.pars) |par| {
+            if (par.text_src.len == 0) continue;
+            const r = try b.daisyResource(book, try book.resolveFrom(b.a, path, par.text_src)) orelse continue;
+            if (!std.ascii.eqlIgnoreCase(b.p.resources[r].path, book.ncc_path)) return r;
+        }
+        return null;
+    }
+
+    fn daisyNode(b: *Builder, book: *daisy.Book, item: ncc.Item) OOM!Node {
+        var t: ?Target = null;
+        if (try b.daisyResource(book, item.path)) |r| {
+            t = .{ .resource = r, .fragment = try b.dupe(item.fragment), .section = b.shown_in[r] };
+        }
+        return .{ .label = try b.dupe(item.label), .target = t };
+    }
+
+    /// Nests headings by level. Levels only increase going down, so the
+    /// recursion is at most six deep.
+    fn headingTree(b: *Builder, book: *daisy.Book, items: []const ncc.Item, next: *usize, above: u8) OOM![]const Node {
+        var out: std.ArrayList(Node) = .empty;
+        while (next.* < items.len and items[next.*].level > above) {
+            const item = items[next.*];
+            next.* += 1;
+            var node = try b.daisyNode(book, item);
+            node.children = try b.headingTree(book, items, next, item.level);
+            try out.append(b.a, node);
+        }
+        return out.items;
+    }
+
+    fn daisyMetadata(b: *Builder, n: *const ncc.Ncc) OOM!void {
+        const m = &b.p.metadata;
+        var titles: std.ArrayList([]const u8) = .empty;
+        var languages: std.ArrayList([]const u8) = .empty;
+        var subjects: std.ArrayList([]const u8) = .empty;
+        var contributors: std.ArrayList(Contributor) = .empty;
+        for (n.meta) |meta| {
+            if (meta.content.len == 0) continue;
+            const is = std.ascii.eqlIgnoreCase;
+            if (is(meta.name, "dc:title")) try titles.append(b.a, try b.dupe(meta.content));
+            if (is(meta.name, "dc:language")) try languages.append(b.a, try b.dupe(meta.content));
+            if (is(meta.name, "dc:subject")) try subjects.append(b.a, try b.dupe(meta.content));
+            if (is(meta.name, "dc:creator")) try contributors.append(b.a, .{ .name = try b.dupe(meta.content), .role = "", .file_as = "", .creator = true });
+            if (is(meta.name, "ncc:narrator")) try contributors.append(b.a, .{ .name = try b.dupe(meta.content), .role = "nrt", .file_as = "", .creator = false });
+            const single: ?*[]const u8 = if (is(meta.name, "dc:identifier")) &m.identifier else if (is(meta.name, "dc:publisher")) &m.publisher else if (is(meta.name, "dc:date")) &m.date else if (is(meta.name, "dc:description")) &m.description else if (is(meta.name, "dc:rights")) &m.rights else null;
+            if (single) |field| if (field.len == 0) {
+                field.* = try b.dupe(meta.content);
+            };
+        }
+        if (titles.items.len == 0 and n.title.len != 0) try titles.append(b.a, try b.dupe(n.title));
+        m.titles = titles.items;
+        m.languages = languages.items;
+        m.subjects = subjects.items;
+        m.contributors = contributors.items;
+    }
+
+    // ------------------------------------------------------ MOBI, AZW3
+
+    fn mobi(b: *Builder, m: *Mobi) Error!void {
+        try b.mobiMetadata(m);
+
+        var resources: std.ArrayList(Resource) = .empty;
+        try resources.append(b.a, .{ .path = mobi_document, .media_type = "application/xhtml+xml" });
+        if (m.first_image_record != 0 and m.first_image_record < m.db.recordCount()) {
+            const count: u32 = @intCast(m.db.recordCount() - m.first_image_record);
+            for (1..count + 1) |number| {
+                // Other kinds of record follow the pictures.
+                const media_type = imageType(m.image(@intCast(number)) orelse continue) orelse continue;
+                try resources.append(b.a, .{ .path = try std.fmt.allocPrint(b.a, mobi_image_dir ++ "{d}", .{number}), .media_type = media_type });
+            }
+        }
+        try b.setResources(resources.items);
+        const sections = try b.a.alloc(Section, 1);
+        sections[0] = .{ .document = 0, .overlay = null };
+        b.p.sections = sections;
+        b.show(0, 0);
+
+        var diag: Diagnostic = .{};
+        var head = m.head(b.gpa, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return b.note(diag),
+        };
+        defer head.deinit();
+        var landmarks: std.ArrayList(Node) = .empty;
+        for (head.guide) |ref| {
+            const position = ref.filepos orelse continue;
+            try landmarks.append(b.a, .{
+                .label = try b.dupe(if (ref.title.len != 0) ref.title else ref.type),
+                .target = .{ .resource = 0, .fragment = try std.fmt.allocPrint(b.a, "filepos-{d}", .{position}), .section = 0 },
+            });
+        }
+        b.p.landmarks = landmarks.items;
+    }
+
+    fn mobiMetadata(b: *Builder, m: *const Mobi) OOM!void {
+        const out = &b.p.metadata;
+        var titles: std.ArrayList([]const u8) = .empty;
+        var languages: std.ArrayList([]const u8) = .empty;
+        var subjects: std.ArrayList([]const u8) = .empty;
+        var contributors: std.ArrayList(Contributor) = .empty;
+        const title = if (m.exthRecord(503)) |r| r.data else m.full_name;
+        if (title.len != 0) try titles.append(b.a, try b.decode(m, title));
+        for (m.exth) |r| {
+            if (r.data.len == 0) continue;
+            switch (r.type) {
+                100, 108 => try contributors.append(b.a, .{ .name = try b.decode(m, r.data), .role = "", .file_as = "", .creator = r.type == 100 }),
+                101 => out.publisher = try b.decode(m, r.data),
+                103 => out.description = try b.decode(m, r.data),
+                104 => out.identifier = try b.decode(m, r.data),
+                105 => try subjects.append(b.a, try b.decode(m, r.data)),
+                106 => out.date = try b.decode(m, r.data),
+                109 => out.rights = try b.decode(m, r.data),
+                524 => try languages.append(b.a, try b.decode(m, r.data)),
+                else => {},
+            }
+        }
+        // Without an ISBN, Amazon's identifier.
+        if (out.identifier.len == 0) {
+            if (m.exthRecord(113)) |r| out.identifier = try b.decode(m, r.data);
+        }
+        out.titles = titles.items;
+        out.languages = languages.items;
+        out.subjects = subjects.items;
+        out.contributors = contributors.items;
+    }
+
+    /// A header string in the book's encoding, as valid UTF-8.
+    fn decode(b: *Builder, m: *const Mobi, bytes: []const u8) OOM![]const u8 {
+        if (m.encoding == .cp1252) {
+            var out: std.ArrayList(u8) = .empty;
+            for (bytes) |byte| {
+                var utf8: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(markup.cp1252(byte), &utf8) catch unreachable;
+                try out.appendSlice(b.a, utf8[0..n]);
+            }
+            return out.items;
+        }
+        if (std.unicode.utf8ValidateSlice(bytes)) return b.dupe(bytes);
+        return std.fmt.allocPrint(b.a, "{f}", .{std.unicode.fmtUtf8(bytes)});
+    }
+};
+
+fn imageType(data: []const u8) ?[]const u8 {
+    if (mem.startsWith(u8, data, "\xff\xd8\xff")) return "image/jpeg";
+    if (mem.startsWith(u8, data, "\x89PNG\r\n\x1a\n")) return "image/png";
+    if (mem.startsWith(u8, data, "GIF87a") or mem.startsWith(u8, data, "GIF89a")) return "image/gif";
+    if (mem.startsWith(u8, data, "BM")) return "image/bmp";
+    return null;
+}
+
+/// DAISY has no manifest, so the type follows the file name.
+fn mediaType(path: []const u8) []const u8 {
+    const types = [_][2][]const u8{
+        .{ ".html", "application/xhtml+xml" }, .{ ".htm", "application/xhtml+xml" },
+        .{ ".smil", "application/smil" },      .{ ".css", "text/css" },
+        .{ ".mp3", "audio/mpeg" },             .{ ".mp2", "audio/mpeg" },
+        .{ ".wav", "audio/wav" },              .{ ".jpg", "image/jpeg" },
+        .{ ".jpeg", "image/jpeg" },            .{ ".png", "image/png" },
+        .{ ".gif", "image/gif" },
+    };
+    for (types) |t| if (std.ascii.endsWithIgnoreCase(path, t[0])) return t[1];
+    return "";
+}

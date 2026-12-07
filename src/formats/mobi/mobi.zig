@@ -168,24 +168,65 @@ pub const Mobi = struct {
         if (m.compression == .huff_cdic) huff = try m.huffDecoder(gpa, diag);
         var n: usize = 0;
         for (1..@as(usize, m.text_record_count) + 1) |i| {
-            const rec = m.db.record(i);
-            const data = rec[0 .. rec.len - trailingSize(rec, m.extra_flags)];
-            const room = out[n..];
-            switch (m.compression) {
-                .none => {
-                    // Stored records may carry more than the declared record
-                    // size only if the file lies; cap at the room left.
-                    if (data.len > room.len) return fail(diag, .mobi_text_invalid, m.db.offsets[i], error.CorruptEntry);
-                    @memcpy(room[0..data.len], data);
-                    n += data.len;
-                },
-                .palmdoc => n += inflatePalmDoc(data, room) catch return fail(diag, .mobi_text_invalid, m.db.offsets[i], error.CorruptEntry),
-                .huff_cdic => n += huff.?.unpack(data, room) catch return fail(diag, .mobi_text_invalid, m.db.offsets[i], error.CorruptEntry),
-                else => unreachable,
-            }
+            n += try m.decodeRecord(i, if (huff) |*h| h else null, out[n..], diag);
         }
         if (n != out.len) return fail(diag, .mobi_text_invalid, m.db.offsets[0] + 4, error.CorruptEntry);
         return out;
+    }
+
+    /// Decompresses text record `i` into the start of `room`; returns its length.
+    fn decodeRecord(m: *const Mobi, i: usize, huff: ?*huffcdic.Decoder, room: []u8, diag: ?*Diagnostic) Error!usize {
+        const rec = m.db.record(i);
+        const data = rec[0 .. rec.len - trailingSize(rec, m.extra_flags)];
+        switch (m.compression) {
+            .none => {
+                // Stored records may carry more than the declared record size
+                // only if the file lies; cap at the room left.
+                if (data.len > room.len) return fail(diag, .mobi_text_invalid, m.db.offsets[i], error.CorruptEntry);
+                @memcpy(room[0..data.len], data);
+                return data.len;
+            },
+            .palmdoc => return inflatePalmDoc(data, room) catch fail(diag, .mobi_text_invalid, m.db.offsets[i], error.CorruptEntry),
+            .huff_cdic => return huff.?.unpack(data, room) catch fail(diag, .mobi_text_invalid, m.db.offsets[i], error.CorruptEntry),
+            else => unreachable,
+        }
+    }
+
+    /// The converted markup before `<body`, for its guide, without
+    /// decompressing the whole book. Gives up after `max_head_records`.
+    pub fn head(m: *const Mobi, gpa: mem.Allocator, diag: ?*Diagnostic) Error!markup.Xhtml {
+        if (m.encryption != 0) return fail(diag, .mobi_encrypted, m.db.offsets[0] + 12, error.Unsupported);
+        switch (m.compression) {
+            .none, .palmdoc, .huff_cdic => {},
+            else => return fail(diag, .mobi_compression, m.db.offsets[0], error.Unsupported),
+        }
+        const set = try m.charset(diag);
+        const out = try gpa.alloc(u8, m.text_length);
+        defer gpa.free(out);
+        var huff: ?huffcdic.Decoder = null;
+        defer if (huff) |*h| h.deinit();
+        if (m.compression == .huff_cdic) huff = try m.huffDecoder(gpa, diag);
+        var n: usize = 0;
+        var end: usize = 0;
+        for (1..@min(m.text_record_count, max_head_records) + 1) |i| {
+            n += try m.decodeRecord(i, if (huff) |*h| h else null, out[n..], diag);
+            if (std.ascii.findIgnoreCase(out[0..n], "<body")) |at| {
+                end = at;
+                break;
+            }
+            end = n;
+        }
+        return markup.convert(gpa, out[0..end], set, m.limits, diag);
+    }
+
+    const max_head_records = 16;
+
+    fn charset(m: *const Mobi, diag: ?*Diagnostic) Error!markup.Charset {
+        return switch (m.encoding) {
+            .utf8 => .utf8,
+            .cp1252 => .windows_1252,
+            _ => fail(diag, .mobi_encoding, m.db.offsets[0] + 28, error.Unsupported),
+        };
     }
 
     fn huffDecoder(m: *const Mobi, gpa: mem.Allocator, diag: ?*Diagnostic) Error!huffcdic.Decoder {
@@ -204,14 +245,10 @@ pub const Mobi = struct {
 
     /// The book as one XHTML document (see `markup`). The caller frees it.
     pub fn xhtml(m: *const Mobi, gpa: mem.Allocator, diag: ?*Diagnostic) Error!markup.Xhtml {
-        const charset: markup.Charset = switch (m.encoding) {
-            .utf8 => .utf8,
-            .cp1252 => .windows_1252,
-            _ => return fail(diag, .mobi_encoding, m.db.offsets[0] + 28, error.Unsupported),
-        };
+        const set = try m.charset(diag);
         const t = try m.text(gpa, diag);
         defer gpa.free(t);
-        return markup.convert(gpa, t, charset, m.limits, diag);
+        return markup.convert(gpa, t, set, m.limits, diag);
     }
 
     /// The picture a `recindex` in the markup (1-based) refers to, or null if

@@ -52,8 +52,8 @@ A section holds both a document and an overlay because an audio-only DAISY
 book has no document and most EPUBs have no overlay. SMIL stays the unit of
 DAISY reading order, since that is the order it is played in.
 
-MOBI is converted to XHTML on the first `read`, not at `open`, so opening a
-large book stays cheap.
+MOBI is converted to XHTML when read, not at `open`, so opening a large book
+stays cheap.
 
 AZW3 would be listed but limited: until KF8 reassembly exists (roadmap stage 5)
 its single document is not the book's real structure.
@@ -82,3 +82,12 @@ playback.
 1. Built up front, not lookup functions.
 2. Reading order is `{document, overlay}`.
 3. A broken table of contents is tolerated and its diagnostic kept.
+
+## Found while implementing (2026-12-06)
+- MOBI landmarks come from the `guide` in the text itself. `Mobi.head`
+  decompresses only the records up to `<body` (16 at most) to read it.
+- A resource has a `local` flag: a manifest item that is remote or unsafe is
+  listed with its reference as written and cannot be read.
+- A contributor has a `creator` flag, since many books give no role code.
+- DAISY reading order is taken from the NCC; `master.smil` is not read.
+- The converted text is not cached; each `read` converts again.

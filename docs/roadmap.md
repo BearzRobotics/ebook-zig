@@ -18,11 +18,10 @@ First, because the results may reorder stages 5 and 6.
 Fallback chains, other renditions, metadata refinements and prefixes,
 accessibility metadata, fixed-layout settings, `srcset` and `image-set()`.
 
-## 3. Common publication model (M)
+## 3. Common publication model (done 2026-12-06)
 
-SPEC §4.3. It does not exist yet, so each format has its own API. Design it
-from EPUB and DAISY 2.02, which are different enough to test it, **before**
-adding DAISY 3 and KF8. The design is decision 0004, accepted.
+`ebook.Publication` (SPEC §4.3, decision 0004). DAISY 3 and KF8 should fit into
+it as they are added.
 
 ## 4. DAISY and media overlays
 

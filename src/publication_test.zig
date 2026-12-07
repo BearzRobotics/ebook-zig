@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+const std = @import("std");
+const testing = std.testing;
+
+const Diagnostic = @import("diagnostics.zig").Diagnostic;
+const Publication = @import("publication.zig").Publication;
+const zip = @import("zip.zig");
+
+const container = "<container xmlns='urn:oasis:names:tc:opendocument:xmlns:container'><rootfiles><rootfile full-path='p.opf' media-type='application/oebps-package+xml'/></rootfiles></container>";
+const opf =
+    \\<package xmlns="http://www.idpf.org/2007/opf" xmlns:opf="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="u">
+    \\<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    \\ <dc:identifier id="u">urn:x</dc:identifier><dc:title>T</dc:title><dc:language>en</dc:language>
+    \\ <dc:creator id="c">A B</dc:creator><meta refines="#c" property="role">aut</meta>
+    \\ <dc:contributor opf:role="ill" opf:file-as="D, C">C D</dc:contributor>
+    \\ <meta property="schema:accessMode">textual</meta>
+    \\</metadata><manifest>
+    \\ <item id="n" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    \\ <item id="a" href="a.xhtml" media-type="application/xhtml+xml" media-overlay="o"/>
+    \\ <item id="o" href="a.smil" media-type="application/smil+xml"/>
+    \\ <item id="r" href="http://example.com/x.mp3" media-type="audio/mpeg"/>
+    \\</manifest><spine><itemref idref="a"/><itemref idref="missing" linear="no"/></spine>
+    \\<guide><reference type="text" title="Start" href="a.xhtml#s"/></guide></package>
+;
+const nav_doc =
+    \\<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+    \\<nav epub:type="toc"><ol><li><a href="a.xhtml#one">One</a><ol><li><a href="gone.xhtml">Gone</a></li></ol></li></ol></nav>
+    \\</body></html>
+;
+
+fn epubFile(nav_bytes: []const u8) ![]u8 {
+    return zip.testArchive(&.{
+        .{ .name = "mimetype", .data = "application/epub+zip" },
+        .{ .name = "META-INF/container.xml", .data = container },
+        .{ .name = "p.opf", .data = opf },
+        .{ .name = "nav.xhtml", .data = nav_bytes },
+        .{ .name = "a.xhtml", .data = "<html xmlns='http://www.w3.org/1999/xhtml'/>" },
+        .{ .name = "a.smil", .data = "<smil/>" },
+    });
+}
+
+test "EPUB" {
+    const file = try epubFile(nav_doc);
+    defer testing.allocator.free(file);
+    var p = try Publication.open(testing.allocator, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(.epub, p.format);
+    try testing.expectEqualStrings("T", p.metadata.titles[0]);
+    try testing.expectEqualStrings("urn:x", p.metadata.identifier);
+    try testing.expectEqualStrings("aut", p.metadata.contributors[0].role);
+    try testing.expectEqualStrings("D, C", p.metadata.contributors[1].file_as);
+    try testing.expect(!p.metadata.contributors[1].creator);
+    try testing.expectEqualStrings("textual", p.metadata.accessibility[0].value);
+    try testing.expect(!p.resources[3].local);
+    try testing.expectEqual(2, p.sections.len);
+    try testing.expectEqual(1, p.sections[0].document.?);
+    try testing.expectEqual(2, p.sections[0].overlay.?);
+    try testing.expect(p.sections[1].document == null and !p.sections[1].linear);
+    try testing.expectEqualStrings("one", p.toc[0].target.?.fragment);
+    try testing.expectEqual(0, p.toc[0].target.?.section.?);
+    try testing.expect(p.toc[0].children[0].target == null);
+    try testing.expectEqualStrings("Start", p.landmarks[0].label);
+    try testing.expectEqualStrings("s", p.landmarks[0].target.?.fragment);
+    try testing.expect(p.problem == null);
+    const bytes = try p.read(testing.allocator, 2, null);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings("<smil/>", bytes);
+    try testing.expectError(error.EntryNotFound, p.read(testing.allocator, 3, null));
+    try testing.expectError(error.EntryNotFound, p.read(testing.allocator, 99, null));
+}
+
+test "a broken table of contents does not fail open" {
+    const file = try epubFile("<html");
+    defer testing.allocator.free(file);
+    var p = try Publication.open(testing.allocator, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(0, p.toc.len);
+    try testing.expect(p.problem.?.code != null);
+    try testing.expectEqual(2, p.sections.len);
+}
+
+fn daisyFile() ![]u8 {
+    return zip.testArchive(&.{
+        .{ .name = "b/ncc.html", .data =
+        \\<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Fallback</title>
+        \\<meta name="dc:title" content="Talking"/><meta name="dc:creator" content="A"/><meta name="ncc:narrator" content="N"/></head><body>
+        \\<h1><a href="1.smil#a">One</a></h1><h2><a href="1.smil#b">One A</a></h2><span class="page-normal"><a href="2.smil#p">1</a></span>
+        \\<h1><a href="2.smil#c">Two</a></h1><h3><a href="gone.smil#d">Deep</a></h3></body></html>
+        },
+        .{ .name = "b/1.smil", .data = "<smil><body><seq><par><text src='Text.html#a'/></par></seq></body></smil>" },
+        .{ .name = "b/2.smil", .data = "<smil><body><seq><par><text src='ncc.html#c'/></par></seq></body></smil>" },
+        .{ .name = "b/text.html", .data = "<html/>" },
+    });
+}
+
+test "DAISY 2.02" {
+    const file = try daisyFile();
+    defer testing.allocator.free(file);
+    var p = try Publication.open(testing.allocator, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(.daisy_2_02, p.format);
+    try testing.expectEqualStrings("Talking", p.metadata.titles[0]);
+    try testing.expectEqualStrings("nrt", p.metadata.contributors[1].role);
+    try testing.expectEqual(2, p.sections.len);
+    try testing.expectEqualStrings("b/text.html", p.resources[p.sections[0].document.?].path);
+    try testing.expect(p.sections[1].document == null);
+    try testing.expectEqual(2, p.toc.len);
+    try testing.expectEqualStrings("One A", p.toc[0].children[0].label);
+    try testing.expect(p.toc[1].children[0].target == null);
+    try testing.expectEqual(1, p.page_list[0].target.?.section.?);
+}
+
+test "other input" {
+    var d: Diagnostic = .{};
+    const file = try zip.testArchive(&.{.{ .name = "x", .data = "x" }});
+    defer testing.allocator.free(file);
+    try testing.expectError(error.Unsupported, Publication.open(testing.allocator, file, .{}, &d));
+    try testing.expectEqual(.format_unsupported, d.code.?);
+    try testing.expectError(error.Unsupported, Publication.open(testing.allocator, "text", .{}, &d));
+    try testing.expectError(error.InvalidArchive, Publication.open(testing.allocator, "PK\x03\x04", .{}, &d));
+}
+
+fn openAndClose(gpa: std.mem.Allocator, file: []const u8) !void {
+    var p = try Publication.open(gpa, file, .{}, null);
+    p.deinit();
+}
+
+test "every allocation failure is clean" {
+    const epub = try epubFile(nav_doc);
+    defer testing.allocator.free(epub);
+    try testing.checkAllAllocationFailures(testing.allocator, openAndClose, .{epub});
+    const talking = try daisyFile();
+    defer testing.allocator.free(talking);
+    try testing.checkAllAllocationFailures(testing.allocator, openAndClose, .{talking});
+}

@@ -47,3 +47,7 @@ not parsed yet.
 Known gap: file names are matched byte for byte. EPUBCheck's tests expect a precomposed and a decomposed spelling of the same name to match (Unicode normalization), which is not implemented.
 
 Project Gutenberg MOBI and KF8 (partial download, 2026-12-06): 138 MOBI and 138 KF8 files open, decompress (all PalmDOC) and convert to XHTML that parses. For KF8 that says little: its skeleton and fragments are not reassembled, and every file needed attribute repairs. None uses HUFF/CDIC.
+
+Common publication model (2026-12-06): `Publication.open` opened 268 private,
+723 Gutenberg, 45 IDPF, 209 W3C and 9 DAISY-corpus publications. MOBI and AZW3
+have no table of contents yet. Every MOBI landmark found its anchor.

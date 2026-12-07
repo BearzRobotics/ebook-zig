@@ -9,6 +9,47 @@ const std = @import("std");
 const ebook = @import("ebook");
 const xml = @import("xml");
 
+/// The common model, whatever the format.
+fn surveyPublication(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, w: *std.Io.Writer) !void {
+    var diag: ebook.Diagnostic = .{};
+    var p = ebook.Publication.open(gpa, bytes, limits, &diag) catch |err| {
+        return w.print("pub:{t} ", .{err});
+    };
+    defer p.deinit();
+    try w.writeAll("pub:opens ");
+    if (p.problem) |d| try w.print("pub:problem:{s} ", .{if (d.code) |c| c.id() else "none"});
+    if (p.metadata.titles.len == 0) try w.writeAll("pub:no-title ");
+    if (p.metadata.contributors.len == 0) try w.writeAll("pub:no-contributor ");
+    if (p.sections.len == 0) try w.writeAll("pub:no-sections ");
+    for (p.sections) |s| if (s.document == null and s.overlay == null) {
+        try w.writeAll("pub:empty-section ");
+        break;
+    };
+    try w.writeAll(if (p.toc.len == 0) "pub:no-toc " else "pub:toc ");
+    if (p.page_list.len != 0) try w.writeAll("pub:page-list ");
+    if (p.landmarks.len != 0) try w.writeAll("pub:landmarks ");
+    if (hasDeadEnd(p.toc)) try w.writeAll("pub:toc-entry-without-target ");
+
+    // Every MOBI landmark should find its anchor in the converted text.
+    if (p.format == .mobi or p.format == .azw3) {
+        const text = p.read(gpa, 0, null) catch return w.writeAll("pub:text-unreadable ");
+        defer gpa.free(text);
+        for (p.landmarks) |l| {
+            var needle: [48]u8 = undefined;
+            const id = try std.fmt.bufPrint(&needle, "id=\"{s}\"", .{l.target.?.fragment});
+            if (std.mem.indexOf(u8, text, id) == null) return w.writeAll("pub:landmark-without-anchor ");
+        }
+    }
+}
+
+fn hasDeadEnd(nodes: []const ebook.publication.Node) bool {
+    for (nodes) |n| {
+        if (n.target == null and n.children.len == 0) return true;
+        if (hasDeadEnd(n.children)) return true;
+    }
+    return false;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const io = init.io;
@@ -53,6 +94,7 @@ pub fn main(init: std.process.Init) !u8 {
             a.deinit();
         } else |err| try w.print("zip-error:{t} code:{s} ", .{ err, if (diag.code) |c| c.id() else "none" });
     }
+    surveyPublication(gpa, bytes, limits, w) catch |err| try w.print("survey-error:{t} ", .{err});
     if (format == .epub) survey(gpa, bytes, limits, w) catch |err| try w.print("survey-error:{t}", .{err});
     if (format == .daisy_2_02) surveyDaisy(gpa, bytes, limits, w) catch |err| try w.print("survey-error:{t}", .{err});
     if (format == .mobi or format == .azw3) surveyMobi(gpa, bytes, limits, w) catch |err| try w.print("survey-error:{t}", .{err});

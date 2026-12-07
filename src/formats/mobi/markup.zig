@@ -209,7 +209,8 @@ pub fn convert(gpa: mem.Allocator, text: []const u8, charset: Charset, limits: L
         var lx: Lexer = .{ .text = text };
         defer lx.attrs.deinit(gpa);
         while (try lx.next(gpa)) |tok| switch (tok) {
-            .start => |s| if (std.ascii.eqlIgnoreCase(s.name, "a")) {
+            // Guide references need anchors too.
+            .start => |s| if (std.ascii.eqlIgnoreCase(s.name, "a") or std.ascii.eqlIgnoreCase(s.name, "reference")) {
                 for (lx.attrs.items) |at| if (std.ascii.eqlIgnoreCase(at.name, "filepos")) {
                     if (parseNumber(at.value)) |n| try targets.append(a, n);
                 };
@@ -601,7 +602,7 @@ const cp1252_high = [32]u16{
 
 /// windows-1252 byte to code point (WHATWG table; the five unassigned bytes
 /// map to the C1 control of the same value).
-fn cp1252(b: u8) u21 {
+pub fn cp1252(b: u8) u21 {
     return if (b >= 0x80 and b < 0xA0) cp1252_high[b - 0x80] else b;
 }
 
@@ -636,6 +637,12 @@ test "elements are balanced and repairs counted" {
     try testing.expectEqual(@as(u32, 2), x.stats.auto_closed); // `<i>` by `</b>`, `<p>` at the end
 }
 
+test "a guide target gets an anchor without any link to it" {
+    var x = try convertTest("<head><guide><reference type=text filepos=70></guide></head><p>0123456789012345678901234567890123456789</p>", .utf8);
+    defer x.deinit();
+    try testing.expect(mem.indexOf(u8, body(&x), "<a id=\"filepos-70\"/>") != null);
+}
+
 test "filepos links and anchors" {
     // Real books pad the offset to seven digits, so the text length is known.
     const prefix = "<a filepos=0000048>go</a> and <b>bold</b>";
@@ -665,7 +672,7 @@ test "a filepos inside text splits the text; past the end goes to the end" {
 test "head and guide, html and body, comments" {
     var x = try convertTest("<html><head><title>T</title><guide><reference type=toc title=\"Contents\" filepos=0000100 /><reference type=start></guide></head><body><!-- c --><p>x</p></body></html>", .utf8);
     defer x.deinit();
-    try testing.expectEqualStrings("<p>x</p>", body(&x));
+    try testing.expectEqualStrings("<a id=\"filepos-100\"/><p>x</p>", body(&x));
     try testing.expectEqual(@as(usize, 2), x.guide.len);
     try testing.expectEqualStrings("toc", x.guide[0].type);
     try testing.expectEqualStrings("Contents", x.guide[0].title);

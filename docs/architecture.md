@@ -20,6 +20,7 @@ Only what exists is described here; the plan is in `ai/SPEC.md`.
 | File | Role |
 |---|---|
 | `src/root.zig` | Public surface; re-exports. |
+| `src/publication.zig` | `Publication`: one view of any supported format (decision 0004), built on the format modules. |
 | `src/limits.zig` | `Limits`: every resource bound, with defaults. |
 | `src/diagnostics.zig` | `Error`, `Code` (stable ids `EBZ-...`), `Category` (SPEC §7), `Diagnostic` (fixed size, no allocation). |
 | `src/zip.zig` | Read-only ZIP over an in-memory file. Rejects unsafe names on read, duplicate names on open. |

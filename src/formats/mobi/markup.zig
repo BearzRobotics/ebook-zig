@@ -199,12 +199,19 @@ fn isSpace(c: u8) bool {
 
 /// Converts `text` (the decompressed MOBI text) to XHTML.
 pub fn convert(gpa: mem.Allocator, text: []const u8, charset: Charset, limits: Limits, diag: ?*Diagnostic) Error!Xhtml {
+    return convertAnchored(gpa, text, charset, limits, &.{}, diag);
+}
+
+/// `convert`, also putting a `filepos-N` anchor at each of `anchors`, for
+/// places that something outside the text (the table of contents) refers to.
+pub fn convertAnchored(gpa: mem.Allocator, text: []const u8, charset: Charset, limits: Limits, anchors: []const u32, diag: ?*Diagnostic) Error!Xhtml {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
 
     // Pass 1: where do `filepos` links point?
     var targets: std.ArrayList(u32) = .empty;
+    try targets.appendSlice(a, anchors);
     {
         var lx: Lexer = .{ .text = text };
         defer lx.attrs.deinit(gpa);
@@ -602,6 +609,30 @@ const cp1252_high = [32]u16{
 
 /// windows-1252 byte to code point (WHATWG table; the five unassigned bytes
 /// map to the C1 control of the same value).
+/// The media type of a picture record, or null if it is not a picture.
+pub fn imageType(data: []const u8) ?[]const u8 {
+    if (mem.startsWith(u8, data, "\xff\xd8\xff")) return "image/jpeg";
+    if (mem.startsWith(u8, data, "\x89PNG\r\n\x1a\n")) return "image/png";
+    if (mem.startsWith(u8, data, "GIF87a") or mem.startsWith(u8, data, "GIF89a")) return "image/gif";
+    if (mem.startsWith(u8, data, "BM")) return "image/bmp";
+    return null;
+}
+
+/// A short string from a header or index, as valid UTF-8.
+pub fn decodeString(a: mem.Allocator, bytes: []const u8, is_cp1252: bool) mem.Allocator.Error![]const u8 {
+    if (is_cp1252) {
+        var out: std.ArrayList(u8) = .empty;
+        for (bytes) |byte| {
+            var utf8: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(cp1252(byte), &utf8) catch unreachable;
+            try out.appendSlice(a, utf8[0..n]);
+        }
+        return out.items;
+    }
+    if (std.unicode.utf8ValidateSlice(bytes)) return a.dupe(u8, bytes);
+    return std.fmt.allocPrint(a, "{f}", .{std.unicode.fmtUtf8(bytes)});
+}
+
 pub fn cp1252(b: u8) u21 {
     return if (b >= 0x80 and b < 0xA0) cp1252_high[b - 0x80] else b;
 }

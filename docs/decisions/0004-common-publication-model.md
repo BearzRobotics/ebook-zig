@@ -91,3 +91,6 @@ playback.
 - A contributor has a `creator` flag, since many books give no role code.
 - DAISY reading order is taken from the NCC; `master.smil` is not read.
 - The converted text is not cached; each `read` converts again.
+- AZW3 (2026-12-07): KF8 is reassembled at `open`, because the reading order
+  and the targets of its contents are only known then. If that fails the book
+  is read as one MOBI document and `problem` says why.

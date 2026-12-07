@@ -181,6 +181,7 @@ const Builder = struct {
             .daisy => |d| d.archive.limits,
             .daisy3 => |d| d.archive.limits,
             .mobi => |m| m.limits,
+            .kf8 => |k| k.mobi.limits,
         };
         var doc = try smil.parse(b.gpa, bytes, path, limits, diag);
         defer doc.deinit();

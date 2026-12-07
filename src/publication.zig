@@ -23,6 +23,7 @@ const daisy3 = @import("formats/daisy/daisy3.zig");
 const smil = @import("smil.zig");
 const Mobi = @import("formats/mobi/mobi.zig").Mobi;
 const markup = @import("formats/mobi/markup.zig");
+const kf8 = @import("formats/mobi/kf8.zig");
 
 pub const Format = detect.Format;
 
@@ -31,6 +32,18 @@ pub const Source = union(enum) {
     daisy: daisy.Book,
     daisy3: daisy3.Book,
     mobi: Mobi,
+    /// An AZW3 book whose structure could be read.
+    kf8: Kf8,
+};
+
+pub const Kf8 = struct {
+    mobi: Mobi,
+    book: kf8.Book,
+
+    pub fn deinit(k: *Kf8) void {
+        k.book.deinit();
+        k.mobi.deinit();
+    }
 };
 
 pub const Contributor = struct {
@@ -159,6 +172,22 @@ pub const Publication = struct {
     /// Takes ownership of `opened`.
     fn build(gpa: mem.Allocator, format: Format, opened: Source) Error!Publication {
         var source = opened;
+        // Why an AZW3 book is being read as plain MOBI.
+        var unassembled: ?Diagnostic = null;
+        if (source == .mobi and format == .azw3) {
+            var diag: Diagnostic = .{};
+            if (kf8.read(gpa, &source.mobi, &diag)) |book| {
+                // Copied out first: the assignment overwrites it.
+                const mobi = source.mobi;
+                source = .{ .kf8 = .{ .mobi = mobi, .book = book } };
+            } else |err| switch (err) {
+                error.OutOfMemory => {
+                    source.mobi.deinit();
+                    return error.OutOfMemory;
+                },
+                else => unassembled = diag,
+            }
+        }
         errdefer deinitSource(&source);
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
@@ -174,7 +203,7 @@ pub const Publication = struct {
             .toc = &.{},
             .page_list = &.{},
             .landmarks = &.{},
-            .problem = null,
+            .problem = unassembled,
         };
         var b: Builder = .{ .a = arena.allocator(), .gpa = gpa, .p = &p };
         switch (source) {
@@ -182,6 +211,7 @@ pub const Publication = struct {
             .daisy => |*d| try b.daisyBook(d),
             .daisy3 => |*d| try b.daisy3Book(d),
             .mobi => |*m| try b.mobi(m),
+            .kf8 => |*k| try b.kf8Book(k),
         }
         p.arena = arena;
         p.source = source;
@@ -206,6 +236,17 @@ pub const Publication = struct {
             .epub => |*e| return e.readItem(gpa, &e.package.items[index], diag),
             .daisy => |*d| return d.readResource(gpa, p.resources[index].path, diag),
             .daisy3 => |*d| return d.readItem(gpa, &d.package.items[index], diag),
+            .kf8 => |*k| {
+                // Resources are the parts, the other flows, then the embeds.
+                const book = &k.book;
+                var i: usize = index;
+                if (i < book.parts.len) return gpa.dupe(u8, book.parts[i].bytes);
+                i -= book.parts.len;
+                if (i < book.flows.len) return gpa.dupe(u8, book.flows[i].bytes);
+                const record = k.mobi.image(book.embeds[i - book.flows.len].number).?;
+                if (mem.startsWith(u8, record, "FONT")) return kf8.font(gpa, record, k.mobi.limits, diag);
+                return gpa.dupe(u8, record);
+            },
             .mobi => |*m| {
                 if (index == 0) {
                     var x = try m.xhtml(gpa, diag);
@@ -620,6 +661,92 @@ const Builder = struct {
 
     // ------------------------------------------------------ MOBI, AZW3
 
+    /// An entry of a flat table of contents that names its parent.
+    const Flat = struct { node: Node, parent: ?u32 };
+
+    /// Deeper entries are moved to the top, which bounds the recursion.
+    const max_toc_depth = 32;
+
+    /// Builds the tree. Entries are not always stored in reading order of
+    /// parents and children, but a parent always precedes its children.
+    fn tree(b: *Builder, flat: []const Flat) OOM![]const Node {
+        const depth = try b.a.alloc(u32, flat.len);
+        const children = try b.a.alloc(std.ArrayList(u32), flat.len);
+        var roots: std.ArrayList(u32) = .empty;
+        for (flat, depth, children, 0..) |f, *d, *c, i| {
+            c.* = .empty;
+            const parent: ?u32 = if (f.parent) |p| (if (p < i and depth[p] < max_toc_depth) p else null) else null;
+            d.* = if (parent) |p| depth[p] + 1 else 0;
+            if (parent) |p| try children[p].append(b.a, @intCast(i)) else try roots.append(b.a, @intCast(i));
+        }
+        return b.subtree(flat, children, roots.items);
+    }
+
+    fn subtree(b: *Builder, flat: []const Flat, children: []const std.ArrayList(u32), of: []const u32) OOM![]const Node {
+        const out = try b.a.alloc(Node, of.len);
+        for (of, out) |i, *node| {
+            node.* = flat[i].node;
+            node.children = try b.subtree(flat, children, children[i].items);
+        }
+        return out;
+    }
+
+    fn kf8Book(b: *Builder, k: *Kf8) OOM!void {
+        try b.mobiMetadata(&k.mobi);
+        const book = &k.book;
+        var resources: std.ArrayList(Resource) = .empty;
+        for ([_][]const kf8.File{ book.parts, book.flows }) |files| {
+            for (files) |f| try resources.append(b.a, .{ .path = try b.dupe(f.name), .media_type = f.media_type });
+        }
+        for (book.embeds) |e| try resources.append(b.a, .{ .path = try b.dupe(e.name), .media_type = e.media_type });
+        try b.setResources(resources.items);
+
+        const sections = try b.a.alloc(Section, book.parts.len);
+        for (sections, 0..) |*s, i| {
+            s.* = .{ .document = @intCast(i), .overlay = null };
+            b.show(s.document, i);
+        }
+        b.p.sections = sections;
+
+        b.p.toc = try b.tree(try b.kf8Entries(book.toc));
+        b.p.landmarks = try b.tree(try b.kf8Entries(book.landmarks));
+        if (book.index_damaged) {
+            var diag: Diagnostic = .{};
+            Diagnostic.report(&diag, .mobi_index_invalid, "", null);
+            b.note(diag);
+        }
+    }
+
+    fn kf8Entries(b: *Builder, entries: []const kf8.Entry) OOM![]const Flat {
+        const out = try b.a.alloc(Flat, entries.len);
+        for (entries, out) |e, *f| {
+            // Parts are the first resources and sections.
+            const to: ?Target = if (e.place) |at| .{ .resource = at.part, .fragment = try b.dupe(at.fragment), .section = at.part } else null;
+            f.* = .{ .node = .{ .label = try b.dupe(e.label), .target = to }, .parent = e.parent };
+        }
+        return out;
+    }
+
+    fn mobiContents(b: *Builder, m: *const Mobi) OOM!void {
+        var diag: Diagnostic = .{};
+        const found = m.contents(b.gpa, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return b.note(diag),
+        };
+        var ncx = found orelse return;
+        defer ncx.deinit();
+        const flat = try b.a.alloc(Flat, ncx.entries.len);
+        for (ncx.entries, flat) |e, *f| {
+            var to: ?Target = null;
+            if (e.get(1, 0)) |position| {
+                to = .{ .resource = 0, .fragment = try std.fmt.allocPrint(b.a, "filepos-{d}", .{position}), .section = 0 };
+            }
+            const label = ncx.string(e.get(3, 0) orelse std.math.maxInt(u32)) orelse "";
+            f.* = .{ .node = .{ .label = try b.decode(m, label), .target = to }, .parent = e.get(21, 0) };
+        }
+        b.p.toc = try b.tree(flat);
+    }
+
     fn mobi(b: *Builder, m: *Mobi) Error!void {
         try b.mobiMetadata(m);
 
@@ -629,7 +756,7 @@ const Builder = struct {
             const count: u32 = @intCast(m.db.recordCount() - m.first_image_record);
             for (1..count + 1) |number| {
                 // Other kinds of record follow the pictures.
-                const media_type = imageType(m.image(@intCast(number)) orelse continue) orelse continue;
+                const media_type = markup.imageType(m.image(@intCast(number)) orelse continue) orelse continue;
                 try resources.append(b.a, .{ .path = try std.fmt.allocPrint(b.a, mobi_image_dir ++ "{d}", .{number}), .media_type = media_type });
             }
         }
@@ -638,6 +765,8 @@ const Builder = struct {
         sections[0] = .{ .document = 0, .overlay = null };
         b.p.sections = sections;
         b.show(0, 0);
+        // KF8 positions mean something else; only a MOBI index applies here.
+        if (m.version < 8) try b.mobiContents(m);
 
         var diag: Diagnostic = .{};
         var head = m.head(b.gpa, &diag) catch |err| switch (err) {
@@ -690,27 +819,9 @@ const Builder = struct {
 
     /// A header string in the book's encoding, as valid UTF-8.
     fn decode(b: *Builder, m: *const Mobi, bytes: []const u8) OOM![]const u8 {
-        if (m.encoding == .cp1252) {
-            var out: std.ArrayList(u8) = .empty;
-            for (bytes) |byte| {
-                var utf8: [4]u8 = undefined;
-                const n = std.unicode.utf8Encode(markup.cp1252(byte), &utf8) catch unreachable;
-                try out.appendSlice(b.a, utf8[0..n]);
-            }
-            return out.items;
-        }
-        if (std.unicode.utf8ValidateSlice(bytes)) return b.dupe(bytes);
-        return std.fmt.allocPrint(b.a, "{f}", .{std.unicode.fmtUtf8(bytes)});
+        return markup.decodeString(b.a, bytes, m.encoding == .cp1252);
     }
 };
-
-fn imageType(data: []const u8) ?[]const u8 {
-    if (mem.startsWith(u8, data, "\xff\xd8\xff")) return "image/jpeg";
-    if (mem.startsWith(u8, data, "\x89PNG\r\n\x1a\n")) return "image/png";
-    if (mem.startsWith(u8, data, "GIF87a") or mem.startsWith(u8, data, "GIF89a")) return "image/gif";
-    if (mem.startsWith(u8, data, "BM")) return "image/bmp";
-    return null;
-}
 
 /// DAISY has no manifest, so the type follows the file name.
 fn mediaType(path: []const u8) []const u8 {

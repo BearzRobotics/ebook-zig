@@ -25,6 +25,8 @@ pub const epub = struct {
     pub const Epub = @import("formats/epub/epub.zig").Epub;
 };
 pub const mobi = struct {
+    pub const index = @import("formats/mobi/index.zig");
+    pub const kf8 = @import("formats/mobi/kf8.zig");
     pub const palmdb = @import("formats/mobi/palmdb.zig");
     pub const markup = @import("formats/mobi/markup.zig");
     pub const huffcdic = @import("formats/mobi/huffcdic.zig");
@@ -63,6 +65,8 @@ test {
     _ = epub.obfuscation;
     _ = epub.content;
     _ = publication;
+    _ = mobi.index;
+    _ = mobi.kf8;
     _ = playback;
     _ = daisy.daisy3;
     _ = @import("publication_test.zig");

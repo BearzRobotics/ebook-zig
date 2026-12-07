@@ -33,16 +33,7 @@ fn surveyPublication(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Li
     try surveyOverlays(gpa, &p, limits, w);
     try surveyTimeline(gpa, &p, w);
 
-    // Every MOBI landmark should find its anchor in the converted text.
-    if (p.format == .mobi or p.format == .azw3) {
-        const text = p.read(gpa, 0, null) catch return w.writeAll("pub:text-unreadable ");
-        defer gpa.free(text);
-        for (p.landmarks) |l| {
-            var needle: [48]u8 = undefined;
-            const id = try std.fmt.bufPrint(&needle, "id=\"{s}\"", .{l.target.?.fragment});
-            if (std.mem.indexOf(u8, text, id) == null) return w.writeAll("pub:landmark-without-anchor ");
-        }
-    }
+    if (p.format == .mobi or p.format == .azw3) try surveyKindle(gpa, &p, limits, w);
 }
 
 /// Parses every SMIL file of the reading order and checks that the audio and
@@ -122,6 +113,67 @@ fn surveyTimeline(gpa: std.mem.Allocator, p: *ebook.Publication, w: *std.Io.Writ
     const off = @max(declared, t.duration_us) - @min(declared, t.duration_us);
     // Books round their totals; allow 1% or 2 seconds.
     try w.writeAll(if (off <= @max(2_000_000, declared / 100)) "duration:matches " else "duration:differs ");
+}
+
+/// For MOBI and AZW3: every document parses, every internal reference and
+/// navigation target exists, and fonts decode.
+fn surveyKindle(gpa: std.mem.Allocator, p: *ebook.Publication, limits: ebook.Limits, w: *std.Io.Writer) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var paths: std.StringHashMapUnmanaged(u32) = .empty;
+    for (p.resources, 0..) |r, i| try paths.put(a, r.path, @intCast(i));
+
+    const documents = try a.alloc(?[]const u8, p.resources.len);
+    @memset(documents, null);
+    var bad_xml = false;
+    var bad_reference = false;
+    var kindle_left = false;
+    for (p.resources, 0..) |r, i| {
+        const is_document = std.mem.eql(u8, r.media_type, "application/xhtml+xml");
+        const is_font = std.mem.eql(u8, r.media_type, "font/sfnt");
+        const is_css = std.mem.eql(u8, r.media_type, "text/css");
+        if (!is_document and !is_font and !is_css) continue;
+        const bytes = p.read(a, @intCast(i), null) catch {
+            try w.writeAll(if (is_font) "kindle:font-failed " else "kindle:unreadable ");
+            continue;
+        };
+        if (is_font) {
+            const known = std.mem.startsWith(u8, bytes, "OTTO") or std.mem.startsWith(u8, bytes, "\x00\x01\x00\x00") or std.mem.startsWith(u8, bytes, "wOF");
+            try w.writeAll(if (known) "kindle:font-ok " else "kindle:font-unknown ");
+            continue;
+        }
+        if (std.mem.indexOf(u8, bytes, "kindle:pos") != null or std.mem.indexOf(u8, bytes, "kindle:flow") != null or std.mem.indexOf(u8, bytes, "kindle:embed") != null) kindle_left = true;
+        if (!is_document) continue;
+        documents[i] = bytes;
+        var doc = ebook.epub.content.parse(gpa, bytes, r.path, limits, null) catch {
+            bad_xml = true;
+            continue;
+        };
+        defer doc.deinit();
+        for (doc.references) |ref| {
+            if (ref.location == .archive and !paths.contains(ref.location.archive)) bad_reference = true;
+        }
+    }
+    try w.writeAll(if (bad_xml) "kindle:some-document-bad " else "kindle:documents-parse ");
+    if (bad_reference) try w.writeAll("kindle:reference-missing ");
+    if (kindle_left) try w.writeAll("kindle:link-not-rewritten ");
+    for ([_][]const ebook.publication.Node{ p.toc, p.landmarks }, [_][]const u8{ "toc", "landmark" }) |nodes, name| {
+        if (!anchorsExist(nodes, documents)) try w.print("kindle:{s}-anchor-missing ", .{name});
+    }
+}
+
+fn anchorsExist(nodes: []const ebook.publication.Node, documents: []const ?[]const u8) bool {
+    for (nodes) |n| {
+        if (n.target) |t| if (t.fragment.len != 0) {
+            const doc = documents[t.resource] orelse return false;
+            var needle: [128]u8 = undefined;
+            const id = std.fmt.bufPrint(&needle, "id=\"{s}\"", .{t.fragment}) catch return false;
+            if (std.mem.indexOf(u8, doc, id) == null) return false;
+        };
+        if (!anchorsExist(n.children, documents)) return false;
+    }
+    return true;
 }
 
 fn hasDeadEnd(nodes: []const ebook.publication.Node) bool {

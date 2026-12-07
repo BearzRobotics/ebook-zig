@@ -30,6 +30,7 @@ const Limits = @import("../../limits.zig").Limits;
 const palmdb = @import("palmdb.zig");
 const markup = @import("markup.zig");
 const huffcdic = @import("huffcdic.zig");
+const index = @import("index.zig");
 
 pub const Compression = enum(u16) {
     none = 1,
@@ -95,6 +96,13 @@ pub const Mobi = struct {
     huff_count: u32,
     /// 0 when the header is too short to have the field.
     extra_flags: u32,
+    /// First record of each index, when the book has it. All but the table of
+    /// contents are KF8's.
+    ncx_index: ?u32,
+    fdst_index: ?u32,
+    skeleton_index: ?u32,
+    fragment_index: ?u32,
+    guide_index: ?u32,
     /// Title from the header's full-name field; borrows from the file.
     full_name: []const u8,
     exth: []ExthRecord,
@@ -136,6 +144,12 @@ pub const Mobi = struct {
             .huff_first = field(hdr, 96),
             .huff_count = field(hdr, 100),
             .extra_flags = field(hdr, 224),
+            .ncx_index = recordIndex(hdr, 228),
+            // Before KF8 these places hold other things.
+            .fdst_index = if (field(hdr, 20) == 8) recordIndex(hdr, 176) else null,
+            .skeleton_index = if (field(hdr, 20) == 8) recordIndex(hdr, 236) else null,
+            .fragment_index = if (field(hdr, 20) == 8) recordIndex(hdr, 232) else null,
+            .guide_index = if (field(hdr, 20) == 8) recordIndex(hdr, 244) else null,
             .full_name = full_name,
             .exth = exth,
         };
@@ -248,7 +262,29 @@ pub const Mobi = struct {
         const set = try m.charset(diag);
         const t = try m.text(gpa, diag);
         defer gpa.free(t);
-        return markup.convert(gpa, t, set, m.limits, diag);
+        // The table of contents points into the text by position. A damaged
+        // one is for `contents` to report; the book still converts.
+        var anchors: std.ArrayList(u32) = .empty;
+        defer anchors.deinit(gpa);
+        if (m.contents(gpa, null)) |found| {
+            if (found) |opened| {
+                var ncx = opened;
+                defer ncx.deinit();
+                for (ncx.entries) |e| if (e.get(1, 0)) |position| try anchors.append(gpa, position);
+            }
+        } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        return markup.convertAnchored(gpa, t, set, m.limits, anchors.items, diag);
+    }
+
+    /// The table of contents index (`NCX`), or null if there is none. Tag 1 of
+    /// an entry is its position in the text, tag 3 its label, tag 21 its
+    /// parent.
+    pub fn contents(m: *const Mobi, gpa: mem.Allocator, diag: ?*Diagnostic) Error!?index.Index {
+        const first = m.ncx_index orelse return null;
+        return index.read(gpa, &m.db, first) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Corrupt, error.TooManyEntries => fail(diag, .mobi_index_invalid, null, error.CorruptEntry),
+        };
     }
 
     /// The picture a `recindex` in the markup (1-based) refers to, or null if
@@ -280,6 +316,11 @@ fn be32(b: []const u8) u32 {
 fn field(hdr: []const u8, offset: usize) u32 {
     if (offset + 4 > hdr.len) return 0;
     return be32(hdr[offset..]);
+}
+
+fn recordIndex(hdr: []const u8, offset: usize) ?u32 {
+    const v = field(hdr, offset);
+    return if (v == 0 or v == 0xffff_ffff) null else v;
 }
 
 fn fullName(r0: []const u8, hdr: []const u8) []const u8 {

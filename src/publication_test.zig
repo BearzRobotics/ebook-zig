@@ -6,6 +6,7 @@ const Diagnostic = @import("diagnostics.zig").Diagnostic;
 const Publication = @import("publication.zig").Publication;
 const zip = @import("zip.zig");
 const daisy3 = @import("formats/daisy/daisy3.zig");
+const kf8 = @import("formats/mobi/kf8.zig");
 
 const container = "<container xmlns='urn:oasis:names:tc:opendocument:xmlns:container'><rootfiles><rootfile full-path='p.opf' media-type='application/oebps-package+xml'/></rootfiles></container>";
 const opf =
@@ -150,6 +151,25 @@ test "an unzipped book, ignoring links out of it" {
     try tmp.dir.writeFile(io, .{ .sub_path = "d/a.mp3", .data = "ID3ID3" });
     try testing.expectError(error.CorruptEntry, p.read(testing.allocator, 3, null));
     try testing.expectError(error.LimitExceeded, Publication.openDirectory(testing.allocator, io, tmp.dir, .{ .max_archive_entries = 2 }, null));
+}
+
+test "AZW3" {
+    const file = try kf8.testBook(testing.allocator);
+    defer testing.allocator.free(file);
+    var p = try Publication.open(testing.allocator, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(.azw3, p.format);
+    try testing.expect(p.problem == null);
+    try testing.expectEqual(1, p.sections.len);
+    try testing.expectEqualStrings("Chapter", p.toc[0].label);
+    try testing.expectEqualStrings("aid-1", p.toc[0].target.?.fragment);
+    const wanted = [_][]const u8{ "part0000.xhtml", "flow0001.css", "images/1", "fonts/2" };
+    for (wanted, p.resources, 0..) |name, r, i| {
+        try testing.expectEqualStrings(name, r.path);
+        const bytes = try p.read(testing.allocator, @intCast(i), null);
+        testing.allocator.free(bytes);
+    }
+    try testing.checkAllAllocationFailures(testing.allocator, openAndClose, .{file});
 }
 
 test "other input" {

@@ -31,10 +31,11 @@ current version and have no DAISY 4 specification, so it is not a target.
 Left: more DAISY 3 samples (we have one), the DAISY 3 resource file and
 bookmarks.
 
-## 5. MOBI and AZW3 (L)
+## 5. MOBI and AZW3 (done 2026-12-07)
 
-INDX/NCX navigation, then KF8 skeleton and fragment reassembly, embedded fonts
-and styles. No published specification, so expect to verify against real files.
+INDX tables of contents, KF8 reassembly, styles and fonts. Left: the KF8 half
+of combined MOBI+KF8 files (their MOBI half is read), and real samples with
+embedded fonts or HUFF/CDIC compression, both unverified.
 
 ## 6. Validation and diagnostics (L)
 

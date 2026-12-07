@@ -42,25 +42,7 @@ pub const Epub = struct {
             Diagnostic.report(diag, .epub_no_package, ocf.container_path, null);
             return error.EntryNotFound;
         };
-        // `full-path` is a relative reference like any other, so it may be
-        // percent-encoded; resolve it the same way as manifest hrefs.
-        var scratch = std.heap.ArenaAllocator.init(gpa);
-        defer scratch.deinit();
-        const path = switch (try package.resolveHref(scratch.allocator(), "", rootfile.full_path)) {
-            .archive => |p| p,
-            .remote, .invalid => {
-                Diagnostic.report(diag, .epub_no_package, rootfile.full_path, null);
-                return error.EntryNotFound;
-            },
-        };
-        const entry = archive.find(path) orelse {
-            Diagnostic.report(diag, .epub_no_package, path, null);
-            return error.EntryNotFound;
-        };
-        const opf_bytes = try archive.read(gpa, entry, diag);
-        defer gpa.free(opf_bytes);
-
-        var pkg = try package.Package.parse(gpa, opf_bytes, path, limits, diag);
+        var pkg = try loadPackage(gpa, &archive, rootfile.full_path, limits, diag);
         errdefer pkg.deinit();
 
         // A resource's protection must be known before its bytes are handed
@@ -72,6 +54,18 @@ pub const Epub = struct {
             enc = try encryption.parse(gpa, entry_bytes, limits, diag);
         }
         return .{ .gpa = gpa, .archive = archive, .container = container, .package = pkg, .encryption = enc };
+    }
+
+    /// Reads the package document of another rendition, named by an index
+    /// into `container.rootfiles`; the caller frees it with `deinit`. Items
+    /// can be read with `readItem`, but font obfuscation is always keyed from
+    /// the default rendition.
+    pub fn readRendition(e: *Epub, gpa: mem.Allocator, index: usize, diag: ?*Diagnostic) Error!package.Package {
+        if (index >= e.container.rootfiles.len) {
+            Diagnostic.report(diag, .epub_no_package, ocf.container_path, null);
+            return error.EntryNotFound;
+        }
+        return loadPackage(gpa, &e.archive, e.container.rootfiles[index].full_path, e.archive.limits, diag);
     }
 
     pub fn deinit(e: *Epub) void {
@@ -106,9 +100,9 @@ pub const Epub = struct {
     }
 
     /// Reads and parses an XHTML or SVG manifest item. Any other media type
-    /// is `error.Unsupported`; follow the item's `fallback` for those.
+    /// is `error.Unsupported`; `package.contentDocument` finds the fallback.
     pub fn readContent(e: *Epub, gpa: mem.Allocator, item: *const package.Item, diag: ?*Diagnostic) Error!content.Content {
-        if (!mem.eql(u8, item.media_type, "application/xhtml+xml") and !mem.eql(u8, item.media_type, "image/svg+xml")) {
+        if (!package.isContentDocument(item.media_type)) {
             Diagnostic.report(diag, .epub_not_content_document, item.href, null);
             return error.Unsupported;
         }
@@ -150,6 +144,27 @@ pub const Epub = struct {
         return bytes;
     }
 };
+
+fn loadPackage(gpa: mem.Allocator, archive: *zip.Archive, full_path: []const u8, limits: Limits, diag: ?*Diagnostic) Error!package.Package {
+    // `full-path` is a relative reference like any other, so it may be
+    // percent-encoded; resolve it the same way as manifest hrefs.
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const path = switch (try package.resolveHref(scratch.allocator(), "", full_path)) {
+        .archive => |p| p,
+        .remote, .invalid => {
+            Diagnostic.report(diag, .epub_no_package, full_path, null);
+            return error.EntryNotFound;
+        },
+    };
+    const entry = archive.find(path) orelse {
+        Diagnostic.report(diag, .epub_no_package, path, null);
+        return error.EntryNotFound;
+    };
+    const bytes = try archive.read(gpa, entry, diag);
+    defer gpa.free(bytes);
+    return package.Package.parse(gpa, bytes, path, limits, diag);
+}
 
 const testing = std.testing;
 
@@ -287,6 +302,23 @@ test "obfuscated fonts are restored, with both schemes" {
         defer testing.allocator.free(font);
         try testing.expectEqualSlices(u8, &plain, font);
     }
+}
+
+test "another rendition" {
+    const two = "<container xmlns='urn:oasis:names:tc:opendocument:xmlns:container'><rootfiles><rootfile full-path='a.opf' media-type='application/oebps-package+xml'/><rootfile full-path='b.opf' media-type='application/oebps-package+xml'/></rootfiles></container>";
+    const file = try zip.testArchive(&.{
+        .{ .name = "mimetype", .data = ocf.mimetype_content },
+        .{ .name = "META-INF/container.xml", .data = two },
+        .{ .name = "a.opf", .data = opf },
+        .{ .name = "b.opf", .data = opf },
+    });
+    defer testing.allocator.free(file);
+    var epub = try Epub.open(testing.allocator, file, .{}, null);
+    defer epub.deinit();
+    var second = try epub.readRendition(testing.allocator, 1, null);
+    defer second.deinit();
+    try testing.expectEqualStrings("b.opf", second.path);
+    try testing.expectError(error.EntryNotFound, epub.readRendition(testing.allocator, 2, null));
 }
 
 test "failures free everything (leak-checked) and say why" {

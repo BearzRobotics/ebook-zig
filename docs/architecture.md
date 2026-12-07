@@ -32,7 +32,9 @@ Only what exists is described here; the plan is in `ai/SPEC.md`.
 | `src/formats/epub/nav.zig` | Nav document and NCX into one `Node` tree. |
 | `src/formats/epub/encryption.zig` | Classifies `encryption.xml` entries (font obfuscation vs. protected). |
 | `src/formats/epub/obfuscation.zig` | Undoes IDPF and Adobe font obfuscation. |
-| `src/formats/epub/content.zig` | XHTML/SVG content documents: tree, outgoing references, plain text. |
+| `src/formats/epub/content.zig` | XHTML/SVG content documents: tree, outgoing references, plain text, fixed-layout page size. |
+| `src/formats/epub/rendering.zig` | Layout, orientation and spread requested for each spine item. |
+| `src/formats/epub/accessibility.zig` | Declared accessibility metadata. |
 | `src/formats/epub/epub.zig` | `Epub`: owns archive, container and package; `readItem`. |
 | `src/formats/daisy/{ncc,smil,book}.zig` | DAISY 2.02: NCC, SMIL (clock values, par/text/audio), `Book` over a ZIP with case-insensitive resource lookup. |
 | `src/formats/mobi/palmdb.zig` | PDB record table. |

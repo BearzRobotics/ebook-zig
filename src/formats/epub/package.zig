@@ -90,6 +90,68 @@ pub const Link = struct {
     id: []const u8,
 };
 
+/// Values stated about the publication as a whole for one property of one
+/// vocabulary; see `Package.statements`.
+pub const Statements = struct {
+    package: *const Package,
+    vocabulary: []const u8,
+    reference: []const u8,
+    meta: usize = 0,
+    link: usize = 0,
+
+    pub fn next(s: *Statements) ?[]const u8 {
+        const p = s.package;
+        while (s.meta < p.metas.len) {
+            const m = &p.metas[s.meta];
+            s.meta += 1;
+            if (m.refines.len != 0) continue;
+            // EPUB 3 uses `property` and text; EPUB 2 `name` and `content`.
+            const epub3 = m.property.len != 0;
+            const name = if (epub3) m.property else m.name;
+            const found = p.referenceIn(name, s.vocabulary) orelse continue;
+            if (mem.eql(u8, found, s.reference)) return if (epub3) m.value else m.content;
+        }
+        while (s.link < p.links.len) {
+            const l = &p.links[s.link];
+            s.link += 1;
+            if (l.refines.len != 0) continue;
+            var rels = mem.tokenizeAny(u8, l.rel, " \t\r\n");
+            while (rels.next()) |rel| {
+                const found = p.referenceIn(rel, s.vocabulary) orelse continue;
+                if (mem.eql(u8, found, s.reference)) return l.href;
+            }
+        }
+        return null;
+    }
+};
+
+/// The `meta` elements that refine one element; see `Package.refinements`.
+pub const Refinements = struct {
+    metas: []const Meta,
+    id: []const u8,
+
+    pub fn next(r: *Refinements) ?*const Meta {
+        while (r.metas.len != 0) {
+            const m = &r.metas[0];
+            r.metas = r.metas[1..];
+            if (m.refines.len == r.id.len + 1 and m.refines[0] == '#' and mem.eql(u8, m.refines[1..], r.id)) return m;
+        }
+        return null;
+    }
+};
+
+/// EPUB 3.3 D.1.5: prefixes usable in a package without being declared.
+const reserved_prefixes = [_][2][]const u8{
+    .{ "a11y", "http://www.idpf.org/epub/vocab/package/a11y/#" },
+    .{ "dcterms", "http://purl.org/dc/terms/" },
+    .{ "marc", "http://id.loc.gov/vocabulary/" },
+    .{ "media", "http://www.idpf.org/epub/vocab/overlays/#" },
+    .{ "onix", "http://www.editeur.org/ONIX/book/codelists/current.html#" },
+    .{ "rendition", "http://www.idpf.org/vocab/rendition/#" },
+    .{ "schema", "http://schema.org/" },
+    .{ "xsd", "http://www.w3.org/2001/XMLSchema#" },
+};
+
 /// Where a manifest item's `href` points.
 pub const Location = union(enum) {
     /// A path inside the archive, normalized and checked safe.
@@ -314,6 +376,53 @@ pub const Package = struct {
         p.links = links.items;
     }
 
+    /// The vocabulary URL a prefix stands for: as declared in `prefix`
+    /// (D.1.4), else the reserved meaning.
+    pub fn vocabulary(p: *const Package, prefix_name: []const u8) ?[]const u8 {
+        var tokens = mem.tokenizeAny(u8, p.prefix, " \t\r\n");
+        while (tokens.next()) |token| {
+            if (token[token.len - 1] != ':') continue;
+            const url = tokens.next() orelse break;
+            if (mem.eql(u8, token[0 .. token.len - 1], prefix_name)) return url;
+        }
+        for (reserved_prefixes) |r| if (mem.eql(u8, r[0], prefix_name)) return r[1];
+        return null;
+    }
+
+    /// For a property such as `schema:accessMode`, the part after the colon
+    /// if its prefix stands for `vocabulary_url`; else null.
+    pub fn referenceIn(p: *const Package, property: []const u8, vocabulary_url: []const u8) ?[]const u8 {
+        const colon = mem.indexOfScalar(u8, property, ':') orelse return null;
+        const url = p.vocabulary(property[0..colon]) orelse return null;
+        return if (mem.eql(u8, url, vocabulary_url)) property[colon + 1 ..] else null;
+    }
+
+    /// What the metadata says about the publication for one property, such as
+    /// (`http://schema.org/`, `accessMode`).
+    pub fn statements(p: *const Package, vocabulary_url: []const u8, reference: []const u8) Statements {
+        return .{ .package = p, .vocabulary = vocabulary_url, .reference = reference };
+    }
+
+    /// The `meta` elements with `refines="#id"` (§5.3.6): the role of a
+    /// creator, the type of an identifier and so on.
+    pub fn refinements(p: *const Package, id: []const u8) Refinements {
+        return .{ .metas = if (id.len == 0) &.{} else p.metas, .id = id };
+    }
+
+    /// The item to present for `item`: itself if it is an XHTML or SVG content
+    /// document, else the first one on its manifest fallback chain (§3.5.1).
+    /// Null if there is none, including when the chain loops.
+    pub fn contentDocument(p: *const Package, item: *const Item) ?*const Item {
+        var current = item;
+        // A chain without a loop is no longer than the manifest.
+        for (0..p.items.len) |_| {
+            if (isContentDocument(current.media_type)) return current;
+            if (current.fallback.len == 0) return null;
+            current = p.findItem(current.fallback) orelse return null;
+        }
+        return null;
+    }
+
     /// The first manifest item with this id.
     pub fn findItem(p: *const Package, id: []const u8) ?*const Item {
         const i = p.item_index.get(id) orelse return null;
@@ -336,6 +445,35 @@ pub const Package = struct {
         return null;
     }
 };
+
+pub fn isContentDocument(media_type: []const u8) bool {
+    return mem.eql(u8, media_type, "application/xhtml+xml") or mem.eql(u8, media_type, "image/svg+xml");
+}
+
+test "refinements, prefixes and fallback chains" {
+    var p = try Package.parse(std.testing.allocator,
+        \\<package xmlns="http://www.idpf.org/2007/opf" version="3.0" prefix="foaf: http://xmlns.com/foaf/spec/">
+        \\<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+        \\ <dc:creator id="c">A</dc:creator>
+        \\ <meta refines="#c" property="role">aut</meta><meta refines="#other" property="role">ill</meta>
+        \\</metadata><manifest>
+        \\ <item id="p" href="p.psd" media-type="image/vnd.adobe.photoshop" fallback="j"/>
+        \\ <item id="j" href="j.jpg" media-type="image/jpeg" fallback="x"/>
+        \\ <item id="x" href="x.xhtml" media-type="application/xhtml+xml"/>
+        \\ <item id="l1" href="a.bin" media-type="a/b" fallback="l2"/>
+        \\ <item id="l2" href="b.bin" media-type="a/b" fallback="l1"/>
+        \\</manifest><spine/></package>
+    , "p.opf", .{}, null);
+    defer p.deinit();
+    var r = p.refinements("c");
+    try std.testing.expectEqualStrings("aut", r.next().?.value);
+    try std.testing.expect(r.next() == null);
+    try std.testing.expectEqualStrings("http://xmlns.com/foaf/spec/", p.vocabulary("foaf").?);
+    try std.testing.expectEqualStrings("http://schema.org/", p.vocabulary("schema").?);
+    try std.testing.expect(p.vocabulary("nope") == null);
+    try std.testing.expectEqualStrings("x", p.contentDocument(&p.items[0]).?.id);
+    try std.testing.expect(p.contentDocument(&p.items[3]) == null);
+}
 
 fn parseVersion(text_: []const u8) ?Version {
     if (mem.eql(u8, text_, "3.0") or mem.eql(u8, text_, "3.1")) return .epub3;

@@ -10,7 +10,7 @@ Read `ai/AGENT.md`, `ai/AGENTS.md`, `ai/SPEC.md`, then this file.
 | Area | Done | Not done |
 |---|---|---|
 | ZIP | Own reader with limits, ZIP64, local header cross-check | Multi-disk, ZIP encryption |
-| EPUB 2/3 | Container, package, navigation (nav + NCX), `encryption.xml` classification, font de-obfuscation, content documents (tree, references, text), CSS syntax parsing | Selectors, media overlays, `srcset`, fallback chains |
+| EPUB 2/3 | Container, package, navigation (nav + NCX), `encryption.xml` classification, font de-obfuscation, content documents (tree, references, text), CSS syntax parsing, fallbacks, renditions, accessibility and fixed-layout metadata | Selectors, media overlays |
 | MOBI | Headers, EXTH, PalmDOC and HUFF/CDIC text, markup to XHTML, raw image records | INDX/NCX |
 | AZW3/KF8 | Opens, text decodes | Skeleton/fragment structure |
 | DAISY 2.02 | NCC, SMIL, `Book` over a ZIP | Unzipped (directory) books |

@@ -126,6 +126,7 @@ fn survey(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, w: *s
     if (invalid != 0) try w.writeAll("invalid-href ");
     if (remote != 0) try w.writeAll("remote-resource ");
     try surveyContent(gpa, &epub, w);
+    try surveyPackage(gpa, &epub, w);
     try surveyCss(gpa, &epub, w);
     // Every spine document must be readable.
     var unreadable = false;
@@ -164,14 +165,21 @@ fn survey(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, w: *s
 fn surveyContent(gpa: std.mem.Allocator, epub: *ebook.epub.Epub, w: *std.Io.Writer) !void {
     var failed = false;
     var other_type = false;
+    var used_fallback = false;
     var missing_link = false;
     var missing_resource = false;
     var text_bytes: u64 = 0;
     for (epub.package.spine) |r| {
         const i = r.item orelse continue;
-        var doc = epub.readContent(gpa, &epub.package.items[i], null) catch |err| {
-            // A spine item of another type relies on its fallback.
-            if (err == error.Unsupported) other_type = true else failed = true;
+        // A spine item of another type relies on its fallback.
+        const item = &epub.package.items[i];
+        const shown = epub.package.contentDocument(item) orelse {
+            other_type = true;
+            continue;
+        };
+        if (shown != item) used_fallback = true;
+        var doc = epub.readContent(gpa, shown, null) catch {
+            failed = true;
             continue;
         };
         defer doc.deinit();
@@ -186,6 +194,7 @@ fn surveyContent(gpa: std.mem.Allocator, epub: *ebook.epub.Epub, w: *std.Io.Writ
     }
     try w.writeAll(if (failed) "content:some-failed " else "content:all-parse ");
     if (other_type) try w.writeAll("content:non-content-in-spine ");
+    if (used_fallback) try w.writeAll("content:used-fallback ");
     if (text_bytes == 0) try w.writeAll("content:no-text ");
     if (missing_link) try w.writeAll("content:dangling-link ");
     if (missing_resource) try w.writeAll("content:missing-resource ");
@@ -238,6 +247,37 @@ fn badRules(rules: []const ebook.css.parser.Rule) bool {
         for (r.declarations) |d| if (badValues(d.value)) return true;
     }
     return false;
+}
+
+/// Renditions, accessibility claims and fixed layout.
+fn surveyPackage(gpa: std.mem.Allocator, epub: *ebook.epub.Epub, w: *std.Io.Writer) !void {
+    const pkg = &epub.package;
+    for (1..@max(1, epub.container.rootfiles.len)) |i| {
+        var other = epub.readRendition(gpa, i, null) catch {
+            try w.writeAll("rendition:unreadable ");
+            continue;
+        };
+        other.deinit();
+        try w.writeAll("rendition:read ");
+    }
+    var modes = ebook.epub.accessibility.values(pkg, .access_mode);
+    if (modes.next() != null) try w.writeAll("a11y:access-mode ");
+    var conforms = ebook.epub.accessibility.values(pkg, .conforms_to);
+    if (conforms.next() != null) try w.writeAll("a11y:conforms-to ");
+
+    var fixed = false;
+    var unsized = false;
+    for (pkg.spine) |*r| {
+        if (ebook.epub.rendering.of(pkg, r).layout != .pre_paginated) continue;
+        fixed = true;
+        const i = r.item orelse continue;
+        const shown = pkg.contentDocument(&pkg.items[i]) orelse continue;
+        var doc = epub.readContent(gpa, shown, null) catch continue;
+        defer doc.deinit();
+        if (doc.viewport == null) unsized = true;
+    }
+    if (fixed) try w.writeAll("layout:fixed ");
+    if (unsized) try w.writeAll("layout:fixed-page-without-size ");
 }
 
 /// Counts links in the tree that lead nowhere inside the publication.

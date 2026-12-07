@@ -12,15 +12,10 @@ accepts it. Sizes are rough: S is one sitting, M a few, L a project of its own.
 
 First, because the results may reorder stages 5 and 6.
 
-## 2. Close the small EPUB gaps
+## 2. Close the small EPUB gaps (done 2026-12-06)
 
-| Item | Size |
-|---|---|
-| Follow manifest fallback chains (images and foreign types in the spine) | S |
-| Open renditions other than the first | S |
-| Package metadata: resolve `meta` refinements and `prefix` vocabularies; expose accessibility metadata (SPEC goal 10) | M |
-| Fixed-layout properties | S |
-| `srcset`, and URL strings in `image-set()` | S |
+Fallback chains, other renditions, metadata refinements and prefixes,
+accessibility metadata, fixed-layout settings, `srcset` and `image-set()`.
 
 ## 3. Common publication model (M)
 

@@ -12,9 +12,9 @@
 //! XHTML 1.1 documents use them.
 //!
 //! URLs inside CSS are collected from `<style>` elements and `style`
-//! attributes, and from style sheet files with `parseStylesheet`.
-//!
-//! Not collected: `srcset`.
+//! attributes, and from style sheet files with `parseStylesheet`. `srcset` is
+//! split as the HTML standard's "parse a srcset attribute" does, keeping only
+//! the URLs. Fixed-layout dimensions follow EPUB 3.3 §8.2.2.6.
 
 const std = @import("std");
 const mem = std.mem;
@@ -59,6 +59,15 @@ pub const Reference = struct {
     fragment: []const u8,
 };
 
+pub const Length = union(enum) {
+    pixels: f32,
+    /// `device-width` or `device-height`: all of the reader's viewport.
+    device,
+};
+
+/// The size of a fixed-layout page.
+pub const Viewport = struct { width: Length, height: Length };
+
 /// A parsed content document. Owns its tree and reference list.
 pub const Content = struct {
     arena: std.heap.ArenaAllocator,
@@ -67,6 +76,9 @@ pub const Content = struct {
     title: []const u8,
     /// In document order.
     references: []const Reference,
+    /// From the first `viewport` meta of an XHTML head, or an SVG root's
+    /// `viewBox`; null if absent or not usable.
+    viewport: ?Viewport,
 
     pub fn deinit(c: *Content) void {
         c.document.deinit();
@@ -197,6 +209,12 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
                 found[0] = .{ k, v };
             };
         }
+        if (mem.eql(u8, el.name.uri, xhtml_ns) and oneOf(name, &.{ "img", "source" })) {
+            if (el.attr("srcset")) |srcset| {
+                var candidates: Srcset = .{ .rest = srcset };
+                while (candidates.next()) |url| try references.append(a, try reference(a, .image, base, own_path, url));
+            }
+        }
         for (found) |maybe| {
             const kind, const value = maybe orelse continue;
             try references.append(a, try reference(a, kind, base, own_path, value));
@@ -233,7 +251,74 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
         title = out.written();
     };
 
-    return .{ .arena = arena, .document = document, .title = title, .references = references.items };
+    return .{ .arena = arena, .document = document, .title = title, .references = references.items, .viewport = viewportOf(document.root) };
+}
+
+/// The URLs of a `srcset` value. A URL runs to white space; commas that end it
+/// separate candidates, otherwise a descriptor runs to the next comma that is
+/// not inside parentheses.
+const Srcset = struct {
+    rest: []const u8,
+
+    fn next(s: *Srcset) ?[]const u8 {
+        const white = " \t\r\n\x0c";
+        var i: usize = 0;
+        while (i < s.rest.len and (s.rest[i] == ',' or mem.indexOfScalar(u8, white, s.rest[i]) != null)) i += 1;
+        if (i == s.rest.len) return null;
+        const start = i;
+        while (i < s.rest.len and mem.indexOfScalar(u8, white, s.rest[i]) == null) i += 1;
+        var url = s.rest[start..i];
+        if (url[url.len - 1] == ',') {
+            url = mem.trimEnd(u8, url, ",");
+        } else {
+            var depth: usize = 0;
+            while (i < s.rest.len) : (i += 1) switch (s.rest[i]) {
+                '(' => depth += 1,
+                ')' => depth -|= 1,
+                ',' => if (depth == 0) break,
+                else => {},
+            };
+        }
+        s.rest = s.rest[i..];
+        return url;
+    }
+};
+
+fn viewportOf(root: *const xmldoc.Element) ?Viewport {
+    if (root.name.is(svg_ns, "svg")) {
+        var parts = mem.tokenizeAny(u8, root.attr("viewBox") orelse return null, " ,\t\r\n");
+        _ = parts.next();
+        _ = parts.next();
+        const width = pixels(parts.next() orelse return null) orelse return null;
+        const height = pixels(parts.next() orelse return null) orelse return null;
+        return .{ .width = width, .height = height };
+    }
+    const head = root.childNs(xhtml_ns, "head") orelse return null;
+    var it = head.elements();
+    while (it.next()) |el| {
+        if (!el.name.is(xhtml_ns, "meta") or !std.ascii.eqlIgnoreCase(el.attr("name") orelse "", "viewport")) continue;
+        var width: ?Length = null;
+        var height: ?Length = null;
+        var pairs = mem.tokenizeAny(u8, el.attr("content") orelse "", ",;");
+        while (pairs.next()) |pair| {
+            const eq = mem.indexOfScalar(u8, pair, '=') orelse continue;
+            const key = mem.trim(u8, pair[0..eq], " \t\r\n");
+            const value = mem.trim(u8, pair[eq + 1 ..], " \t\r\n");
+            if (mem.eql(u8, key, "width")) width = if (mem.eql(u8, value, "device-width")) .device else pixels(value);
+            if (mem.eql(u8, key, "height")) height = if (mem.eql(u8, value, "device-height")) .device else pixels(value);
+        }
+        // Only the first viewport meta counts.
+        return .{ .width = width orelse return null, .height = height orelse return null };
+    }
+    return null;
+}
+
+/// A positive, finite number. Reading systems ignore a unit and take the
+/// number as pixels (EPUB RS 3.3, fixed layout).
+fn pixels(text: []const u8) ?Length {
+    const bare = mem.trimEnd(u8, text, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ%");
+    const n = std.fmt.parseFloat(f32, bare) catch return null;
+    return if (n > 0 and std.math.isFinite(n)) .{ .pixels = n } else null;
 }
 
 /// The references of a style sheet file. Owns its list.
@@ -350,6 +435,28 @@ test "URLs in style elements, style attributes and style sheet files" {
     try testing.expectEqualStrings("OEBPS/fonts/f.otf", sheet.references[0].location.archive);
     try testing.expectEqualStrings("x", sheet.references[0].fragment);
     try testing.expect(sheet.references[1].location == .remote);
+}
+
+test "srcset candidates" {
+    var s: Srcset = .{ .rest = " a.png 1x, b.png 2x,c.png,, d,e.png 100w, f.png calc(1,2) , g.png" };
+    for ([_][]const u8{ "a.png", "b.png", "c.png", "d,e.png", "f.png", "g.png" }) |want| try testing.expectEqualStrings(want, s.next().?);
+    try testing.expect(s.next() == null);
+}
+
+test "viewport of a fixed-layout page" {
+    const cases = [_]struct { []const u8, ?Viewport }{
+        .{ "<html xmlns='http://www.w3.org/1999/xhtml'><head><meta name='viewport' content='width=1200, height = 600'/><meta name='viewport' content='width=1,height=1'/></head></html>", .{ .width = .{ .pixels = 1200 }, .height = .{ .pixels = 600 } } },
+        .{ "<html xmlns='http://www.w3.org/1999/xhtml'><head><meta name='viewport' content='width=device-width,height=device-height'/></head></html>", .{ .width = .device, .height = .device } },
+        .{ "<html xmlns='http://www.w3.org/1999/xhtml'><head><meta name='viewport' content='width=-5,height=nan'/></head></html>", null },
+        .{ "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 844 1200'/>", .{ .width = .{ .pixels = 844 }, .height = .{ .pixels = 1200 } } },
+        .{ "<html xmlns='http://www.w3.org/1999/xhtml'/>", null },
+        .{ "<html xmlns='http://www.w3.org/1999/xhtml'><head><meta name='viewport' content='width=1000px, height=600mm'/></head></html>", .{ .width = .{ .pixels = 1000 }, .height = .{ .pixels = 600 } } },
+    };
+    for (cases) |case| {
+        var c = try parse(testing.allocator, case[0], "a.xhtml", .{}, null);
+        defer c.deinit();
+        try testing.expectEqualDeep(case[1], c.viewport);
+    }
 }
 
 test "malformed documents are errors; out of memory leaks nothing" {

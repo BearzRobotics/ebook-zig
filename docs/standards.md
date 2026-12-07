@@ -45,3 +45,5 @@ layer survives real files; it says nothing about content documents, which are
 not parsed yet.
 
 Known gap: file names are matched byte for byte. EPUBCheck's tests expect a precomposed and a decomposed spelling of the same name to match (Unicode normalization), which is not implemented.
+
+Project Gutenberg MOBI and KF8 (partial download, 2026-12-06): 138 MOBI and 138 KF8 files open, decompress (all PalmDOC) and convert to XHTML that parses. For KF8 that says little: its skeleton and fragments are not reassembled, and every file needed attribute repairs. None uses HUFF/CDIC.

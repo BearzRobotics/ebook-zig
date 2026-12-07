@@ -6,9 +6,10 @@ accepts it. Sizes are rough: S is one sitting, M a few, L a project of its own.
 
 ## 1. Finish measuring (S)
 
-- Finish the Gutenberg download, record checksums, survey its MOBI and KF8
-  files.
-- Look for a real HUFF/CDIC book; that decoder is unverified.
+- Finish the Gutenberg download and record checksums. A first survey of 138
+  MOBI and 138 KF8 files found nothing that reorders the stages below.
+- Look for a real HUFF/CDIC book; that decoder is unverified, and no
+  Gutenberg file surveyed uses it.
 
 First, because the results may reorder stages 5 and 6.
 
@@ -21,8 +22,7 @@ accessibility metadata, fixed-layout settings, `srcset` and `image-set()`.
 
 SPEC §4.3. It does not exist yet, so each format has its own API. Design it
 from EPUB and DAISY 2.02, which are different enough to test it, **before**
-adding DAISY 3 and KF8. Needs a decision record and the maintainer's approval
-of the design first.
+adding DAISY 3 and KF8. The design is decision 0004, accepted.
 
 ## 4. DAISY and media overlays
 

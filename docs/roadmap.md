@@ -1,6 +1,6 @@
 # Roadmap
 
-The order in which to close the gaps. Scope is set by `ai/SPEC.md`; what works
+The order in which the gaps were closed, and what remains. Scope is set by `ai/SPEC.md`; what works
 today is in `docs/standards.md`. This is a proposal until the maintainer
 accepts it. Sizes are rough: S is one sitting, M a few, L a project of its own.
 
@@ -40,12 +40,22 @@ embedded fonts or HUFF/CDIC compression, both unverified.
 normalization of file names. Left: the rules listed as not checked in
 `docs/standards.md`.
 
-## 7. Before calling anything complete (SPEC §13)
+## 7. Before calling anything complete (SPEC §13) (done 2026-12-07)
 
-- Security review, and longer fuzzing of ZIP, MOBI and CSS.
-- Performance and memory measurements; none have been made.
-- Optional C ABI.
-- Manpages, and a review of the README against what exists.
+Security review and fixes (`docs/security.md`), fuzzing, measurements
+(`docs/performance.md`), the optional C ABI, a manpage and the README.
+
+This closes the stages, not the specification: no format meets all of SPEC §13.
+
+## Next
+
+Nothing here is scheduled.
+
+- A review by a person of the code, and of decisions 0005 and 0006.
+- Real samples of HUFF/CDIC, KF8 fonts and more DAISY 3.
+- The KF8 half of combined MOBI+KF8 files; DAISY 3 resource file and bookmarks.
+- Validation rules listed as not checked in `docs/standards.md`.
+- Coverage-guided fuzzing, with larger seeds.
 
 ## Not planned until decided
 

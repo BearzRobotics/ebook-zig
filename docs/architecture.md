@@ -31,6 +31,7 @@ Only what exists is described here; the plan is in `ai/SPEC.md`.
 | `examples/ebookcheck.zig` | Command-line front end to `validate`. |
 | `src/capi.zig`, `include/ebook.h` | Optional, unstable C interface (`zig build -Dcapi`); C test in `tests/capi`. |
 | `examples/ebookfuzz.zig` | Mutation fuzzer over real publications. |
+| `examples/ebookbench.zig` | Time and peak memory per publication (`docs/performance.md`). |
 | `src/publication.zig` | `Publication`: one view of any supported format (decision 0004), built on the format modules. |
 | `src/limits.zig` | `Limits`: every resource bound, with defaults. |
 | `src/diagnostics.zig` | `Error`, `Code` (stable ids `EBZ-...`), `Category` (SPEC §7), `Diagnostic` (fixed size, no allocation). |

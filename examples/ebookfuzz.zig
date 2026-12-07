@@ -3,7 +3,9 @@
 //!
 //!   ebookfuzz SEED ROUNDS CRASH-FILE FILE...
 //!
-//! The input being tried is in CRASH-FILE, so after a crash it is there. Build
+//! The input being tried is in CRASH-FILE, so after a crash it is there. Saving
+//! it is most of the time spent: give `-` to skip that, and after a crash run
+//! the same SEED again with a file. Build
 //! with -Doptimize=ReleaseSafe so that out-of-bounds access and overflow stop
 //! the program. Memory is checked for leaks after every input.
 //!
@@ -55,7 +57,7 @@ pub fn main(init: std.process.Init) !u8 {
             try repack(gpa, random, seed.files)
         else
             try damage(gpa, random, seed.bytes);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[3], .data = input });
+        if (!mem.eql(u8, args[3], "-")) try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[3], .data = input });
 
         const start = std.Io.Timestamp.now(io, .awake);
         exercise(gpa, input) catch |err| if (err == error.OutOfMemory) return err;

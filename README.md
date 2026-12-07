@@ -54,6 +54,7 @@ for (book.sections) |section| {
 - `docs/architecture.md` — current structure.
 - `docs/standards.md` — standards coverage matrix.
 - `docs/security.md` — what is bounded, how it was tested, what is left.
+- `docs/performance.md` — measured time and memory.
 - `docs/dependencies.md` — dependencies, versions, licenses.
 - `docs/decisions/` — architectural decisions.
 - `docs/roadmap.md` — what is next.

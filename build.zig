@@ -72,6 +72,18 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(fuzzer);
 
+    // `zig-out/bin/ebookbench FILE...`: time and memory.
+    const bench = b.addExecutable(.{
+        .name = "ebookbench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/ebookbench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "ebook", .module = mod }, .{ .name = "xml", .module = xml_dep.module("xml") } },
+        }),
+    });
+    b.installArtifact(bench);
+
     // `zig build -Dcapi`: static and shared libraries with include/ebook.h.
     // The interface is unstable. Zig consumers need none of this.
     if (b.option(bool, "capi", "Also build the C interface (unstable)") orelse false) {

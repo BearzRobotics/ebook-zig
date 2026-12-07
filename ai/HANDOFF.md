@@ -1,58 +1,38 @@
-# ebook-zig handoff (2026-12-06)
+# ebook-zig handoff (2026-12-07)
 
 Read `ai/AGENT.md`, `ai/AGENTS.md`, `ai/SPEC.md`, then this file.
-`docs/standards.md` is the coverage matrix; `docs/architecture.md` is the module map.
+`docs/standards.md` is the coverage matrix; `docs/architecture.md` the module
+map; `docs/roadmap.md` what is next.
 
 ## State
 
-`zig build test` and `zig fmt --check src examples build.zig` pass (Zig 0.17.1).
+All roadmap stages are done on branch `zip64-and-fonts`, **not pushed and not
+merged**. `zig build test` (add `-Dcapi` for the C tests) and
+`zig fmt --check src examples build.zig` pass with Zig 0.17.1.
 
-| Area | Done | Not done |
-|---|---|---|
-| ZIP | Own reader with limits, ZIP64, local header cross-check | Multi-disk, ZIP encryption |
-| EPUB 2/3 | Container, package, navigation (nav + NCX), `encryption.xml` classification, font de-obfuscation, content documents (tree, references, text), CSS syntax parsing, fallbacks, renditions, accessibility and fixed-layout metadata | Selectors, media overlays |
-| MOBI | Headers, EXTH, PalmDOC and HUFF/CDIC text, markup to XHTML, raw image records | INDX/NCX |
-| AZW3/KF8 | Opens, text decodes | Skeleton/fragment structure |
-| DAISY 2.02 | NCC, SMIL, `Book` over a ZIP | Unzipped (directory) books |
-| DAISY 3 | Detection only | Everything else |
+No format is complete in the sense of SPEC §13.
 
-**HUFF/CDIC is unverified on real data.** It is tested only against a hand-built
-encoder; no book available so far uses it.
+## Waiting for the maintainer
 
-Last real-book check: 219/219 EPUB open, 47/47 MOBI convert to well-formed XHTML,
-6/6 DAISY 2.02 samples open.
+- Review and merge or push the branch.
+- Decisions 0005 (playback interface) and 0006 (validation) were implemented
+  without a separate review.
+- Unicode 18.0.0 tables were added to the tree (Unicode License V3).
+- Standard Ebooks is not in the test corpus: its robots.txt bars Claude.
+- No HTML parser; lexbor and Gumbo are Apache-2.0 and need an explicit yes.
 
-`ebook.Publication` gives one view of EPUB, DAISY 2.02, MOBI and AZW3
-(decision 0004).
+## Unverified
 
-## Before moving the machine / loose ends
+HUFF/CDIC and KF8 font records have only constructed test data. There is one
+DAISY 3 sample. Only Linux x86-64 has been tried. The security review was done
+by a model, not a person.
+
+## Elsewhere
 
 - ebook-zig: https://github.com/BearzRobotics/ebook-zig (public), branch `main`.
-- xml-zig 0.3.0 (`ad59dc5`) is pushed, tagged `v0.3.0` and released on GitHub with
-  `xml-0.3.0.tar.gz`.
-- dksearch vendors xml-zig v0.1.0. The maintainer put it in a later bug-hunting
-  session; do not update it as part of ebook-zig work.
-- The real-book library is on its own drive, mounted at `/mnt/ebooks`. Read-only, never copy
-  into the repo, report counts only: `tests/survey.sh DIR [epub|mobi]`.
-- DAISY samples are in `tests/corpus/daisy/` (see `tests/corpus/README.md`).
-
-## Maintainer decisions made, not yet implemented
-
-1. **Free test books: downloading is approved.** The maintainer's library is too small
-   to stand for the ecosystem, so collect a larger, varied set from public sources
-   (EPUB 2/3 from several producers, fixed layout, media overlays, DAISY 3, MOBI with
-   HUFF/CDIC, KF8). Record source, license and SHA-256; keep large files out of the repo.
-
-## HTML parsing
-
-EPUB content documents are parsed as XML with xml-zig. Real books surveyed so far
-(private, IDPF, Gutenberg) had no XML failures, so no HTML parser has been added;
-the maintainer has not ruled on this. If one is wanted later: lexbor and Gumbo are
-Apache-2.0, which would make the combined program effectively GPL-3 and needs the
-maintainer's explicit yes.
-
-CSS is parsed by our own code (decision 0003).
-
-## Suggested order
-
-See `docs/roadmap.md`.
+- xml-zig 0.3.0 (`ad59dc5`) is released. dksearch vendors v0.1.0; the
+  maintainer put that in a later session, not in ebook-zig work.
+- The real-book library is at `/mnt/ebooks`. Read-only, never copy into the
+  repo, report counts only: `tests/survey.sh DIR [epub|mobi]`.
+- Public test books: `tests/fetch-corpus.sh`; checksums in
+  `tests/corpus/SHA256SUMS`.

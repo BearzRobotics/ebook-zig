@@ -48,6 +48,11 @@ again afterwards. Not reviewed: `vendor/xml-zig`, Zig's `std.compress.flate`,
   validation, reading and playback on them, checking for leaks; build it with
   `-Doptimize=ReleaseSafe`. It is not coverage-guided.
 
+On 2026-12-07, after the fixes above, it ran about 4.4 million damaged inputs
+made from 19 small public books (EPUB, DAISY, MOBI 6 and KF8) with no crash,
+panic or leak; the slowest input took 0.3 s with the machine loaded. Large
+books, CSS-heavy books and the private library were not seeds.
+
 HUFF/CDIC and KF8 font records are only covered by constructed data: no real
 sample was available.
 

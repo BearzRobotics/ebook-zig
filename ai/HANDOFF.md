@@ -6,8 +6,9 @@ map; `docs/roadmap.md` what is next.
 
 ## State
 
-All roadmap stages are done and merged into local `main`, **not pushed**.
-More validation rules are on branch `validator-coverage`, not merged.
+All roadmap stages are done and on `main`. 0.1.0-rc.1 is a GitHub pre-release,
+made for feedback from its consumers: dkde's PDF reader and util-terminal's
+document viewer.
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.
 
@@ -15,7 +16,7 @@ No format is complete in the sense of SPEC §13.
 
 ## Waiting for the maintainer
 
-- Push `main` when wanted.
+- Feedback from dkde and util-terminal on 0.1.0-rc.1.
 - Decisions 0005 (playback interface) and 0006 (validation) were implemented
   without a separate review.
 - Unicode 18.0.0 tables were added to the tree (Unicode License V3).

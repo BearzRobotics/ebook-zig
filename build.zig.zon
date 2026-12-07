@@ -1,7 +1,7 @@
 .{
     .name = .ebook,
     .fingerprint = 0x7d51730d0986ad68,
-    .version = "0.0.1",
+    .version = "0.1.0-rc.1",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         // Vendored: no network access is needed to build. See docs/dependencies.md.

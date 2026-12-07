@@ -9,6 +9,7 @@ pub const detect = @import("detect.zig");
 pub const css = struct {
     pub const tokenizer = @import("css/tokenizer.zig");
     pub const parser = @import("css/parser.zig");
+    pub const references = @import("css/references.zig");
 };
 pub const epub = struct {
     pub const ocf = @import("formats/epub/ocf.zig");
@@ -47,6 +48,7 @@ test {
     _ = detect;
     _ = css.tokenizer;
     _ = css.parser;
+    _ = css.references;
     _ = epub.ocf;
     _ = epub.package;
     _ = epub.nav;

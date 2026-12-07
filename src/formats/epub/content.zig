@@ -11,7 +11,10 @@
 //! recovery. XHTML named entities (`&nbsp;`) are accepted because EPUB 2's
 //! XHTML 1.1 documents use them.
 //!
-//! Not collected: `srcset`, and URLs inside CSS (`style` and `<style>`).
+//! URLs inside CSS are collected from `<style>` elements and `style`
+//! attributes, and from style sheet files with `parseStylesheet`.
+//!
+//! Not collected: `srcset`.
 
 const std = @import("std");
 const mem = std.mem;
@@ -23,6 +26,8 @@ const Error = diagnostics.Error;
 const Limits = @import("../../limits.zig").Limits;
 const xmldoc = @import("../../xmldoc.zig");
 const package = @import("package.zig");
+const css = @import("../../css/parser.zig");
+const css_references = @import("../../css/references.zig");
 
 pub const xhtml_ns = "http://www.w3.org/1999/xhtml";
 pub const svg_ns = "http://www.w3.org/2000/svg";
@@ -32,7 +37,10 @@ pub const ReferenceKind = enum {
     /// `a` or `area`: somewhere the reader can go.
     link,
     image,
+    /// `link rel=stylesheet`, or CSS `@import`.
     stylesheet,
+    /// A CSS `url()`: a font, a background image and so on.
+    css_url,
     /// `audio`, `video`, `source`, `track`.
     media,
     script,
@@ -191,14 +199,22 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
         }
         for (found) |maybe| {
             const kind, const value = maybe orelse continue;
-            const href = try a.dupe(u8, mem.trim(u8, value, " \t\r\n"));
-            const hash = mem.indexOfScalar(u8, href, '#');
-            try references.append(a, .{
-                .kind = kind,
-                .href = href,
-                .location = if (href.len == 0 or href[0] == '#') .{ .archive = own_path } else try package.resolveHref(a, base, href),
-                .fragment = if (hash) |i| href[i + 1 ..] else "",
-            });
+            try references.append(a, try reference(a, kind, base, own_path, value));
+        }
+        if (el.attr("style")) |style| {
+            var block = try css.parse(.block_contents, gpa, style, path, limits, diag);
+            defer block.deinit();
+            var urls: css_references.List = .empty;
+            try css_references.fromItems(a, &urls, block.value);
+            try appendCss(a, &references, urls.items, base, own_path);
+        }
+        if (mem.eql(u8, name, "style") and (mem.eql(u8, el.name.uri, xhtml_ns) or mem.eql(u8, el.name.uri, svg_ns))) {
+            const text = try el.textContent(a);
+            var sheet = try css.parse(.stylesheet, gpa, text, path, limits, diag);
+            defer sheet.deinit();
+            var urls: css_references.List = .empty;
+            try css_references.fromRules(a, &urls, sheet.value);
+            try appendCss(a, &references, urls.items, base, own_path);
         }
         // Pushed last child first, so they are visited in document order.
         var i = el.children.len;
@@ -218,6 +234,50 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
     };
 
     return .{ .arena = arena, .document = document, .title = title, .references = references.items };
+}
+
+/// The references of a style sheet file. Owns its list.
+pub const Stylesheet = struct {
+    arena: std.heap.ArenaAllocator,
+    /// `stylesheet` for `@import`, `css_url` for `url()`.
+    references: []const Reference,
+
+    pub fn deinit(s: *Stylesheet) void {
+        s.arena.deinit();
+        s.* = undefined;
+    }
+};
+
+/// Reads the style sheet at archive path `path` and resolves what it refers
+/// to against its own directory.
+pub fn parseStylesheet(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Stylesheet {
+    var sheet = try css.parse(.stylesheet, gpa, bytes, path, limits, diag);
+    defer sheet.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    var urls: css_references.List = .empty;
+    try css_references.fromRules(a, &urls, sheet.value);
+    var references: std.ArrayList(Reference) = .empty;
+    const base = if (mem.lastIndexOfScalar(u8, path, '/')) |i| path[0..i] else "";
+    try appendCss(a, &references, urls.items, base, try a.dupe(u8, path));
+    return .{ .arena = arena, .references = references.items };
+}
+
+fn appendCss(a: mem.Allocator, list: *std.ArrayList(Reference), urls: []const css_references.Url, base: []const u8, own_path: []const u8) mem.Allocator.Error!void {
+    for (urls) |u| try list.append(a, try reference(a, if (u.kind == .import) .stylesheet else .css_url, base, own_path, u.text));
+}
+
+/// `value` is copied. An empty value or a bare fragment is the source itself.
+fn reference(a: mem.Allocator, kind: ReferenceKind, base: []const u8, own_path: []const u8, value: []const u8) mem.Allocator.Error!Reference {
+    const href = try a.dupe(u8, mem.trim(u8, value, " \t\r\n"));
+    const hash = mem.indexOfScalar(u8, href, '#');
+    return .{
+        .kind = kind,
+        .href = href,
+        .location = if (href.len == 0 or href[0] == '#') .{ .archive = own_path } else try package.resolveHref(a, base, href),
+        .fragment = if (hash) |i| href[i + 1 ..] else "",
+    };
 }
 
 fn isStylesheet(rel: []const u8) bool {
@@ -268,6 +328,28 @@ test "title, references and text" {
     defer out.deinit();
     try c.writeText(testing.allocator, &out.writer);
     try testing.expectEqualStrings("One\nTwo\u{a0}three four\nfive six seven\neight\na  b\nc", out.written());
+}
+
+test "URLs in style elements, style attributes and style sheet files" {
+    const doc = "<html xmlns='http://www.w3.org/1999/xhtml'><head><style>@import 'a.css'; p { b: url(i.png) }</style></head><body style='x: url(&quot;../j.png&quot;)'/></html>";
+    var c = try parse(testing.allocator, doc, "OEBPS/text/a.xhtml", .{}, null);
+    defer c.deinit();
+    const want = [_]struct { ReferenceKind, []const u8 }{
+        .{ .stylesheet, "OEBPS/text/a.css" },
+        .{ .css_url, "OEBPS/text/i.png" },
+        .{ .css_url, "OEBPS/j.png" },
+    };
+    try testing.expectEqual(want.len, c.references.len);
+    for (want, c.references) |w, got| {
+        try testing.expectEqual(w[0], got.kind);
+        try testing.expectEqualStrings(w[1], got.location.archive);
+    }
+
+    var sheet = try parseStylesheet(testing.allocator, "@font-face { src: url(../fonts/f.otf#x), url(data:font/otf;base64,AA) }", "OEBPS/css/s.css", .{}, null);
+    defer sheet.deinit();
+    try testing.expectEqualStrings("OEBPS/fonts/f.otf", sheet.references[0].location.archive);
+    try testing.expectEqualStrings("x", sheet.references[0].fragment);
+    try testing.expect(sheet.references[1].location == .remote);
 }
 
 test "malformed documents are errors; out of memory leaks nothing" {

@@ -26,6 +26,7 @@ Only what exists is described here; the plan is in `ai/SPEC.md`.
 | `src/xmldoc.zig` | The only place that calls xml-zig; maps limits and errors. |
 | `src/detect.zig` | Format detection (claims, not validity). |
 | `src/css/{tokenizer,parser}.zig` | CSS syntax: tokens, then rules, declarations and component values. Format-independent. |
+| `src/css/references.zig` | `@import` and `url()` targets of a parse result. |
 | `src/formats/epub/ocf.zig` | `mimetype` status, `container.xml` rootfiles, optional META-INF files. |
 | `src/formats/epub/package.zig` | OPF: metadata, manifest, spine, guide; `resolveHref`. Keeps what the file says, including dangling references. |
 | `src/formats/epub/nav.zig` | Nav document and NCX into one `Node` tree. |

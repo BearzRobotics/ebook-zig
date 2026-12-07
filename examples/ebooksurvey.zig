@@ -209,6 +209,15 @@ fn surveyCss(gpa: std.mem.Allocator, epub: *ebook.epub.Epub, w: *std.Io.Writer) 
         try w.writeAll("css-sheet:parsed ");
         if (sheet.value.len == 0 and std.mem.indexOfScalar(u8, bytes, '{') != null) try w.writeAll("css-sheet:no-rules ");
         if (badRules(sheet.value)) try w.writeAll("css-sheet:bad-token ");
+        if (item.location != .archive) continue;
+        var refs = ebook.epub.content.parseStylesheet(gpa, bytes, item.location.archive, epub.archive.limits, null) catch continue;
+        defer refs.deinit();
+        for (refs.references) |ref| {
+            if (ref.location == .archive and epub.archive.find(ref.location.archive) == null) {
+                try w.writeAll("css-sheet:missing-target ");
+                break;
+            }
+        }
     }
 }
 

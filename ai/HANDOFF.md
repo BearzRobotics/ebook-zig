@@ -10,7 +10,7 @@ Read `ai/AGENT.md`, `ai/AGENTS.md`, `ai/SPEC.md`, then this file.
 | Area | Done | Not done |
 |---|---|---|
 | ZIP | Own reader with limits, ZIP64, local header cross-check | Multi-disk, ZIP encryption |
-| EPUB 2/3 | Container, package, navigation (nav + NCX), `encryption.xml` classification, font de-obfuscation, content documents (tree, references, text), CSS syntax parsing | Selectors, URLs in CSS, media overlays, `srcset`, fallback chains |
+| EPUB 2/3 | Container, package, navigation (nav + NCX), `encryption.xml` classification, font de-obfuscation, content documents (tree, references, text), CSS syntax parsing | Selectors, media overlays, `srcset`, fallback chains |
 | MOBI | Headers, EXTH, PalmDOC and HUFF/CDIC text, markup to XHTML, raw image records | INDX/NCX |
 | AZW3/KF8 | Opens, text decodes | Skeleton/fragment structure |
 | DAISY 2.02 | NCC, SMIL, `Book` over a ZIP | Unzipped (directory) books |
@@ -52,5 +52,4 @@ CSS is parsed by our own code (decision 0003).
 
 ## Suggested order
 
-1. Public corpus (`tests/fetch-corpus.sh`): survey the Gutenberg MOBI and KF8 files.
-2. DAISY 3, then KF8/AZW3 structure and MOBI indexes.
+See `docs/roadmap.md`.

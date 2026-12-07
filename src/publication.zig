@@ -13,6 +13,7 @@ const Error = diagnostics.Error;
 const Limits = @import("limits.zig").Limits;
 const detect = @import("detect.zig");
 const zip = @import("zip.zig");
+const block_list = @import("blocks.zig");
 const shown = @import("text.zig");
 const Epub = @import("formats/epub/epub.zig").Epub;
 const package = @import("formats/epub/package.zig");
@@ -278,6 +279,24 @@ pub const Publication = struct {
             break;
         };
         return .{ .resource = index, .fragment = fragment, .section = section };
+    }
+
+    /// The XHTML or DTBook document `resources[resource]` as blocks with
+    /// computed styles; see `blocks.zig`. The caller frees it with `deinit`.
+    /// Like `read`, several threads may call it at once.
+    pub fn blocks(p: *Publication, gpa: mem.Allocator, resource: u32, diag: ?*Diagnostic) Error!block_list.Blocks {
+        return block_list.build(gpa, p, resource, diag);
+    }
+
+    /// The limits the publication was opened with.
+    pub fn openLimits(p: *const Publication) Limits {
+        return switch (p.source) {
+            .epub => |e| e.archive.limits,
+            .daisy => |d| d.archive.limits,
+            .daisy3 => |d| d.archive.limits,
+            .mobi => |m| m.limits,
+            .kf8 => |k| k.mobi.limits,
+        };
     }
 
     /// The container of the formats that have one.

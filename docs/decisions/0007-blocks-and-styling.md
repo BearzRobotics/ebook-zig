@@ -1,0 +1,72 @@
+# 0007: Blocks and basic styling
+
+Status: requested by the maintainer for 0.1.0-rc.2 (2026-12-07), including
+basic styling, which replaces the earlier choice of parsing CSS only. The
+design below has not been reviewed separately.
+
+## Problem
+A viewer gets XHTML and style sheets and has to make something of them for each
+format. dkde needs computed styles for a practical set of properties and a way
+from text positions back to the book. util-terminal needs a flat, structured
+form it can send through a pipe, with anchors for links and contents.
+
+## Decision
+One call gives any content document, of any format, as a flat list of blocks.
+
+```
+Publication.blocks(gpa, resource, diag) -> Blocks
+  text            the document's text, UTF-8; blocks and offsets point into it
+  blocks[]        kind: paragraph | heading | list_item | pre | table_row |
+                        image | rule
+                  start, end       range of `text`
+                  level            of a heading; depth of a list item
+                  ordinal          number of an item in an ordered list
+                  quote_depth
+                  image            resource, alt, declared width and height
+                  style            computed block style
+                  runs[]           start, end, computed text style, link target
+  anchors[]       id, offset
+```
+
+- **Flat, not a tree.** Nesting a viewer needs is in `level` and `quote_depth`.
+- **Images are blocks.** One inside a paragraph splits it.
+- **A resource, not a section.** Contents entries and links name resources, and
+  in DAISY 2.02 several sections share one text document.
+- **Positions** are (resource, byte offset into `text`). They depend on the
+  extraction rules, so they are not promised to survive a new version before
+  0.1.0.
+- **No control characters** in `text`, except line feeds (between blocks and
+  for line breaks) and tabs (between table cells and in preformatted text).
+- **Inline SVG** gives its pictures, and each `text` element as a paragraph, so
+  the words of a drawn page can be found.
+
+### Styling
+Selectors, cascade and inheritance for a subset; no layout.
+
+- Selectors: type, universal, class, id, attribute (presence, `=` and `~=`),
+  descendant, child and sibling combinators, `:first-child`. A selector using
+  anything else matches nothing.
+- Cascade: a built-in default sheet, then the document's sheets in order
+  (linked, imported, `style` elements), then `style` attributes; specificity
+  and `!important`. `@media` applies only for `all` and `screen` without
+  conditions.
+- Properties: `display`, `margin`, `text-indent`, `text-align`, `font-family`,
+  `font-size`, `font-weight`, `font-style`, `color`, `white-space`,
+  `page-break-*` and `break-*`.
+- Lengths are in ems of the reader's base size, or percentages.
+- `display: none` content is left out of `text`.
+- Matching has a work limit, so a hostile sheet cannot make it quadratic
+  without bound.
+
+## Alternatives
+- **A tree with styles attached.** Keeps everything, but both viewers would
+  flatten it again, and it is awkward to send between processes.
+- **Plain text only.** Loses headings, emphasis and link positions.
+- **Adopt LibCSS.** Complete, but a C dependency for what is a small subset.
+
+## Not included
+Layout, pagination, fonts, shaping, floats, positioning, generated content,
+tables beyond rows of text, SVG documents as blocks. Percent margins of outer
+elements are not added up. `font-family` keeps only the first name. Of the old
+HTML presentation attributes only `align`, `<font>` and MOBI's paragraph
+`width` and `height` are read.

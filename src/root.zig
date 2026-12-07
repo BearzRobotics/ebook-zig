@@ -8,6 +8,9 @@ pub const zip = @import("zip.zig");
 pub const detect = @import("detect.zig");
 pub const publication = @import("publication.zig");
 pub const Publication = publication.Publication;
+/// Content documents as blocks with computed styles (`Publication.blocks`).
+pub const blocks = @import("blocks.zig");
+pub const style = @import("style/style.zig");
 pub const css = struct {
     pub const tokenizer = @import("css/tokenizer.zig");
     pub const parser = @import("css/parser.zig");
@@ -87,5 +90,6 @@ test {
     _ = @import("formats/daisy/book.zig");
     _ = xmldoc;
     _ = @import("text.zig");
+    _ = @import("blocks_test.zig");
     _ = @import("formats/mobi/split.zig");
 }

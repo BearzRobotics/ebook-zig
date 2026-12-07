@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Computed styles for a small set of properties (decision 0007): the cascade
+//! and inheritance of CSS Cascading and Inheritance Level 4, with a default
+//! sheet simplified from the HTML Standard's "Rendering" section. No layout.
+//!
+//! Lengths are in ems of the reader's base font size (16px = 1em), or
+//! percentages of the width laid out into.
+
+const std = @import("std");
+const mem = std.mem;
+
+const css = @import("../css/parser.zig");
+const Limits = @import("../limits.zig").Limits;
+const xmldoc = @import("../xmldoc.zig");
+pub const selector = @import("selector.zig");
+
+pub const Length = union(enum) {
+    em: f32,
+    percent: f32,
+};
+
+pub const Display = enum { @"inline", block, list_item, none };
+pub const Align = enum { start, left, right, center, justify };
+pub const Break = enum { auto, page, avoid };
+pub const Color = struct { r: u8, g: u8, b: u8, a: u8 = 255 };
+
+pub const Computed = struct {
+    // Inherited.
+    /// As written, for example `"Times New Roman", serif`; "" for the reader's.
+    font_family: []const u8 = "",
+    font_size: f32 = 1,
+    /// 100 to 900.
+    font_weight: u16 = 400,
+    italic: bool = false,
+    /// Null for the reader's own colour.
+    color: ?Color = null,
+    text_align: Align = .start,
+    text_indent: Length = .{ .em = 0 },
+    /// `white-space: pre` or `pre-wrap`.
+    preformatted: bool = false,
+
+    // Not inherited.
+    display: Display = .@"inline",
+    margin_top: Length = .{ .em = 0 },
+    margin_right: Length = .{ .em = 0 },
+    margin_bottom: Length = .{ .em = 0 },
+    margin_left: Length = .{ .em = 0 },
+    break_before: Break = .auto,
+    break_after: Break = .auto,
+
+    /// What a child starts from.
+    pub fn inherit(parent: Computed) Computed {
+        return .{
+            .font_family = parent.font_family,
+            .font_size = parent.font_size,
+            .font_weight = parent.font_weight,
+            .italic = parent.italic,
+            .color = parent.color,
+            .text_align = parent.text_align,
+            .text_indent = parent.text_indent,
+            .preformatted = parent.preformatted,
+        };
+    }
+};
+
+const Property = enum {
+    display,
+    font_family,
+    font_size,
+    font_weight,
+    font_style,
+    color,
+    text_align,
+    text_indent,
+    white_space,
+    margin_top,
+    margin_right,
+    margin_bottom,
+    margin_left,
+    break_before,
+    break_after,
+};
+
+const Declaration = struct {
+    property: Property,
+    /// Without white space around it.
+    value: []const css.Value,
+    important: bool,
+};
+
+const Rule = struct {
+    selector: selector.Selector,
+    declarations: []const Declaration,
+    /// 0 for the default sheet, 1 for the book's.
+    origin: u1,
+    order: u32,
+};
+
+/// Selectors beyond these are not kept.
+const max_rules = 20_000;
+/// Work allowed for matching in one document.
+pub const max_match_steps = 20_000_000;
+
+const default_sheet =
+    \\html,body,div,p,h1,h2,h3,h4,h5,h6,ul,ol,dl,dt,dd,blockquote,pre,table,caption,thead,tbody,tfoot,tr,
+    \\section,article,aside,nav,header,footer,main,figure,figcaption,hr,address,center,details,summary,form,fieldset {display:block}
+    \\li {display:list-item}
+    \\head,script,style,template,title,meta,link,[hidden] {display:none}
+    \\p,ul,ol,dl,pre,figure,blockquote {margin-top:1em;margin-bottom:1em}
+    \\blockquote,figure {margin-left:40px;margin-right:40px}
+    \\ul,ol,dd {margin-left:40px}
+    \\h1 {font-size:2em;margin:.67em 0} h2 {font-size:1.5em;margin:.83em 0} h3 {font-size:1.17em;margin:1em 0}
+    \\h4 {margin:1.33em 0} h5 {font-size:.83em;margin:1.67em 0} h6 {font-size:.67em;margin:2.33em 0}
+    \\h1,h2,h3,h4,h5,h6,b,strong,th {font-weight:bold}
+    \\i,em,cite,var,dfn,address {font-style:italic}
+    \\code,kbd,samp,tt,pre {font-family:monospace}
+    \\pre {white-space:pre}
+    \\small,sub,sup {font-size:smaller} big {font-size:larger}
+    \\center,th,caption {text-align:center}
+    \\.mbp-pagebreak {display:block;page-break-before:always}
+;
+
+/// The rules that apply to one document. Everything is in the arena it was
+/// given.
+pub const Sheets = struct {
+    a: mem.Allocator,
+    limits: Limits,
+    rules: std.ArrayList(Rule) = .empty,
+    by_id: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+    by_class: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+    by_type: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+    other: std.ArrayList(u32) = .empty,
+    steps: u64 = max_match_steps,
+
+    pub fn init(a: mem.Allocator, limits: Limits) error{OutOfMemory}!Sheets {
+        var s: Sheets = .{ .a = a, .limits = limits };
+        try s.add(default_sheet, 0);
+        return s;
+    }
+
+    /// Adds a style sheet of the book, after the ones already added. One that
+    /// cannot be parsed within the limits is ignored.
+    pub fn addAuthor(s: *Sheets, bytes: []const u8) error{OutOfMemory}!void {
+        return s.add(bytes, 1);
+    }
+
+    fn add(s: *Sheets, bytes: []const u8, origin: u1) error{OutOfMemory}!void {
+        // The parse result lives as long as the arena.
+        const sheet = css.parse(.stylesheet, s.a, bytes, "", s.limits, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        try s.addRules(sheet.value, origin);
+    }
+
+    fn addRules(s: *Sheets, rules: []const css.Rule, origin: u1) error{OutOfMemory}!void {
+        for (rules) |rule| {
+            if (rule.kind == .at) {
+                if (std.ascii.eqlIgnoreCase(rule.name, "media") and forScreen(rule.prelude)) try s.addRules(rule.rules, origin);
+                continue;
+            }
+            if (rule.kind != .qualified or rule.declarations.len == 0) continue;
+            var selectors: std.ArrayList(selector.Selector) = .empty;
+            try selector.parse(s.a, &selectors, rule.prelude);
+            if (selectors.items.len == 0) continue;
+            var declarations: std.ArrayList(Declaration) = .empty;
+            for (rule.declarations) |d| try expand(s.a, &declarations, d);
+            if (declarations.items.len == 0) continue;
+            for (selectors.items) |sel| {
+                if (s.rules.items.len >= max_rules) return;
+                const n: u32 = @intCast(s.rules.items.len);
+                try s.rules.append(s.a, .{ .selector = sel, .declarations = declarations.items, .origin = origin, .order = n });
+                try s.file(sel, n);
+            }
+        }
+    }
+
+    /// Indexed by the rarest thing the last compound asks for.
+    fn file(s: *Sheets, sel: selector.Selector, n: u32) error{OutOfMemory}!void {
+        var key: []const u8 = "";
+        var map: ?*std.StringHashMapUnmanaged(std.ArrayList(u32)) = null;
+        var rank: u8 = 0;
+        for (sel.last()) |t| switch (t) {
+            .id => |v| {
+                key = v;
+                map = &s.by_id;
+                rank = 3;
+            },
+            .class => |v| if (rank < 2) {
+                key = v;
+                map = &s.by_class;
+                rank = 2;
+            },
+            .type => |v| if (rank < 1) {
+                key = v;
+                map = &s.by_type;
+                rank = 1;
+            },
+            else => {},
+        };
+        const list = if (map) |m| blk: {
+            const slot = try m.getOrPut(s.a, key);
+            if (!slot.found_existing) slot.value_ptr.* = .empty;
+            break :blk slot.value_ptr;
+        } else &s.other;
+        try list.append(s.a, n);
+    }
+
+    const Winner = struct {
+        /// Importance, origin, style attribute, specificity and order.
+        weight: u128 = 0,
+        value: ?[]const css.Value = null,
+    };
+
+    /// The computed style of `node`. `root_size` is the font size of the root
+    /// element, for `rem`. `hints` are what presentation attributes ask for,
+    /// below anything a sheet says. `temp` holds the parsed `style` attribute.
+    pub fn compute(s: *Sheets, temp: mem.Allocator, node: *const selector.Node, parent: Computed, root_size: f32, hints: []const u8) error{OutOfMemory}!Computed {
+        var winners: [std.enums.values(Property).len]Winner = @splat(.{});
+
+        if (hints.len != 0) try s.inline_(temp, hints, 1, &winners);
+
+        const el = node.element;
+        if (el.attr("id")) |id| try s.apply(s.by_id.get(id), node, &winners);
+        if (el.attr("class")) |classes| {
+            var it = mem.tokenizeAny(u8, classes, " \t\r\n\x0c");
+            while (it.next()) |class| {
+                try s.apply(s.by_class.get(class), node, &winners);
+            }
+        }
+        try s.apply(s.by_type.get(el.name.local), node, &winners);
+        try s.apply(s.other, node, &winners);
+        if (el.attr("style")) |style| try s.inline_(temp, style, 3, &winners);
+
+        var out = parent.inherit();
+        // Other lengths in ems are measured in this.
+        if (winners[@backingInt(Property.font_size)].value) |v| fontSize(v, parent.font_size, root_size, &out.font_size);
+        for (std.enums.values(Property)) |property| {
+            if (property == .font_size) continue;
+            const v = winners[@backingInt(property)].value orelse continue;
+            set(&out, property, v, parent, root_size);
+        }
+        return out;
+    }
+
+    fn apply(s: *Sheets, list: ?std.ArrayList(u32), node: *const selector.Node, winners: []Winner) error{OutOfMemory}!void {
+        const found = list orelse return;
+        for (found.items) |n| {
+            // The default sheet is small and always applies.
+            const rule = &s.rules.items[n];
+            // Its rules come first in every list.
+            if (rule.origin == 1 and s.steps == 0) return;
+            var unlimited: u64 = 1 << 20;
+            const steps = if (rule.origin == 0) &unlimited else &s.steps;
+            if (!selector.matches(rule.selector, node, steps)) continue;
+            steps.* -|= rule.declarations.len;
+            for (rule.declarations) |d| {
+                take(&winners[@backingInt(d.property)], weight(d.important, rule.origin, rule.selector.specificity, rule.order), d.value);
+            }
+        }
+    }
+
+    /// Declarations without a selector: presentation hints (level 1, below
+    /// every sheet of the book) and `style` attributes (level 3, above).
+    fn inline_(s: *Sheets, temp: mem.Allocator, text: []const u8, level: u2, winners: []Winner) error{OutOfMemory}!void {
+        const block = css.parse(.block_contents, temp, text, "", s.limits, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        var declarations: std.ArrayList(Declaration) = .empty;
+        for (block.value) |item| if (item == .declaration) try expand(temp, &declarations, item.declaration);
+        for (declarations.items, 0..) |d, i| {
+            const w = if (level == 1) weight(false, 1, 0, 0) else weight(d.important, 2, 0, @intCast(@min(i, std.math.maxInt(u32))));
+            take(&winners[@backingInt(d.property)], w, d.value);
+        }
+    }
+
+    /// `level` is 0 for the default sheet, 1 for the book's, 2 for a `style`
+    /// attribute.
+    fn weight(important: bool, level: u2, specificity: u32, order: u32) u128 {
+        return @as(u128, @intFromBool(important)) << 100 | @as(u128, level) << 90 | @as(u128, specificity) << 40 | @as(u128, order) + 1;
+    }
+
+    fn take(winner: *Winner, w: u128, value: []const css.Value) void {
+        // A later declaration of equal weight wins.
+        if (w >= winner.weight) winner.* = .{ .weight = w, .value = value };
+    }
+};
+
+fn forScreen(prelude: []const css.Value) bool {
+    var alone = true;
+    var matched = false;
+    for (prelude) |v| {
+        if (v != .token) {
+            alone = false;
+        } else switch (v.token.type) {
+            .whitespace => {},
+            .comma => {
+                if (matched and alone) return true;
+                matched = false;
+                alone = true;
+            },
+            .ident => {
+                if (matched) alone = false;
+                if (std.ascii.eqlIgnoreCase(v.token.value, "all") or std.ascii.eqlIgnoreCase(v.token.value, "screen")) matched = true else alone = false;
+            },
+            else => alone = false,
+        }
+    }
+    return matched and alone;
+}
+
+fn isSpace(v: css.Value) bool {
+    return v == .token and v.token.type == .whitespace;
+}
+
+fn trim(values: []const css.Value) []const css.Value {
+    var from: usize = 0;
+    var to = values.len;
+    while (from < to and isSpace(values[from])) from += 1;
+    while (to > from and isSpace(values[to - 1])) to -= 1;
+    return values[from..to];
+}
+
+/// Turns a declaration into the properties it sets.
+fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), d: css.Declaration) error{OutOfMemory}!void {
+    const value = trim(d.value);
+    if (value.len == 0) return;
+    const names = [_]struct { []const u8, Property }{
+        .{ "display", .display },              .{ "font-family", .font_family },
+        .{ "font-size", .font_size },          .{ "font-weight", .font_weight },
+        .{ "font-style", .font_style },        .{ "color", .color },
+        .{ "text-align", .text_align },        .{ "text-indent", .text_indent },
+        .{ "white-space", .white_space },      .{ "margin-top", .margin_top },
+        .{ "margin-right", .margin_right },    .{ "margin-bottom", .margin_bottom },
+        .{ "margin-left", .margin_left },      .{ "break-before", .break_before },
+        .{ "break-after", .break_after },      .{ "page-break-before", .break_before },
+        .{ "page-break-after", .break_after },
+    };
+    for (names) |n| if (std.ascii.eqlIgnoreCase(d.name, n[0])) {
+        return list.append(a, .{ .property = n[1], .value = value, .important = d.important });
+    };
+
+    // The shorthands. Each part is one component value.
+    var parts: std.ArrayList(usize) = .empty;
+    for (value, 0..) |v, i| if (!isSpace(v)) try parts.append(a, i);
+    if (std.ascii.eqlIgnoreCase(d.name, "margin")) {
+        const n = parts.items.len;
+        if (n > 4) return;
+        const pick = [4][4]usize{ .{ 0, 0, 0, 0 }, .{ 0, 1, 0, 1 }, .{ 0, 1, 2, 1 }, .{ 0, 1, 2, 3 } };
+        for ([_]Property{ .margin_top, .margin_right, .margin_bottom, .margin_left }, pick[n - 1]) |property, which| {
+            const at = parts.items[which];
+            try list.append(a, .{ .property = property, .value = value[at .. at + 1], .important = d.important });
+        }
+    } else if (std.ascii.eqlIgnoreCase(d.name, "font")) {
+        // `[style || weight]* size [/ line-height] family`.
+        var style: ?usize = null;
+        var heavy: ?usize = null;
+        var size: ?usize = null;
+        var i: usize = 0;
+        while (i < parts.items.len) : (i += 1) {
+            const v = value[parts.items[i]];
+            if (keyword(v)) |k| {
+                if (eqlAny(k, &.{ "italic", "oblique" })) style = parts.items[i];
+                if (eqlAny(k, &.{ "bold", "bolder", "lighter" })) heavy = parts.items[i];
+                if (fontKeyword(k) == null) continue;
+            } else if (v == .token and v.token.type == .number and v.token.number >= 100) {
+                heavy = parts.items[i];
+                continue;
+            }
+            size = i;
+            break;
+        }
+        var family = (size orelse return) + 1;
+        if (family < parts.items.len and delim(value[parts.items[family]], "/")) family += 2;
+        if (family >= parts.items.len) return;
+        const at = parts.items[size.?];
+        const normal: []const css.Value = &.{.{ .token = .{ .type = .ident, .start = 0, .end = 0, .value = "initial" } }};
+        try list.append(a, .{ .property = .font_style, .value = if (style) |s| value[s .. s + 1] else normal, .important = d.important });
+        try list.append(a, .{ .property = .font_weight, .value = if (heavy) |h| value[h .. h + 1] else normal, .important = d.important });
+        try list.append(a, .{ .property = .font_size, .value = value[at .. at + 1], .important = d.important });
+        try list.append(a, .{ .property = .font_family, .value = value[parts.items[family]..], .important = d.important });
+    }
+}
+
+fn keyword(v: css.Value) ?[]const u8 {
+    return if (v == .token and v.token.type == .ident) v.token.value else null;
+}
+
+fn delim(v: css.Value, c: []const u8) bool {
+    return v == .token and v.token.type == .delim and mem.eql(u8, v.token.value, c);
+}
+
+fn eqlAny(text: []const u8, options: []const []const u8) bool {
+    for (options) |o| if (std.ascii.eqlIgnoreCase(text, o)) return true;
+    return false;
+}
+
+/// CSS Fonts 4: the absolute size keywords relative to `medium`.
+fn fontKeyword(k: []const u8) ?f32 {
+    const sizes = [_]struct { []const u8, f32 }{
+        .{ "xx-small", 0.5625 }, .{ "x-small", 0.625 }, .{ "small", 0.8125 }, .{ "medium", 1 },
+        .{ "large", 1.125 },     .{ "x-large", 1.5 },   .{ "xx-large", 2 },   .{ "xxx-large", 3 },
+    };
+    for (sizes) |s| if (std.ascii.eqlIgnoreCase(k, s[0])) return s[1];
+    return null;
+}
+
+fn clamp(v: f64) f32 {
+    if (std.math.isNan(v)) return 0;
+    return @floatCast(std.math.clamp(v, -1000, 1000));
+}
+
+/// A length or percentage; `em` is what an `em` unit is worth.
+fn length(v: css.Value, em: f32, root_size: f32) ?Length {
+    if (v != .token) return null;
+    const t = v.token;
+    switch (t.type) {
+        .percentage => return .{ .percent = clamp(t.number) },
+        .number => return if (t.number == 0) .{ .em = 0 } else null,
+        .dimension => {
+            const units = [_]struct { []const u8, f64 }{
+                .{ "px", 1.0 / 16.0 }, .{ "pt", 1.0 / 12.0 }, .{ "pc", 1 },
+                .{ "in", 6 },          .{ "cm", 6.0 / 2.54 }, .{ "mm", 0.6 / 2.54 },
+            };
+            for (units) |u| if (std.ascii.eqlIgnoreCase(t.value, u[0])) return .{ .em = clamp(t.number * u[1]) };
+            if (std.ascii.eqlIgnoreCase(t.value, "em")) return .{ .em = clamp(t.number * em) };
+            if (std.ascii.eqlIgnoreCase(t.value, "ex")) return .{ .em = clamp(t.number * em * 0.5) };
+            if (std.ascii.eqlIgnoreCase(t.value, "rem")) return .{ .em = clamp(t.number * root_size) };
+            return null;
+        },
+        else => return null,
+    }
+}
+
+fn fontSize(value: []const css.Value, parent: f32, root_size: f32, out: *f32) void {
+    const v = value[0];
+    var size: ?f32 = null;
+    if (keyword(v)) |k| {
+        if (eqlAny(k, &.{ "inherit", "unset" })) size = parent;
+        if (std.ascii.eqlIgnoreCase(k, "initial")) size = 1;
+        if (std.ascii.eqlIgnoreCase(k, "smaller")) size = parent / 1.2;
+        if (std.ascii.eqlIgnoreCase(k, "larger")) size = parent * 1.2;
+        if (fontKeyword(k)) |f| size = f;
+    } else if (length(v, parent, root_size)) |l| {
+        size = switch (l) {
+            .em => |e| e,
+            .percent => |p| parent * p / 100,
+        };
+    }
+    if (size) |s| if (s >= 0) {
+        out.* = @min(s, 100);
+    };
+}
+
+fn set(out: *Computed, property: Property, value: []const css.Value, parent: Computed, root_size: f32) void {
+    const v = value[0];
+    const initial: Computed = .{};
+    if (keyword(v)) |k| {
+        const inherited = switch (property) {
+            .display, .margin_top, .margin_right, .margin_bottom, .margin_left, .break_before, .break_after => false,
+            else => true,
+        };
+        const from: ?Computed = if (std.ascii.eqlIgnoreCase(k, "inherit")) parent else if (std.ascii.eqlIgnoreCase(k, "initial")) initial else if (std.ascii.eqlIgnoreCase(k, "unset")) (if (inherited) parent else initial) else null;
+        if (from) |f| {
+            switch (property) {
+                .display => out.display = f.display,
+                .font_family => out.font_family = f.font_family,
+                .font_size => {},
+                .font_weight => out.font_weight = f.font_weight,
+                .font_style => out.italic = f.italic,
+                .color => out.color = f.color,
+                .text_align => out.text_align = f.text_align,
+                .text_indent => out.text_indent = f.text_indent,
+                .white_space => out.preformatted = f.preformatted,
+                .margin_top => out.margin_top = f.margin_top,
+                .margin_right => out.margin_right = f.margin_right,
+                .margin_bottom => out.margin_bottom = f.margin_bottom,
+                .margin_left => out.margin_left = f.margin_left,
+                .break_before => out.break_before = f.break_before,
+                .break_after => out.break_after = f.break_after,
+            }
+            return;
+        }
+    }
+    switch (property) {
+        .display => if (keyword(v)) |k| {
+            out.display = if (std.ascii.eqlIgnoreCase(k, "none")) .none else if (std.ascii.eqlIgnoreCase(k, "list-item")) .list_item else if (eqlAny(k, &.{ "inline", "inline-block", "contents", "table-cell", "ruby" })) .@"inline" else .block;
+        },
+        .font_family => {
+            // Kept as text; the first name is enough to choose a face.
+            if (v == .token and (v.token.type == .string or v.token.type == .ident)) out.font_family = v.token.value;
+        },
+        .font_size => {},
+        .font_weight => if (keyword(v)) |k| {
+            if (std.ascii.eqlIgnoreCase(k, "normal")) out.font_weight = 400;
+            if (std.ascii.eqlIgnoreCase(k, "bold")) out.font_weight = 700;
+            if (std.ascii.eqlIgnoreCase(k, "bolder")) out.font_weight = if (parent.font_weight < 600) 700 else 900;
+            if (std.ascii.eqlIgnoreCase(k, "lighter")) out.font_weight = if (parent.font_weight > 500) 400 else 100;
+        } else if (v == .token and v.token.type == .number and v.token.number >= 1 and v.token.number <= 1000) {
+            out.font_weight = @intFromFloat(v.token.number);
+        },
+        .font_style => if (keyword(v)) |k| {
+            if (std.ascii.eqlIgnoreCase(k, "normal")) out.italic = false;
+            if (eqlAny(k, &.{ "italic", "oblique" })) out.italic = true;
+        },
+        .color => if (color(v)) |c| {
+            out.color = c;
+        },
+        .text_align => if (keyword(v)) |k| {
+            if (eqlAny(k, &.{ "start", "left", "right", "center", "justify" })) {
+                inline for (.{ Align.start, Align.left, Align.right, Align.center, Align.justify }) |a| {
+                    if (std.ascii.eqlIgnoreCase(k, @tagName(a))) out.text_align = a;
+                }
+            }
+            if (std.ascii.eqlIgnoreCase(k, "end")) out.text_align = .right;
+        },
+        .text_indent => if (length(v, out.font_size, root_size)) |l| {
+            out.text_indent = l;
+        },
+        .white_space => if (keyword(v)) |k| {
+            out.preformatted = eqlAny(k, &.{ "pre", "pre-wrap", "break-spaces" });
+        },
+        inline .margin_top, .margin_right, .margin_bottom, .margin_left => |p| {
+            if (length(v, out.font_size, root_size)) |l| @field(out, @tagName(p)) = l;
+        },
+        inline .break_before, .break_after => |p| if (keyword(v)) |k| {
+            if (eqlAny(k, &.{ "page", "always", "left", "right", "recto", "verso" })) @field(out, @tagName(p)) = .page;
+            if (eqlAny(k, &.{ "avoid", "avoid-page" })) @field(out, @tagName(p)) = .avoid;
+            if (std.ascii.eqlIgnoreCase(k, "auto")) @field(out, @tagName(p)) = .auto;
+        },
+    }
+}
+
+/// CSS Color 4: hex, `rgb()`, and the basic named colours.
+fn color(v: css.Value) ?Color {
+    if (v == .group) {
+        const g = v.group;
+        if (g.open != .function or !eqlAny(g.name, &.{ "rgb", "rgba" })) return null;
+        var channels = [4]f64{ 0, 0, 0, 1 };
+        var n: usize = 0;
+        for (g.values) |c| {
+            if (c != .token) return null;
+            const t = c.token;
+            if (t.type == .whitespace or t.type == .comma or delim(c, "/")) continue;
+            if (n == 4 or (t.type != .number and t.type != .percentage)) return null;
+            channels[n] = if (t.type == .percentage) t.number / 100 * @as(f64, if (n == 3) 1 else 255) else t.number;
+            n += 1;
+        }
+        if (n < 3) return null;
+        const byte = struct {
+            fn of(x: f64) u8 {
+                if (std.math.isNan(x)) return 0;
+                return @intFromFloat(std.math.clamp(@round(x), 0, 255));
+            }
+        }.of;
+        return .{ .r = byte(channels[0]), .g = byte(channels[1]), .b = byte(channels[2]), .a = byte(channels[3] * 255) };
+    }
+    const t = v.token;
+    if (t.type == .hash) {
+        const h = t.value;
+        if (h.len != 3 and h.len != 4 and h.len != 6 and h.len != 8) return null;
+        var out = [4]u8{ 0, 0, 0, 255 };
+        const wide = h.len > 4;
+        const count = if (wide) h.len / 2 else h.len;
+        for (0..count) |i| {
+            const digits = if (wide) h[i * 2 ..][0..2] else h[i..][0..1];
+            var x: u8 = 0;
+            for (digits) |c| x = x * 16 + (std.fmt.charToDigit(c, 16) catch return null);
+            out[i] = if (wide) x else x * 17;
+        }
+        return .{ .r = out[0], .g = out[1], .b = out[2], .a = out[3] };
+    }
+    if (t.type != .ident) return null;
+    const named = [_]struct { []const u8, u24 }{
+        .{ "black", 0x000000 },   .{ "silver", 0xc0c0c0 }, .{ "gray", 0x808080 }, .{ "grey", 0x808080 },
+        .{ "white", 0xffffff },   .{ "maroon", 0x800000 }, .{ "red", 0xff0000 },  .{ "purple", 0x800080 },
+        .{ "fuchsia", 0xff00ff }, .{ "green", 0x008000 },  .{ "lime", 0x00ff00 }, .{ "olive", 0x808000 },
+        .{ "yellow", 0xffff00 },  .{ "navy", 0x000080 },   .{ "blue", 0x0000ff }, .{ "teal", 0x008080 },
+        .{ "aqua", 0x00ffff },    .{ "orange", 0xffa500 },
+    };
+    for (named) |n| if (std.ascii.eqlIgnoreCase(t.value, n[0])) {
+        return .{ .r = @intCast(n[1] >> 16), .g = @intCast(n[1] >> 8 & 0xff), .b = @intCast(n[1] & 0xff) };
+    };
+    return null;
+}

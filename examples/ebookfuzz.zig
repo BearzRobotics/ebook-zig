@@ -91,6 +91,26 @@ fn exercise(gpa: mem.Allocator, input: []const u8) !void {
         };
         gpa.free(data);
     }
+    for (p.sections[0..@min(p.sections.len, 20)]) |section| {
+        var b = p.blocks(gpa, section.document orelse continue, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        defer b.deinit();
+        // Ranges stay inside the text and in order.
+        var at: u32 = 0;
+        for (b.blocks) |block| {
+            if (block.start < at or block.end < block.start or block.end > b.text.len) @panic("block range");
+            at = block.end;
+            var from = block.start;
+            for (block.runs) |r| {
+                if (r.start != from or r.end < r.start or r.end > block.end) @panic("run range");
+                from = r.end;
+            }
+        }
+        for (b.anchors) |anchor| if (anchor.offset > b.text.len) @panic("anchor");
+        if (!std.unicode.utf8ValidateSlice(b.text)) @panic("not UTF-8");
+    }
     var timeline = try ebook.playback.Timeline.build(gpa, &p, null);
     defer timeline.deinit();
     var player = ebook.playback.Player.init(&timeline);
@@ -108,10 +128,12 @@ fn damage(gpa: mem.Allocator, random: std.Random, original: []const u8) ![]u8 {
     errdefer out.deinit(gpa);
     try out.appendSlice(gpa, original);
     const words = [_][]const u8{
-        "\x00\x00\x00\x00", "\xff\xff\xff\xff", "\x7f\xff\xff\xff", "\x80\x00",     "<",           ">",
-        "\"",               "'",                "</p>",             "<a href='#'>", "#",           "%",
-        "..",               "/",                "{",                "(",            "url(",        "@import ",
-        "&#x10FFFF;",       "id=\"a\"",         "idref=\"a\"",      "fallback=\"",  "npt=9999999", "99999999999999999999",
+        "\x00\x00\x00\x00", "\xff\xff\xff\xff", "\x7f\xff\xff\xff", "\x80\x00",     "<",                           ">",
+        "\"",               "'",                "</p>",             "<a href='#'>", "#",                           "%",
+        "..",               "/",                "{",                "(",            "url(",                        "@import ",
+        "&#x10FFFF;",       "id=\"a\"",         "idref=\"a\"",      "fallback=\"",  "npt=9999999",                 "99999999999999999999",
+        "<img src='x'/>",   "<br/>",            "<pre>",            "<hr/>",        " ~ + > ",                     ":first-child",
+        "display:none;",    "margin:9e99em;",   "font:1px/",        "<table><tr>",  "<ol start='4294967295'><li>",
     };
     for (0..random.intRangeAtMost(u8, 1, 8)) |_| {
         const len = out.items.len;

@@ -6,15 +6,15 @@ map; `docs/roadmap.md` what is next.
 
 ## State
 
-All roadmap stages are done on branch `zip64-and-fonts`, **not pushed and not
-merged**. `zig build test` (add `-Dcapi` for the C tests) and
+All roadmap stages are done and merged into local `main`, **not pushed**.
+`zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.
 
 No format is complete in the sense of SPEC §13.
 
 ## Waiting for the maintainer
 
-- Review and merge or push the branch.
+- Push `main` when wanted.
 - Decisions 0005 (playback interface) and 0006 (validation) were implemented
   without a separate review.
 - Unicode 18.0.0 tables were added to the tree (Unicode License V3).

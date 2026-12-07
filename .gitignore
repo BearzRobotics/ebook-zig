@@ -1,7 +1,6 @@
 tests/corpus/*
 !tests/corpus/README.md
-!tests/corpus/daisy/
-tests/corpus/daisy/*
-!tests/corpus/daisy/SHA256SUMS
+!tests/corpus/gutenberg-ids.txt
+!tests/corpus/SHA256SUMS
 .zig-cache/
 zig-out/

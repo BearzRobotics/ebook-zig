@@ -2,7 +2,23 @@
 
 Real publications used by `tests/survey.sh`. **The files themselves are not part
 of the repository** (`.gitignore`): their licenses are the publishers', not
-ours. Re-fetch with the URLs below; `daisy/SHA256SUMS` records what was tested.
+ours. Fetch them with `tests/fetch-corpus.sh`; `SHA256SUMS` records what was
+tested.
+
+## public/
+
+| Directory | Source | Terms |
+|---|---|---|
+| `gutenberg/` | Project Gutenberg's generated files, from its rsync mirror (`aleph.gutenberg.org::gutenberg-epub`), for the books in `gutenberg-ids.txt` (20 languages). EPUB 2, EPUB 3, MOBI and KF8 of each. | Public domain in the USA; Project Gutenberg's license text applies to redistribution. |
+| `idpf/` | https://github.com/IDPF/epub3-samples, release 20230704 | Per sample, mostly CC BY-SA; see that repository. |
+| `w3c-epub-tests/` | https://github.com/w3c/epub-tests, packed from `tests/` | W3C licenses; see its `LICENSE.md`. |
+| `epubcheck/` | https://github.com/w3c/epubcheck v5.4.0 test resources, packed | BSD-3-Clause. **Many are invalid on purpose**, so failures here are not by themselves bugs. |
+
+Not used: Standard Ebooks, whose `robots.txt` bars Claude's user agents from
+downloads and whose bulk downloads are for patrons.
+
+Not found yet: any MOBI using HUFF/CDIC from a source checked for it, and more
+than one DAISY 3 book.
 
 ## daisy/
 
@@ -19,7 +35,8 @@ them before redistributing anything.
 | `are-you-ready-z3986.zip` | DAISY 3 (Z39.86-2005): OEB 1.2 `.opf`, `.ncx`, SMIL, DTBook |
 | `great-painters-dtbook-2005-3.zip` | DTBook XML only, not a complete book |
 
-Skipped for size: `valentin-hauy.zip` (124 MB), `frontpage-202-complete.zip` (603 MB).
+| `valentin-hauy.zip`, `frontpage-202-complete.zip` | Larger DAISY 2.02 books (124 MB, 603 MB) |
+| `valentin-hauy.epub` | EPUB 2 version of the same book |
 
 ## Private library
 

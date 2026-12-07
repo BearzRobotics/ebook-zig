@@ -150,6 +150,8 @@ const Builder = struct {
     words: std.StringHashMapUnmanaged(void) = .empty,
     time: u64 = 0,
     complete: bool = true,
+    /// Bytes of overlay read so far.
+    spent: u64 = 0,
 
     const OOM = mem.Allocator.Error;
 
@@ -199,6 +201,12 @@ const Builder = struct {
             .mobi => |m| m.limits,
             .kf8 => |k| k.mobi.limits,
         };
+        // Many resources may name one large file, so the total is bounded.
+        b.spent +|= bytes.len;
+        if (b.spent > limits.max_inflated_bytes) {
+            Diagnostic.report(diag, .limit_inflated_bytes, path, null);
+            return error.LimitExceeded;
+        }
         var doc = try smil.parse(b.gpa, bytes, path, limits, diag);
         defer doc.deinit();
         const base = path[0 .. mem.lastIndexOfScalar(u8, path, '/') orelse 0];

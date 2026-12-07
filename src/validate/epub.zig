@@ -32,6 +32,8 @@ const mathml_ns = "http://www.w3.org/1998/Math/MathML";
 pub fn check(gpa: mem.Allocator, c: *Collector, bytes: []const u8, limits: Limits, diag: *Diagnostic) Error!void {
     var epub = try Epub.open(gpa, bytes, limits, diag);
     defer epub.deinit();
+    // Checking reads every file; the total stays bounded.
+    epub.archive.metered = true;
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     var k: Checker = .{ .gpa = gpa, .a = scratch.allocator(), .c = c, .epub = &epub, .pkg = &epub.package, .limits = limits };
@@ -269,7 +271,7 @@ const Checker = struct {
                     if (slot.found_existing) try k.add(.duplicate_href, path, item.href) else slot.value_ptr.* = @intCast(i);
                     if (mem.eql(u8, p, pkg.path)) try k.add(.manifest_item, path, "lists the package document itself");
                     if (mem.startsWith(u8, p, "META-INF/")) try k.add(.manifest_item, path, "lists a file of META-INF");
-                    if (try k.epub.archive.findNormalized(p) == null) try k.add(.missing_resource, path, p);
+                    if (try k.epub.archive.findNormalized(k.gpa, p) == null) try k.add(.missing_resource, path, p);
                 },
                 .remote => {
                     if (std.ascii.startsWithIgnoreCase(item.href, "data:") or std.ascii.startsWithIgnoreCase(item.href, "file:")) {
@@ -444,7 +446,7 @@ const Checker = struct {
     }
 
     fn read(k: *Checker, item: *const package.Item) Error!?[]u8 {
-        if (item.location != .archive or try k.epub.archive.findNormalized(item.location.archive) == null) return null;
+        if (item.location != .archive or try k.epub.archive.findNormalized(k.gpa, item.location.archive) == null) return null;
         var diag: Diagnostic = .{};
         return k.epub.readItem(k.gpa, item, &diag) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -829,7 +831,7 @@ const Checker = struct {
             .archive => |target| {
                 if (ref.href.len == 0) return;
                 if (mem.indexOfScalar(u8, ref.href, '?') != null) try k.add(.bad_url, from, "query in a relative URL");
-                if (try k.epub.archive.findNormalized(target) == null) return k.add(.missing_resource, from, ref.href);
+                if (try k.epub.archive.findNormalized(k.gpa, target) == null) return k.add(.missing_resource, from, ref.href);
                 const i = k.items.get(try k.norm(target)) orelse {
                     if (!mem.eql(u8, target, k.pkg.path)) try k.add(.undeclared_resource, from, ref.href);
                     return;
@@ -1003,7 +1005,7 @@ const Checker = struct {
                     if (clip.begin_us != null and clip.end_us != null and clip.end_us.? <= clip.begin_us.?)
                         try k.add(.media_overlay, path, "clip ends before it begins");
                     switch (try package.resolveHref(scratch.allocator(), base, clip.src)) {
-                        .archive => |t| if (try k.epub.archive.findNormalized(t) == null) {
+                        .archive => |t| if (try k.epub.archive.findNormalized(k.gpa, t) == null) {
                             try k.add(.missing_resource, path, clip.src);
                         } else if (k.items.get(try fold.nfdUtf8(scratch.allocator(), t))) |i| {
                             // §9.2.2: overlay audio is a core media type.

@@ -17,9 +17,12 @@ pub const Limits = struct {
     /// Largest single entry after decompression. The size a ZIP header
     /// declares is checked against this before anything is allocated.
     max_entry_bytes: u64 = 512 * mib,
-    /// Total bytes inflated over the life of one `Archive`, repeats included.
-    /// This bounds the work a publication can cause by listing a huge
-    /// resource many times or by being read many times.
+    /// The most that one job may unpack, repeats included: opening a
+    /// publication, validating it, or building its audio timeline. This bounds
+    /// the work a book can cause by listing a huge resource many times.
+    /// Reading resources of an open publication is not counted; each read is
+    /// bounded by `max_entry_bytes`. A `zip.Archive` used directly counts
+    /// every read unless sealed.
     max_inflated_bytes: u64 = 4 * gib,
     /// XML nesting depth, forwarded to xml-zig's `max_depth`.
     max_xml_depth: u32 = 256,

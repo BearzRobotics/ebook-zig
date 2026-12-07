@@ -202,6 +202,8 @@ pub fn validate(gpa: mem.Allocator, bytes: []const u8, limits: Limits) error{Out
 fn checkOther(gpa: mem.Allocator, c: *Collector, bytes: []const u8, limits: Limits, diag: *Diagnostic) Error!void {
     var p = try publication.Publication.open(gpa, bytes, limits, diag);
     defer p.deinit();
+    // Overlays are read one after another; the total stays bounded.
+    if (p.containerArchive()) |a| a.metered = true;
     if (p.problem) |d| try c.diagnostic(.unreadable, d);
     if (p.metadata.titles.len == 0) try c.add(.required_metadata, "", "no title");
     try checkTargets(c, p.toc);

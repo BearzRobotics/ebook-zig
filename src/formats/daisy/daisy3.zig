@@ -175,7 +175,9 @@ pub const Book = struct {
         };
         const bytes = try owned.read(gpa, entry, diag);
         defer gpa.free(bytes);
-        const pkg = try Package.parse(gpa, bytes, entry.name, owned.limits, diag);
+        var pkg = try Package.parse(gpa, bytes, entry.name, owned.limits, diag);
+        errdefer pkg.deinit();
+        try owned.seal();
         return .{ .archive = owned, .package = pkg };
     }
 

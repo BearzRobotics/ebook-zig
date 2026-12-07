@@ -206,6 +206,8 @@ pub const Publication = struct {
             .problem = unassembled,
         };
         var b: Builder = .{ .a = arena.allocator(), .gpa = gpa, .p = &p };
+        // Building the model reads many files; the total stays bounded.
+        if (archiveOf(&source)) |a| a.metered = true;
         switch (source) {
             .epub => |*e| try b.epub(e),
             .daisy => |*d| try b.daisyBook(d),
@@ -213,9 +215,24 @@ pub const Publication = struct {
             .mobi => |*m| try b.mobi(m),
             .kf8 => |*k| try b.kf8Book(k),
         }
+        if (archiveOf(&source)) |a| try a.seal();
         p.arena = arena;
         p.source = source;
         return p;
+    }
+
+    /// The container of the formats that have one.
+    pub fn containerArchive(p: *Publication) ?*zip.Archive {
+        return archiveOf(&p.source);
+    }
+
+    fn archiveOf(source: *Source) ?*zip.Archive {
+        return switch (source.*) {
+            .epub => |*e| &e.archive,
+            .daisy => |*d| &d.archive,
+            .daisy3 => |*d| &d.archive,
+            .mobi, .kf8 => null,
+        };
     }
 
     pub fn deinit(p: *Publication) void {
@@ -225,7 +242,13 @@ pub const Publication = struct {
     }
 
     /// The bytes of `resources[index]`, which the caller frees. EPUB font
-    /// obfuscation is undone; a MOBI book's text is converted to XHTML.
+    /// obfuscation is undone; a MOBI book's text is converted to XHTML, anew
+    /// on each call.
+    ///
+    /// Several threads may call this on one publication at once, each with its
+    /// own `diag`, and with an allocator that allows it if they share one.
+    /// Each call is bounded by `Limits.max_entry_bytes`; there is no total, so
+    /// reading again cannot run out.
     pub fn read(p: *Publication, gpa: mem.Allocator, index: u32, diag: ?*Diagnostic) Error![]u8 {
         if (index >= p.resources.len) {
             Diagnostic.report(diag, .zip_entry_not_found, "", null);

@@ -90,7 +90,12 @@ pub const Archive = struct {
     /// In central-directory order.
     entries: []Entry,
     index: std.StringHashMapUnmanaged(u32),
+    /// Counted against `Limits.max_inflated_bytes` while `metered`.
     inflated_total: u64 = 0,
+    /// Whether `read` counts what it unpacks. A plain archive does. The format
+    /// readers `seal` theirs once a publication is open, so that re-reading
+    /// cannot run out, and meter again while they work through many entries.
+    metered: bool = true,
     /// For `findNormalized`; keys are owned.
     normal_index: ?std.StringHashMapUnmanaged(u32) = null,
     /// Built on the first `findIgnoreCase` miss; see there.
@@ -267,22 +272,7 @@ pub const Archive = struct {
     /// null. The folded index is built once, on the first miss.
     pub fn findIgnoreCase(a: *Archive, name: []const u8) mem.Allocator.Error!?*const Entry {
         if (a.find(name)) |e| return e;
-        if (a.fold_index == null) {
-            var map: std.StringHashMapUnmanaged(?u32) = .empty;
-            errdefer map.deinit(a.gpa);
-            try map.ensureTotalCapacity(a.gpa, @intCast(a.entries.len));
-            for (a.entries, 0..) |e, i| {
-                const key = try a.gpa.alloc(u8, e.name.len);
-                _ = std.ascii.lowerString(key, e.name);
-                a.fold_keys.append(a.gpa, key) catch |err| {
-                    a.gpa.free(key);
-                    return err;
-                };
-                const slot = map.getOrPutAssumeCapacity(key);
-                slot.value_ptr.* = if (slot.found_existing) null else @intCast(i);
-            }
-            a.fold_index = map;
-        }
+        if (a.fold_index == null) try a.buildFoldIndex();
         var buf: [512]u8 = undefined;
         if (name.len > buf.len) return null;
         const key = std.ascii.lowerString(buf[0..name.len], name);
@@ -290,27 +280,56 @@ pub const Archive = struct {
         return &a.entries[i];
     }
 
+    /// Stops metering and builds the lookup indexes now. After this, `find`,
+    /// `findIgnoreCase`, `findNormalized` and `read` change nothing in the
+    /// archive, so several threads may call them at once.
+    pub fn seal(a: *Archive) mem.Allocator.Error!void {
+        if (a.fold_index == null) try a.buildFoldIndex();
+        if (a.normal_index == null) try a.buildNormalIndex();
+        a.metered = false;
+    }
+
+    fn buildFoldIndex(a: *Archive) mem.Allocator.Error!void {
+        var map: std.StringHashMapUnmanaged(?u32) = .empty;
+        errdefer map.deinit(a.gpa);
+        try map.ensureTotalCapacity(a.gpa, @intCast(a.entries.len));
+        for (a.entries, 0..) |e, i| {
+            const key = try a.gpa.alloc(u8, e.name.len);
+            _ = std.ascii.lowerString(key, e.name);
+            a.fold_keys.append(a.gpa, key) catch |err| {
+                a.gpa.free(key);
+                return err;
+            };
+            const slot = map.getOrPutAssumeCapacity(key);
+            slot.value_ptr.* = if (slot.found_existing) null else @intCast(i);
+        }
+        a.fold_index = map;
+    }
+
     /// Like `find`, but a name spelled in another Unicode normalization form
     /// (precomposed against decomposed) is found too. Only names that are not
-    /// plain ASCII are compared that way; their index is built once.
-    pub fn findNormalized(a: *Archive, name: []const u8) mem.Allocator.Error!?*const Entry {
+    /// plain ASCII are compared that way; their index is built once. `gpa` is
+    /// for temporary storage.
+    pub fn findNormalized(a: *Archive, gpa: mem.Allocator, name: []const u8) mem.Allocator.Error!?*const Entry {
         if (a.find(name)) |e| return e;
         if (isAscii(name)) return null;
-        if (a.normal_index == null) {
-            var index: std.StringHashMapUnmanaged(u32) = .empty;
-            errdefer freeKeys(a.gpa, &index);
-            for (a.entries, 0..) |e, i| {
-                if (isAscii(e.name)) continue;
-                const key = try fold.nfdUtf8(a.gpa, e.name);
-                errdefer a.gpa.free(key);
-                const slot = try index.getOrPut(a.gpa, key);
-                if (slot.found_existing) a.gpa.free(key) else slot.value_ptr.* = @intCast(i);
-            }
-            a.normal_index = index;
-        }
-        const wanted = try fold.nfdUtf8(a.gpa, name);
-        defer a.gpa.free(wanted);
+        if (a.normal_index == null) try a.buildNormalIndex();
+        const wanted = try fold.nfdUtf8(gpa, name);
+        defer gpa.free(wanted);
         return &a.entries[a.normal_index.?.get(wanted) orelse return null];
+    }
+
+    fn buildNormalIndex(a: *Archive) mem.Allocator.Error!void {
+        var index: std.StringHashMapUnmanaged(u32) = .empty;
+        errdefer freeKeys(a.gpa, &index);
+        for (a.entries, 0..) |e, i| {
+            if (isAscii(e.name)) continue;
+            const key = try fold.nfdUtf8(a.gpa, e.name);
+            errdefer a.gpa.free(key);
+            const slot = try index.getOrPut(a.gpa, key);
+            if (slot.found_existing) a.gpa.free(key) else slot.value_ptr.* = @intCast(i);
+        }
+        a.normal_index = index;
     }
 
     fn freeKeys(gpa: mem.Allocator, index: *std.StringHashMapUnmanaged(u32)) void {
@@ -334,11 +353,13 @@ pub const Archive = struct {
             _ => return fail(diag, .zip_compression_method, name, null, error.Unsupported),
         }
         if (entry.uncompressed_size > a.limits.max_entry_bytes) return fail(diag, .limit_entry_bytes, name, null, error.LimitExceeded);
-        if (a.limits.max_inflated_bytes - @min(a.inflated_total, a.limits.max_inflated_bytes) < entry.uncompressed_size)
-            return fail(diag, .limit_inflated_bytes, name, null, error.LimitExceeded);
-        // Charged before the work, so that an entry that fails its checksum
-        // cannot be unpacked over and over; padded input counts as well.
-        a.inflated_total +|= @max(entry.uncompressed_size, entry.compressed_size);
+        if (a.metered) {
+            if (a.limits.max_inflated_bytes - @min(a.inflated_total, a.limits.max_inflated_bytes) < entry.uncompressed_size)
+                return fail(diag, .limit_inflated_bytes, name, null, error.LimitExceeded);
+            // Charged before the work, so that an entry that fails its checksum
+            // cannot be unpacked over and over; padded input counts as well.
+            a.inflated_total +|= @max(entry.uncompressed_size, entry.compressed_size);
+        }
         if (a.directory != null) return a.readFile(gpa, entry, diag);
 
         const data = try a.entryData(entry, diag);

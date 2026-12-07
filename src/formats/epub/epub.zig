@@ -61,6 +61,8 @@ pub const Epub = struct {
             defer gpa.free(entry_bytes);
             enc = try encryption.parse(gpa, entry_bytes, limits, diag);
         }
+        errdefer if (enc) |*e| e.deinit();
+        try archive.seal();
         return .{ .gpa = gpa, .archive = archive, .container = container, .package = pkg, .encryption = enc };
     }
 
@@ -148,7 +150,7 @@ pub const Epub = struct {
             return error.Unsupported;
         };
         // The name may be spelled in another Unicode normalization form.
-        const found = try e.archive.findNormalized(path);
+        const found = try e.archive.findNormalized(gpa, path);
         const bytes = if (found) |entry| try e.archive.read(gpa, entry, diag) else try e.archive.readByName(gpa, path, diag);
         errdefer gpa.free(bytes);
         if (listed) |l| {

@@ -54,7 +54,9 @@ pub const Book = struct {
         };
         const bytes_ncc = try archive.read(gpa, entry, diag);
         defer gpa.free(bytes_ncc);
-        const ncc = try ncc_mod.parse(gpa, bytes_ncc, entry.name, limits, diag);
+        var ncc = try ncc_mod.parse(gpa, bytes_ncc, entry.name, limits, diag);
+        errdefer ncc.deinit();
+        try archive.seal();
         return .{ .gpa = gpa, .archive = archive, .ncc_path = entry.name, .ncc = ncc };
     }
 

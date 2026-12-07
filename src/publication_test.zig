@@ -195,3 +195,91 @@ test "every allocation failure is clean" {
     defer testing.allocator.free(talking);
     try testing.checkAllAllocationFailures(testing.allocator, openAndClose, .{talking});
 }
+
+test "reading again does not use up the unpacking limit" {
+    const epub_file = try epubFile(nav_doc);
+    defer testing.allocator.free(epub_file);
+    const daisy_file = try daisyFile();
+    defer testing.allocator.free(daisy_file);
+    for ([_][]const u8{ epub_file, daisy_file }) |file| {
+        // Enough to open; far less than the reads below add up to.
+        var p = try Publication.open(testing.allocator, file, .{ .max_inflated_bytes = 8192 }, null);
+        defer p.deinit();
+        var total: usize = 0;
+        while (total < 10 * 8192) {
+            const bytes = try p.read(testing.allocator, 0, null);
+            defer testing.allocator.free(bytes);
+            try testing.expect(bytes.len != 0);
+            total += bytes.len;
+        }
+    }
+    // Opening itself is still bounded.
+    try testing.expectError(error.LimitExceeded, Publication.open(testing.allocator, epub_file, .{ .max_inflated_bytes = 64 }, null));
+}
+
+test "a timeline cannot unpack without bound" {
+    const overlay = "<smil xmlns='http://www.w3.org/ns/SMIL'><body/><!--" ++ @as([8192]u8, @splat('x')) ++ "--></smil>";
+    const file = try zip.testArchive(&.{
+        .{ .name = "mimetype", .data = "application/epub+zip" },
+        .{ .name = "META-INF/container.xml", .data = container },
+        .{ .name = "p.opf", .data = opf },
+        .{ .name = "nav.xhtml", .data = nav_doc },
+        .{ .name = "a.xhtml", .data = "<html xmlns='http://www.w3.org/1999/xhtml'/>" },
+        .{ .name = "a.smil", .data = overlay },
+    });
+    defer testing.allocator.free(file);
+    var p = try Publication.open(testing.allocator, file, .{ .max_inflated_bytes = 6000 }, null);
+    defer p.deinit();
+    var diag: Diagnostic = .{};
+    try testing.expectError(error.LimitExceeded, @import("playback.zig").Timeline.build(testing.allocator, &p, &diag));
+}
+
+fn readMany(p: *Publication, expected: []const ?[]const u8, failed: *std.atomic.Value(bool)) void {
+    for (0..200) |_| {
+        for (expected, 0..) |want, i| {
+            const bytes = p.read(testing.allocator, @intCast(i), null) catch {
+                if (want != null) failed.store(true, .monotonic);
+                continue;
+            };
+            defer testing.allocator.free(bytes);
+            if (want == null or !std.mem.eql(u8, want.?, bytes)) failed.store(true, .monotonic);
+        }
+    }
+}
+
+test "several threads may read one publication" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    // Names that are only found by ignoring Unicode normalization or case.
+    const package = "<package xmlns='http://www.idpf.org/2007/opf' version='3.0'><metadata/><manifest>" ++
+        "<item id='n' href='nav.xhtml' media-type='application/xhtml+xml' properties='nav'/>" ++
+        "<item id='e' href='caf%C3%A9.css' media-type='text/css'/>" ++
+        "<item id='g' href='gone%C3%A9.css' media-type='text/css'/></manifest><spine><itemref idref='n'/></spine></package>";
+    const epub_file = try zip.testArchive(&.{
+        .{ .name = "mimetype", .data = "application/epub+zip" },
+        .{ .name = "META-INF/container.xml", .data = container },
+        .{ .name = "p.opf", .data = package },
+        .{ .name = "nav.xhtml", .data = nav_doc },
+        .{ .name = "cafe\u{301}.css", .data = "p {}" },
+    });
+    defer testing.allocator.free(epub_file);
+    const daisy_file = try daisyFile();
+    defer testing.allocator.free(daisy_file);
+
+    for ([_][]const u8{ epub_file, daisy_file }) |file| {
+        var p = try Publication.open(testing.allocator, file, .{}, null);
+        defer p.deinit();
+        const expected = try testing.allocator.alloc(?[]const u8, p.resources.len);
+        @memset(expected, null);
+        defer {
+            for (expected) |e| if (e) |bytes| testing.allocator.free(bytes);
+            testing.allocator.free(expected);
+        }
+        for (expected, 0..) |*e, i| e.* = p.read(testing.allocator, @intCast(i), null) catch null;
+
+        var failed: std.atomic.Value(bool) = .init(false);
+        var threads: [4]std.Thread = undefined;
+        for (&threads) |*t| t.* = try std.Thread.spawn(.{}, readMany, .{ &p, expected, &failed });
+        for (threads) |t| t.join();
+        try testing.expect(!failed.load(.monotonic));
+    }
+}

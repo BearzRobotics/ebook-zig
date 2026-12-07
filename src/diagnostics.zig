@@ -134,7 +134,7 @@ pub const Code = enum {
             .limit_archive_entries => .{ .id = "EBZ-LIM-002", .category = .limit_exceeded, .message = "archive lists more entries than Limits.max_archive_entries" },
             .limit_name_bytes => .{ .id = "EBZ-LIM-003", .category = .limit_exceeded, .message = "entry name is longer than Limits.max_name_bytes" },
             .limit_entry_bytes => .{ .id = "EBZ-LIM-004", .category = .limit_exceeded, .message = "entry is larger than Limits.max_entry_bytes" },
-            .limit_inflated_bytes => .{ .id = "EBZ-LIM-005", .category = .limit_exceeded, .message = "archive has produced more than Limits.max_inflated_bytes" },
+            .limit_inflated_bytes => .{ .id = "EBZ-LIM-005", .category = .limit_exceeded, .message = "more would be unpacked than Limits.max_inflated_bytes allows" },
             .limit_xml => .{ .id = "EBZ-LIM-006", .category = .limit_exceeded, .message = "XML document exceeds Limits.max_xml_depth or max_xml_bytes" },
             .limit_css => .{ .id = "EBZ-LIM-007", .category = .limit_exceeded, .message = "style sheet exceeds Limits.max_css_depth or max_css_bytes" },
             .limit_package_entries => .{ .id = "EBZ-LIM-008", .category = .limit_exceeded, .message = "package lists more than Limits.max_package_entries" },

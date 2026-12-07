@@ -127,6 +127,31 @@ test "DAISY 3" {
     try testing.checkAllAllocationFailures(testing.allocator, openAndClose, .{file});
 }
 
+test "an unzipped book, ignoring links out of it" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "d");
+    for (daisy3.test_files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.data });
+    try tmp.dir.symLink(io, "/etc/hostname", "d/outside", .{});
+
+    var p = try Publication.openDirectory(testing.allocator, io, tmp.dir, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(.daisy_3, p.format);
+    try testing.expectEqualStrings("Three", p.metadata.titles[0]);
+    const archive = &p.source.daisy3.archive;
+    try testing.expectEqual(daisy3.test_files.len, archive.entries.len);
+    try testing.expect(archive.find("d/outside") == null);
+    const audio = try p.read(testing.allocator, 3, null);
+    defer testing.allocator.free(audio);
+    try testing.expectEqualStrings("ID3", audio);
+
+    // A file that changed size since it was listed is refused.
+    try tmp.dir.writeFile(io, .{ .sub_path = "d/a.mp3", .data = "ID3ID3" });
+    try testing.expectError(error.CorruptEntry, p.read(testing.allocator, 3, null));
+    try testing.expectError(error.LimitExceeded, Publication.openDirectory(testing.allocator, io, tmp.dir, .{ .max_archive_entries = 2 }, null));
+}
+
 test "other input" {
     var d: Diagnostic = .{};
     const file = try zip.testArchive(&.{.{ .name = "x", .data = "x" }});

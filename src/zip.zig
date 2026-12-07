@@ -96,6 +96,70 @@ pub const Archive = struct {
     /// Bytes after the end-of-central-directory record and its comment. Zero
     /// in a well-formed archive; kept so a validator can report it.
     trailing_bytes: u64 = 0,
+    /// Set for an unzipped publication (`openDirectory`).
+    directory: ?Directory = null,
+
+    const Directory = struct {
+        io: Io,
+        dir: Io.Dir,
+        /// The entry names, which have no file bytes to borrow from.
+        names: std.heap.ArenaAllocator,
+    };
+
+    /// Presents the files under `dir` as the entries of an archive, so that an
+    /// unzipped publication reads like a zipped one. `dir` must have been
+    /// opened for iteration and must stay open as long as the archive.
+    ///
+    /// Symbolic links and special files are not listed, so nothing outside
+    /// `dir` can be reached through a link that is already there. A process
+    /// changing the tree while it is read is not guarded against.
+    pub fn openDirectory(gpa: mem.Allocator, io: Io, dir: Io.Dir, limits: Limits, diag: ?*Diagnostic) Error!Archive {
+        var names = std.heap.ArenaAllocator.init(gpa);
+        errdefer names.deinit();
+        var entries: std.ArrayList(Entry) = .empty;
+        errdefer entries.deinit(gpa);
+
+        var walker = try dir.walk(gpa);
+        defer walker.deinit();
+        while (walker.next(io) catch |err| return directoryError(diag, err)) |found| {
+            if (found.kind == .directory) continue;
+            const stat = found.dir.statFile(io, found.basename, .{ .follow_symlinks = false }) catch |err| return directoryError(diag, err);
+            if (stat.kind != .file) continue;
+            if (entries.items.len >= limits.max_archive_entries) return fail(diag, .limit_archive_entries, "", null, error.LimitExceeded);
+            if (found.path.len > limits.max_name_bytes) return fail(diag, .limit_name_bytes, "", null, error.LimitExceeded);
+            const name = try names.allocator().dupe(u8, found.path);
+            if (std.fs.path.sep != '/') mem.replaceScalar(u8, name, std.fs.path.sep, '/');
+            try entries.append(gpa, .{
+                .name = name,
+                .method = .stored,
+                .crc32 = 0,
+                .compressed_size = stat.size,
+                .uncompressed_size = stat.size,
+                .local_header_offset = 0,
+                .encrypted = false,
+                .name_problem = checkName(name),
+            });
+        }
+        // The order a file system lists in is not stable.
+        mem.sort(Entry, entries.items, {}, struct {
+            fn less(_: void, a: Entry, b: Entry) bool {
+                return mem.lessThan(u8, a.name, b.name);
+            }
+        }.less);
+
+        var index: std.StringHashMapUnmanaged(u32) = .empty;
+        errdefer index.deinit(gpa);
+        try index.ensureTotalCapacity(gpa, @intCast(entries.items.len));
+        for (entries.items, 0..) |e, i| index.putAssumeCapacity(e.name, @intCast(i));
+        return .{
+            .gpa = gpa,
+            .bytes = "",
+            .limits = limits,
+            .entries = try entries.toOwnedSlice(gpa),
+            .index = index,
+            .directory = .{ .io = io, .dir = dir, .names = names },
+        };
+    }
 
     /// Reads the central directory of `bytes`, which must outlive the archive.
     pub fn open(gpa: mem.Allocator, bytes: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Archive {
@@ -176,6 +240,7 @@ pub const Archive = struct {
     }
 
     pub fn deinit(a: *Archive) void {
+        if (a.directory) |*d| d.names.deinit();
         if (a.fold_index) |*f| f.deinit(a.gpa);
         for (a.fold_keys.items) |k| a.gpa.free(k);
         a.fold_keys.deinit(a.gpa);
@@ -233,6 +298,7 @@ pub const Archive = struct {
         if (entry.uncompressed_size > a.limits.max_entry_bytes) return fail(diag, .limit_entry_bytes, name, null, error.LimitExceeded);
         if (a.limits.max_inflated_bytes - @min(a.inflated_total, a.limits.max_inflated_bytes) < entry.uncompressed_size)
             return fail(diag, .limit_inflated_bytes, name, null, error.LimitExceeded);
+        if (a.directory != null) return a.readFile(gpa, entry, diag);
 
         const data = try a.entryData(entry, diag);
         if (entry.method == .stored and data.len != entry.uncompressed_size)
@@ -250,6 +316,25 @@ pub const Archive = struct {
         }
         if (std.hash.Crc32.hash(out) != entry.crc32)
             return fail(diag, .zip_checksum_mismatch, name, entry.local_header_offset, error.CorruptEntry);
+        a.inflated_total += out.len;
+        return out;
+    }
+
+    fn readFile(a: *Archive, gpa: mem.Allocator, entry: *const Entry, diag: ?*Diagnostic) Error![]u8 {
+        const d = a.directory.?;
+        var file = d.dir.openFile(d.io, entry.name, .{ .follow_symlinks = false }) catch |err| return directoryError(diag, err);
+        defer file.close(d.io);
+        var buffer: [4096]u8 = undefined;
+        var reader = file.reader(d.io, &buffer);
+        const size = std.math.cast(usize, entry.uncompressed_size) orelse
+            return fail(diag, .limit_entry_bytes, entry.name, null, error.LimitExceeded);
+        const out = try gpa.alloc(u8, size);
+        errdefer gpa.free(out);
+        // A file that no longer has the size it was listed with is an error.
+        reader.interface.readSliceAll(out) catch return fail(diag, .zip_size_mismatch, entry.name, null, error.CorruptEntry);
+        var extra: [1]u8 = undefined;
+        const more = reader.interface.readSliceShort(&extra) catch return fail(diag, .directory_unreadable, entry.name, null, error.InvalidArchive);
+        if (more != 0) return fail(diag, .zip_size_mismatch, entry.name, null, error.CorruptEntry);
         a.inflated_total += out.len;
         return out;
     }
@@ -454,6 +539,13 @@ pub fn checkName(name: []const u8) ?NameProblem {
     var parts = mem.splitScalar(u8, name, '/');
     while (parts.next()) |part| if (mem.eql(u8, part, "..")) return .parent_traversal;
     return null;
+}
+
+fn directoryError(diag: ?*Diagnostic, err: anyerror) Error {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    Diagnostic.report(diag, .directory_unreadable, "", null);
+    Diagnostic.locate(diag, 0, 0, @errorName(err));
+    return error.InvalidArchive;
 }
 
 fn fail(diag: ?*Diagnostic, code: diagnostics.Code, resource: []const u8, offset: ?u64, err: Error) Error {

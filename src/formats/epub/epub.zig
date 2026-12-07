@@ -33,8 +33,15 @@ pub const Epub = struct {
 
     /// Opens a publication held in `bytes`, which must outlive the `Epub`.
     pub fn open(gpa: mem.Allocator, bytes: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Epub {
-        var archive = try zip.Archive.open(gpa, bytes, limits, diag);
+        return openArchive(gpa, try zip.Archive.open(gpa, bytes, limits, diag), diag);
+    }
+
+    /// Opens from an archive or directory; takes ownership of it, also on
+    /// failure.
+    pub fn openArchive(gpa: mem.Allocator, opened: zip.Archive, diag: ?*Diagnostic) Error!Epub {
+        var archive = opened;
         errdefer archive.deinit();
+        const limits = archive.limits;
 
         var container = try ocf.Container.open(gpa, &archive, limits, diag);
         errdefer container.deinit();

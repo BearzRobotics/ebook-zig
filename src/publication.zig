@@ -12,6 +12,7 @@ const Diagnostic = diagnostics.Diagnostic;
 const Error = diagnostics.Error;
 const Limits = @import("limits.zig").Limits;
 const detect = @import("detect.zig");
+const zip = @import("zip.zig");
 const Epub = @import("formats/epub/epub.zig").Epub;
 const package = @import("formats/epub/package.zig");
 const nav = @import("formats/epub/nav.zig");
@@ -111,25 +112,53 @@ pub const Publication = struct {
     /// be read; `open` does not fail for that.
     problem: ?Diagnostic,
 
-    /// Opens an EPUB, DAISY 2.02, DAISY 3, MOBI or AZW3 publication. `bytes` must
-    /// outlive it.
+    /// Opens an EPUB, DAISY 2.02, DAISY 3, MOBI or AZW3 publication. `bytes`
+    /// must outlive it.
     pub fn open(gpa: mem.Allocator, bytes: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Publication {
-        const format = try detect.detect(gpa, bytes, limits);
-        var source: Source = switch (format) {
-            .epub => .{ .epub = try Epub.open(gpa, bytes, limits, diag) },
-            .daisy_2_02 => .{ .daisy = try daisy.Book.open(gpa, bytes, limits, diag) },
-            .daisy_3 => .{ .daisy3 = try daisy3.Book.open(gpa, bytes, limits, diag) },
-            .mobi, .azw3 => .{ .mobi = try Mobi.open(gpa, bytes, limits, diag) },
-            .zip, .unknown => {
-                // A damaged ZIP is "unknown"; let its reader say what is wrong.
-                if (format == .unknown and mem.startsWith(u8, bytes, "PK")) {
-                    var archive = try @import("zip.zig").Archive.open(gpa, bytes, limits, diag);
-                    archive.deinit();
-                }
-                Diagnostic.report(diag, .format_unsupported, @tagName(format), null);
-                return error.Unsupported;
+        if (!mem.startsWith(u8, bytes, "PK")) {
+            const format = try detect.detect(gpa, bytes, limits);
+            if (format != .mobi and format != .azw3) return unsupported(format, diag);
+            return build(gpa, format, .{ .mobi = try Mobi.open(gpa, bytes, limits, diag) });
+        }
+        // A damaged ZIP fails here, with the reason.
+        return fromArchive(gpa, try zip.Archive.open(gpa, bytes, limits, diag), diag);
+    }
+
+    /// Opens an unzipped EPUB or DAISY book. `dir` must have been opened for
+    /// iteration and must stay open as long as the publication; see
+    /// `zip.Archive.openDirectory`.
+    pub fn openDirectory(gpa: mem.Allocator, io: std.Io, dir: std.Io.Dir, limits: Limits, diag: ?*Diagnostic) Error!Publication {
+        return fromArchive(gpa, try zip.Archive.openDirectory(gpa, io, dir, limits, diag), diag);
+    }
+
+    /// Takes ownership of `archive`.
+    fn fromArchive(gpa: mem.Allocator, archive: zip.Archive, diag: ?*Diagnostic) Error!Publication {
+        var owned = archive;
+        const format = detect.detectArchive(gpa, &owned) catch |err| {
+            owned.deinit();
+            return err;
+        };
+        // The format types own the archive from here, also when they fail.
+        const source: Source = switch (format) {
+            .epub => .{ .epub = try Epub.openArchive(gpa, owned, diag) },
+            .daisy_2_02 => .{ .daisy = try daisy.Book.openArchive(gpa, owned, diag) },
+            .daisy_3 => .{ .daisy3 = try daisy3.Book.openArchive(gpa, owned, diag) },
+            .mobi, .azw3, .zip, .unknown => {
+                owned.deinit();
+                return unsupported(format, diag);
             },
         };
+        return build(gpa, format, source);
+    }
+
+    fn unsupported(format: Format, diag: ?*Diagnostic) Error {
+        Diagnostic.report(diag, .format_unsupported, @tagName(format), null);
+        return error.Unsupported;
+    }
+
+    /// Takes ownership of `opened`.
+    fn build(gpa: mem.Allocator, format: Format, opened: Source) Error!Publication {
+        var source = opened;
         errdefer deinitSource(&source);
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();

@@ -29,8 +29,15 @@ pub const Book = struct {
     ncc: ncc_mod.Ncc,
 
     pub fn open(gpa: mem.Allocator, bytes: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Book {
-        var archive = try zip.Archive.open(gpa, bytes, limits, diag);
+        return openArchive(gpa, try zip.Archive.open(gpa, bytes, limits, diag), diag);
+    }
+
+    /// Opens from an archive or directory; takes ownership of it, also on
+    /// failure.
+    pub fn openArchive(gpa: mem.Allocator, opened: zip.Archive, diag: ?*Diagnostic) Error!Book {
+        var archive = opened;
         errdefer archive.deinit();
+        const limits = archive.limits;
 
         var found: ?*const zip.Entry = null;
         for (archive.entries) |*e| {

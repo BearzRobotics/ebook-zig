@@ -53,6 +53,11 @@ fn detectZip(gpa: mem.Allocator, bytes: []const u8, limits: Limits) error{OutOfM
         else => return .unknown,
     };
     defer ar.deinit();
+    return detectArchive(gpa, &ar);
+}
+
+/// Detection for an already opened archive or directory.
+pub fn detectArchive(gpa: mem.Allocator, ar: *zip.Archive) error{OutOfMemory}!Format {
     if (ar.find("mimetype")) |e| {
         if (e.uncompressed_size == epub_mimetype.len) {
             const data = ar.read(gpa, e, null) catch |err| switch (err) {
@@ -63,7 +68,7 @@ fn detectZip(gpa: mem.Allocator, bytes: []const u8, limits: Limits) error{OutOfM
             if (mem.eql(u8, data, epub_mimetype)) return .epub;
         }
     }
-    return detectDaisy(gpa, &ar);
+    return detectDaisy(gpa, ar);
 }
 
 /// Looks for the DAISY marker files at depth 0 or 1 (see the header).

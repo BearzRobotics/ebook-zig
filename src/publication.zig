@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! One view of a publication whatever its format (SPEC §4.3, decision 0004):
 //! metadata, resources, reading order and navigation. They are built at `open`;
 //! resource bytes are read on demand. Anything this model does not carry is

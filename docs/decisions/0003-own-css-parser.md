@@ -13,7 +13,7 @@ Write `src/css/` from CSS Syntax Level 3 §3–5: a tokenizer and a parser that
 produce rules, declarations and component values.
 
 ## Alternatives
-- **lexbor:** Apache-2.0, which with our GPL-2.0-or-later makes the combined
+- **lexbor:** Apache-2.0, which with our license then (GPL-2.0-or-later, see 0008) makes the combined
   program effectively GPL-3. A large C dependency for a small part of it.
 - **LibCSS (NetSurf):** does selection and computed style, which are out of
   scope here, and needs further NetSurf libraries. Worth evaluating if cascade

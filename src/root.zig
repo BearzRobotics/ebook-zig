@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! ebook-zig: standards-driven digital publication library.
 //! See ai/SPEC.md for scope and docs/architecture.md for the current state.
 

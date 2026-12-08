@@ -6,20 +6,14 @@ map; `docs/roadmap.md` what is next.
 
 ## State
 
-0.1.0-rc.3 is a GitHub pre-release on `main`, made for feedback from its
-consumers: dkde's PDF reader and util-terminal's document viewer. rc.2 added
-`Publication.cover`, `resolve` and `blocks` with basic styling (decision 0007),
-and converts MOBI books at open into `partNNNN.xhtml` resources. rc.3 has what
-util-terminal reported on rc.2: `visibility: hidden`, reversed lists, notes,
-`text-transform`, table cells, and direction and language.
-
-Branch `hardening` (on top of `decision-review`), **not merged or released**,
-has: a security review of blocks and styling with its fixes, a structure-aware
-fuzz test, five more validation rules, and the DAISY 3 resource file and
-bookmarks. The rc.3 that consumers have can be made to use gigabytes of memory
-or run for minutes by a small hostile file, so these fixes are worth releasing.
-New public items: `Limits.max_css_memory`, `daisy.resources`,
-`daisy.bookmarks`, `daisy3.Book.resourceFile`, validation rule `EBZ-VAL-034`.
+The code here is 0.1.0-rc.5, made for dkde's PDF reader and util-terminal's
+document viewer. rc.2 added `Publication.cover`, `resolve` and `blocks` with
+basic styling (decision 0007); rc.3 added notes, table cells, direction and
+language; rc.4 has the fixes from a security review of blocks and styling, a
+structure-aware fuzz test, five more validation rules, and the DAISY 3 resource
+file and bookmarks. The published rc.4 package still calls itself rc.3 (its
+version was not bumped). rc.5 is the same code under the new license (decision
+0008).
 
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.
@@ -28,7 +22,7 @@ No format is complete in the sense of SPEC §13.
 
 ## Waiting for the maintainer
 
-- Feedback from dkde and util-terminal on 0.1.0-rc.3.
+- Feedback from dkde and util-terminal on rc.4 or later.
 - Standard Ebooks is not in the test corpus: its robots.txt bars Claude.
 - No HTML parser; lexbor and Gumbo are Apache-2.0 and need an explicit yes.
 

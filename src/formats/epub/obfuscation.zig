@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! Undoing font obfuscation. This is not decryption: both schemes XOR the
 //! start of a font with a key made from the publication's own identifier, so
 //! applying one a second time restores the original.

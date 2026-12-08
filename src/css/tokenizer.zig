@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! CSS tokenizer: CSS Syntax Module Level 3 §3.3 (preprocessing) and §4
 //! (tokenization), https://www.w3.org/TR/css-syntax-3/. Function names follow
 //! the specification's algorithm names.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! Keeping control characters out of text that will be shown. A book chooses
 //! its titles and file names, and a terminal obeys what it is sent: C0, DEL
 //! and C1 (U+0080 to U+009F, which include the CSI and OSC introducers) are

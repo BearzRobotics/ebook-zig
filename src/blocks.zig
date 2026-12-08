@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! A content document as a flat list of blocks with computed styles (decision
 //! 0007), the same for every format. `Publication.blocks` is the way in.
 //!

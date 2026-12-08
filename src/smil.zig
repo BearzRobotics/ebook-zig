@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! SMIL, as books use it to synchronize audio with text, in three dialects:
 //! - SMIL 1.0 as profiled by DAISY 2.02 (no namespace; `clip-begin`);
 //! - the SMIL 2.0 profile of DAISY 3 (ANSI/NISO Z39.86-2005 §7);

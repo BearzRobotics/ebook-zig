@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! Checks a publication against rules of its format and says what is wrong
 //! (SPEC §7, decision 0006). Reading is forgiving; this is where the rules are
 //! applied.

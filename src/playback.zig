@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! Synchronized playback of a publication with SMIL timing (SPEC §4.5,
 //! decision 0005). Nothing here decodes or plays audio: the application does,
 //! and tells the `Player` how far it has got.

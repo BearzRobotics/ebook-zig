@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! The part of CSS selectors (Selectors Level 4) that book style sheets mostly
 //! use: type, universal, class, id and attribute selectors, `:first-child`, and
 //! the four combinators. A selector using anything else is not kept, so it

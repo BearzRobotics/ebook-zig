@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! EPUB rules: OCF container (EPUB 3.3 §4), package (§5), content documents
 //! (§6), navigation (§7), layout (§8) and media overlays (§9). EPUB 2.0.1
 //! packages get the rules the two versions share.

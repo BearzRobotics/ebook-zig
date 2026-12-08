@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 # Downloads the public test corpus into tests/corpus/ (ignored by git). Sources
 # and licenses are listed in tests/corpus/README.md.
 #   tests/fetch-corpus.sh [gutenberg|idpf|w3c|epubcheck|daisy ...]   (default: all)

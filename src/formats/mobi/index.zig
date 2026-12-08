@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! The `INDX` records of a Mobipocket file: an index of named entries, each
 //! with numbered tags holding integers, plus `CNCX` records of strings. The
 //! table of contents, and KF8's skeletons, fragments and guide, are all stored

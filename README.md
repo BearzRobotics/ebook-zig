@@ -4,7 +4,7 @@ A Zig library for reading digital publications (EPUB, DAISY, MOBI, AZW3/KF8),
 independent of any GUI toolkit. Scope and goals: `ai/SPEC.md`. Engineering
 rules: `ai/AGENT.md`.
 
-**Status: 0.1.0-rc.3, a release candidate for feedback; no stability promise.** No format is claimed to be
+**Status: 0.1.0-rc.5, a release candidate for feedback; no stability promise.** No format is claimed to be
 completely implemented. `docs/standards.md` says what is covered and how it was
 tested.
 
@@ -65,7 +65,7 @@ for (book.sections) |section| {
 
 To depend on a release from another Zig project:
 
-    zig fetch --save https://github.com/BearzRobotics/ebook-zig/releases/download/v0.1.0-rc.3/ebook-0.1.0-rc.3.tar.gz
+    zig fetch --save https://github.com/BearzRobotics/ebook-zig/releases/download/v0.1.0-rc.5/ebook-0.1.0-rc.5.tar.gz
 
 then in `build.zig`:
 
@@ -94,6 +94,9 @@ then in `build.zig`:
 
 ## License
 
-GPL-2.0-or-later (`LICENSE` holds the GPL version 2 text). Each source file
-carries an SPDX header. The vendored `vendor/xml-zig` is MIT and keeps its own
-license; the Unicode tables in `src/unicode` are under the Unicode License V3.
+LGPL-2.1-or-later with a linking exception, so a program may link ebook-zig
+statically and be distributed under its own terms; changes to ebook-zig itself
+stay under the LGPL (`LICENSE`). Releases up to 0.1.0-rc.4 were
+GPL-2.0-or-later. Each source file carries an SPDX identifier. The vendored
+xml-zig keeps its MIT license; the Unicode tables in `src/unicode` are under the
+Unicode License V3.

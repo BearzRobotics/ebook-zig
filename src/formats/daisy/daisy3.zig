@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! A DAISY 3 digital talking book (ANSI/NISO Z39.86-2005) in a ZIP: the OEB
 //! 1.2 package file (§3), the NCX (§8, the same format EPUB 2 borrowed), SMIL
 //! files (§7) and DTBook text (§4).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! Configurable resource limits for untrusted publications (SPEC §6).
 //!
 //! Every default is far above what a real publication needs and far below what

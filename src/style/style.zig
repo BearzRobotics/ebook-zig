@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! Computed styles for a small set of properties (decision 0007): the cascade
 //! and inheritance of CSS Cascading and Inheritance Level 4, with a default
 //! sheet simplified from the HTML Standard's "Rendering" section. No layout.

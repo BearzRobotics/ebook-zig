@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! ebook-zig build script. `zig build test` runs every test.
 //!
 //! The library is a plain Zig module, importable as `@import("ebook")`. Nothing

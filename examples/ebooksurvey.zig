@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! Says what happened when a publication was opened, as words on one line:
 //!     zig build && zig-out/bin/ebooksurvey FILE
 //! `tests/survey.sh` runs it over a directory and adds up the words. It prints

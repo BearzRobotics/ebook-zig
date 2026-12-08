@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! Cuts the one XHTML document of a MOBI book into parts a viewer can handle,
 //! at its page breaks and, where those are far apart, between blocks. Elements
 //! open at a cut are closed and opened again, and links that now lead to

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! Content documents (XHTML and SVG): the parsed tree, what it refers to, and
 //! its plain text.
 //!

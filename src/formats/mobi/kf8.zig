@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! Kindle Format 8 (AZW3). The text is a run of "flows" (`FDST`): the first
 //! holds the XHTML cut into skeletons and fragments, the others style sheets
 //! and SVG. This puts the XHTML files back together, turns `kindle:` links

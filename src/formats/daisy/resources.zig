@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! The DAISY 3 resource file (Z39.86-2005 §10): names, in text, audio and
 //! pictures, for the structures of a book, such as the ones a reader can skip
 //! or escape.

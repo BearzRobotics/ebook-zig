@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! CSS parser: CSS Syntax Module Level 3 §5,
 //! https://www.w3.org/TR/css-syntax-3/. It builds rules, declarations and
 //! component values. It does not know properties or selectors, and does no

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! The URLs a style sheet refers to: `@import`, `url()` in any value (fonts
 //! in `@font-face`, background images and so on; CSS Values 4 §4.5), and the
 //! strings that `image-set()` treats as URLs (CSS Images 4).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! A DAISY 2.02 book held in a ZIP archive.
 //!
 //! `Book` owns the archive and the parsed NCC. SMIL files and resources are

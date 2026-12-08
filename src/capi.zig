@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! The C interface declared in include/ebook.h. Unstable (SPEC §9.1).
 //! Built only with `zig build -Dcapi`.
 

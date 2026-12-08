@@ -78,4 +78,4 @@ Built with Zig 0.17.1 (`zig build`). Tried on Linux x86-64 only.
 
 # LICENSE
 
-GPL-2.0-or-later; see `LICENSE`.
+LGPL-2.1-or-later with a linking exception; see `LICENSE`.

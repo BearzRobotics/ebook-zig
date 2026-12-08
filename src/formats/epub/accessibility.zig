@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! The accessibility metadata a package declares (EPUB Accessibility 1.1,
 //! https://www.w3.org/TR/epub-a11y-11/). It reports the claims as written; it
 //! does not check them against the content.

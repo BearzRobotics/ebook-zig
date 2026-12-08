@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 # Runs ebooksurvey over every publication under DIR and counts the words it
 # prints. Nothing from the books themselves is printed.
 #   tests/survey.sh DIR [EXT...]      (default extensions: epub mobi azw3)

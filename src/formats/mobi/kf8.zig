@@ -193,7 +193,7 @@ const Builder = struct {
     }
 
     fn readIndex(b: *Builder, first: u32) Error!index.Index {
-        return index.read(b.gpa, &b.m.db, first) catch |err| switch (err) {
+        return index.read(b.gpa, &b.m.db, b.m.recordAt(first) orelse return b.corrupt()) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Corrupt, error.TooManyEntries => b.corrupt(),
         };
@@ -205,8 +205,7 @@ const Builder = struct {
             one[0] = text;
             return one;
         };
-        if (record >= b.m.db.recordCount()) return b.corrupt();
-        const data = b.m.db.record(record);
+        const data = b.m.db.record(b.m.recordAt(record) orelse return b.corrupt());
         if (data.len < 12 or !mem.startsWith(u8, data, "FDST")) return b.corrupt();
         const count = mem.readInt(u32, data[8..12], .big);
         if (count == 0 or count > (data.len - 12) / 8) return b.corrupt();
@@ -286,8 +285,10 @@ const Builder = struct {
 
     fn listEmbeds(b: *Builder) OOM!void {
         const first = b.m.first_image_record;
-        if (first == 0 or first >= b.m.db.recordCount()) return;
-        for (first..b.m.db.recordCount(), 1..) |record, number| {
+        // In a combined file they end where the KF8 half begins.
+        const end = if (b.m.base != 0) b.m.base - 1 else b.m.db.recordCount();
+        if (first == 0 or first >= end) return;
+        for (first..end, 1..) |record, number| {
             const data = b.m.db.record(record);
             const is_font = mem.startsWith(u8, data, "FONT");
             const media_type = if (is_font) "font/sfnt" else markup.imageType(data) orelse continue;
@@ -718,4 +719,88 @@ test "base 32 and attributes" {
     try testing.expectEqualStrings("b", attribute("<p aid=\"a\" id='b'>", "id").?);
     try testing.expectEqual(null, attribute("<p data-id=\"a\">", "id"));
     try testing.expectEqual(12, tagEnd("<a x=\"1>2\" >z", 0));
+}
+
+/// A combined file: a MOBI book, the shared picture and font, a boundary, and
+/// the test book as its KF8 half.
+fn combinedBook(gpa: mem.Allocator, boundary: []const u8) ![]u8 {
+    const alone = try testBook(gpa);
+    defer gpa.free(alone);
+    var db = try palmdb.Database.open(gpa, alone, .{}, null);
+    defer db.deinit();
+
+    const text = "<html><body><p>old half</p></body></html>";
+    var r0: [16 + 232 + 24]u8 = @splat(0);
+    mem.writeInt(u16, r0[0..2], 1, .big);
+    mem.writeInt(u32, r0[4..8], text.len, .big);
+    mem.writeInt(u16, r0[8..10], 1, .big);
+    @memcpy(r0[16..20], "MOBI");
+    mem.writeInt(u32, r0[20..24], 232, .big);
+    mem.writeInt(u32, r0[28..32], 65001, .big);
+    mem.writeInt(u32, r0[36..40], 6, .big);
+    mem.writeInt(u32, r0[108..112], 2, .big); // first picture
+    mem.writeInt(u32, r0[128..132], 0x40, .big); // has EXTH
+    const exth = r0[16 + 232 ..];
+    @memcpy(exth[0..4], "EXTH");
+    mem.writeInt(u32, exth[4..8], 24, .big);
+    mem.writeInt(u32, exth[8..12], 1, .big);
+    mem.writeInt(u32, exth[12..16], 121, .big);
+    mem.writeInt(u32, exth[16..20], 12, .big);
+    mem.writeInt(u32, exth[20..24], 5, .big); // the KF8 header record
+
+    const count = db.recordCount();
+    var records: std.ArrayList([]const u8) = .empty;
+    defer records.deinit(gpa);
+    try records.appendSlice(gpa, &.{ &r0, text, db.record(count - 2), db.record(count - 1), boundary });
+    // As Amazon's tool writes it: the length counts only the first flow.
+    const header = try gpa.dupe(u8, db.record(0));
+    defer gpa.free(header);
+    const fdst = db.record(count - 3);
+    @memcpy(header[4..8], fdst[16..20]);
+    try records.append(gpa, header);
+    for (1..count) |i| try records.append(gpa, db.record(i));
+    return palmdb.testDatabase(gpa, "BOOKMOBI", records.items);
+}
+
+test "the KF8 half of a combined file" {
+    const gpa = testing.allocator;
+    const Publication = @import("../../publication.zig").Publication;
+    {
+        const file = try combinedBook(gpa, "BOUNDARY");
+        defer gpa.free(file);
+        var p = try Publication.open(gpa, file, .{}, null);
+        defer p.deinit();
+        try testing.expectEqual(.mobi, p.format);
+        try testing.expect(p.problem == null);
+        try testing.expectEqualStrings("Chapter", p.toc[0].label);
+        var found: usize = 0;
+        for (p.resources, 0..) |r, i| {
+            if (!mem.startsWith(u8, r.path, "fonts/")) continue;
+            const face = try p.read(gpa, @intCast(i), null);
+            defer gpa.free(face);
+            try testing.expectEqualStrings("OTTO-font", face);
+            found += 1;
+        }
+        try testing.expectEqual(1, found);
+    }
+    // Without the boundary record it is an ordinary MOBI book.
+    const file = try combinedBook(gpa, "x");
+    defer gpa.free(file);
+    var p = try Publication.open(gpa, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(0, p.toc.len);
+    const body = try p.read(gpa, 0, null);
+    defer gpa.free(body);
+    try testing.expect(mem.indexOf(u8, body, "old half") != null);
+}
+
+test "combined file under allocation failure" {
+    const file = try combinedBook(testing.allocator, "BOUNDARY");
+    defer testing.allocator.free(file);
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: mem.Allocator, bytes: []const u8) !void {
+            var p = try @import("../../publication.zig").Publication.open(gpa, bytes, .{}, null);
+            p.deinit();
+        }
+    }.run, .{file});
 }

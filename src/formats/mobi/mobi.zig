@@ -76,6 +76,9 @@ pub const Mobi = struct {
     gpa: mem.Allocator,
     limits: Limits,
     db: palmdb.Database,
+    /// The record that holds this header, which record numbers in it count
+    /// from. Zero except for the KF8 half of a combined file.
+    base: u32 = 0,
     compression: Compression,
     /// Declared length of the text once decompressed, in bytes.
     text_length: u32,
@@ -113,26 +116,32 @@ pub const Mobi = struct {
         const palmdoc = mem.eql(u8, &db.type, "TEXt") and mem.eql(u8, &db.creator, "REAd");
         if (!palmdoc and (!mem.eql(u8, &db.type, "BOOK") or !mem.eql(u8, &db.creator, "MOBI"))) return fail(diag, .mobi_not_palmdb, 60, error.InvalidPublication);
 
-        const r0 = db.record(0);
         if (palmdoc) return openPalmDoc(gpa, db, limits, diag);
-        if (r0.len < 16 + 24) return fail(diag, .mobi_truncated, db.offsets[0], error.InvalidPublication);
-        if (!mem.eql(u8, r0[16..20], "MOBI")) return fail(diag, .mobi_header_invalid, db.offsets[0] + 16, error.InvalidPublication);
+        return openAt(gpa, db, limits, diag, 0);
+    }
+
+    /// The header at record `base`. The result takes over `db`.
+    fn openAt(gpa: mem.Allocator, db: palmdb.Database, limits: Limits, diag: ?*Diagnostic, base: u32) Error!Mobi {
+        const r0 = db.record(base);
+        if (r0.len < 16 + 24) return fail(diag, .mobi_truncated, db.offsets[base], error.InvalidPublication);
+        if (!mem.eql(u8, r0[16..20], "MOBI")) return fail(diag, .mobi_header_invalid, db.offsets[base] + 16, error.InvalidPublication);
         const header_length = be32(r0[20..]);
         // The header must fit in the record and at least reach the fields read below.
-        if (header_length < 24 or 16 + @as(u64, header_length) > r0.len) return fail(diag, .mobi_header_invalid, db.offsets[0] + 20, error.InvalidPublication);
+        if (header_length < 24 or 16 + @as(u64, header_length) > r0.len) return fail(diag, .mobi_header_invalid, db.offsets[base] + 20, error.InvalidPublication);
 
         const text_length = be32(r0[4..]);
         const text_record_count = be16(r0[8..]);
-        if (text_length > @min(limits.max_entry_bytes, limits.max_mobi_text)) return fail(diag, .limit_entry_bytes, db.offsets[0] + 4, error.LimitExceeded);
-        if (@as(usize, text_record_count) + 1 > db.recordCount()) return fail(diag, .mobi_header_invalid, db.offsets[0] + 8, error.InvalidPublication);
+        if (text_length > @min(limits.max_entry_bytes, limits.max_mobi_text)) return fail(diag, .limit_entry_bytes, db.offsets[base] + 4, error.LimitExceeded);
+        if (@as(usize, text_record_count) + 1 > db.recordCount() - base) return fail(diag, .mobi_header_invalid, db.offsets[base] + 8, error.InvalidPublication);
 
         const hdr = r0[16..][0..header_length];
         const full_name = fullName(r0, hdr);
-        const exth = try readExth(gpa, r0, hdr, diag, db.offsets[0]);
+        const exth = try readExth(gpa, r0, hdr, diag, db.offsets[base]);
         return .{
             .gpa = gpa,
             .limits = limits,
             .db = db,
+            .base = base,
             .compression = @fromBackingInt(@intCast(be16(r0[0..]))),
             .text_length = text_length,
             .text_record_count = text_record_count,
@@ -205,6 +214,35 @@ pub const Mobi = struct {
         return gpa.dupe(u8, room[0..n]);
     }
 
+    /// The KF8 book stored after the MOBI one in a combined file, or null.
+    /// EXTH record 121 names its header record, after a `BOUNDARY` record.
+    ///
+    /// The result shares this book's records: end it with `discard`, or make
+    /// it this book with `adopt`.
+    pub fn kf8Half(m: *const Mobi, diag: ?*Diagnostic) Error!?Mobi {
+        if (m.base != 0 or m.version >= 8) return null;
+        const r = m.exthRecord(121) orelse return null;
+        if (r.data.len != 4) return null;
+        const base = be32(r.data);
+        if (base == 0 or base >= m.db.recordCount()) return null;
+        if (!mem.startsWith(u8, m.db.record(base - 1), "BOUNDARY")) return null;
+        var half = try openAt(m.gpa, m.db, m.limits, diag, base);
+        // Pictures and fonts are stored once, with the first book.
+        half.first_image_record = m.first_image_record;
+        return half;
+    }
+
+    /// Frees what a `kf8Half` that is not wanted holds of its own.
+    pub fn discard(m: *const Mobi, half: Mobi) void {
+        m.gpa.free(half.exth);
+    }
+
+    /// Replaces this book with its KF8 half.
+    pub fn adopt(m: *Mobi, half: Mobi) void {
+        m.gpa.free(m.exth);
+        m.* = half;
+    }
+
     pub fn deinit(m: *Mobi) void {
         m.gpa.free(m.exth);
         m.db.deinit();
@@ -220,12 +258,14 @@ pub const Mobi = struct {
     /// The whole text, decompressed; the caller frees it with `gpa`. It is
     /// the book's markup (HTML-like) in `encoding`, not yet a document.
     pub fn text(m: *const Mobi, gpa: mem.Allocator, diag: ?*Diagnostic) Error![]u8 {
-        if (m.encryption != 0) return fail(diag, .mobi_encrypted, m.db.offsets[0] + 12, error.Unsupported);
+        if (m.encryption != 0) return fail(diag, .mobi_encrypted, m.db.offsets[m.base] + 12, error.Unsupported);
         switch (m.compression) {
             .none, .palmdoc, .huff_cdic => {},
-            else => return fail(diag, .mobi_compression, m.db.offsets[0], error.Unsupported),
+            else => return fail(diag, .mobi_compression, m.db.offsets[m.base], error.Unsupported),
         }
-        var out = try gpa.alloc(u8, m.text_length);
+        const full = m.flowsEnd();
+        if (full > @min(m.limits.max_entry_bytes, m.limits.max_mobi_text)) return fail(diag, .limit_entry_bytes, m.db.offsets[m.base] + 4, error.LimitExceeded);
+        var out = try gpa.alloc(u8, full);
         errdefer gpa.free(out);
         var huff: ?huffcdic.Decoder = null;
         defer if (huff) |*h| h.deinit();
@@ -234,24 +274,36 @@ pub const Mobi = struct {
         for (1..@as(usize, m.text_record_count) + 1) |i| {
             n += try m.decodeRecord(i, if (huff) |*h| h else null, out[n..], diag);
         }
-        if (n != out.len) return fail(diag, .mobi_text_invalid, m.db.offsets[0] + 4, error.CorruptEntry);
-        return out;
+        if (n == out.len) return out;
+        if (n != m.text_length) return fail(diag, .mobi_text_invalid, m.db.offsets[m.base] + 4, error.CorruptEntry);
+        return gpa.realloc(out, n);
+    }
+
+    /// How long the text records are together. Some KF8 headers count only
+    /// the first flow, and the flow table (`FDST`) says where the last ends.
+    fn flowsEnd(m: *const Mobi) u32 {
+        const record = m.db.record(m.recordAt(m.fdst_index orelse return m.text_length) orelse return m.text_length);
+        if (record.len < 12 or !mem.startsWith(u8, record, "FDST")) return m.text_length;
+        const count = be32(record[8..]);
+        if (count == 0 or count > (record.len - 12) / 8) return m.text_length;
+        const end = be32(record[12 + (count - 1) * 8 + 4 ..]);
+        return @max(end, m.text_length);
     }
 
     /// Decompresses text record `i` into the start of `room`; returns its length.
     fn decodeRecord(m: *const Mobi, i: usize, huff: ?*huffcdic.Decoder, room: []u8, diag: ?*Diagnostic) Error!usize {
-        const rec = m.db.record(i);
+        const rec = m.db.record(m.base + i);
         const data = rec[0 .. rec.len - trailingSize(rec, m.extra_flags)];
         switch (m.compression) {
             .none => {
                 // Stored records may carry more than the declared record size
                 // only if the file lies; cap at the room left.
-                if (data.len > room.len) return fail(diag, .mobi_text_invalid, m.db.offsets[i], error.CorruptEntry);
+                if (data.len > room.len) return fail(diag, .mobi_text_invalid, m.db.offsets[m.base + i], error.CorruptEntry);
                 @memcpy(room[0..data.len], data);
                 return data.len;
             },
-            .palmdoc => return inflatePalmDoc(data, room) catch fail(diag, .mobi_text_invalid, m.db.offsets[i], error.CorruptEntry),
-            .huff_cdic => return huff.?.unpack(data, room) catch fail(diag, .mobi_text_invalid, m.db.offsets[i], error.CorruptEntry),
+            .palmdoc => return inflatePalmDoc(data, room) catch fail(diag, .mobi_text_invalid, m.db.offsets[m.base + i], error.CorruptEntry),
+            .huff_cdic => return huff.?.unpack(data, room) catch fail(diag, .mobi_text_invalid, m.db.offsets[m.base + i], error.CorruptEntry),
             else => unreachable,
         }
     }
@@ -259,10 +311,10 @@ pub const Mobi = struct {
     /// The converted markup before `<body`, for its guide, without
     /// decompressing the whole book. Gives up after `max_head_records`.
     pub fn head(m: *const Mobi, gpa: mem.Allocator, diag: ?*Diagnostic) Error!markup.Xhtml {
-        if (m.encryption != 0) return fail(diag, .mobi_encrypted, m.db.offsets[0] + 12, error.Unsupported);
+        if (m.encryption != 0) return fail(diag, .mobi_encrypted, m.db.offsets[m.base] + 12, error.Unsupported);
         switch (m.compression) {
             .none, .palmdoc, .huff_cdic => {},
-            else => return fail(diag, .mobi_compression, m.db.offsets[0], error.Unsupported),
+            else => return fail(diag, .mobi_compression, m.db.offsets[m.base], error.Unsupported),
         }
         const set = try m.charset(diag);
         const out = try gpa.alloc(u8, m.text_length);
@@ -289,14 +341,14 @@ pub const Mobi = struct {
         return switch (m.encoding) {
             .utf8 => .utf8,
             .cp1252 => .windows_1252,
-            _ => fail(diag, .mobi_encoding, m.db.offsets[0] + 28, error.Unsupported),
+            _ => fail(diag, .mobi_encoding, m.db.offsets[m.base] + 28, error.Unsupported),
         };
     }
 
     fn huffDecoder(m: *const Mobi, gpa: mem.Allocator, diag: ?*Diagnostic) Error!huffcdic.Decoder {
-        const first: usize = m.huff_first;
-        if (m.huff_count < 2 or first == 0 or first + m.huff_count > m.db.recordCount()) {
-            return fail(diag, .mobi_header_invalid, m.db.offsets[0] + 16 + 96, error.InvalidPublication);
+        const first: usize = @as(usize, m.base) + m.huff_first;
+        if (m.huff_count < 2 or m.huff_first == 0 or first + m.huff_count > m.db.recordCount()) {
+            return fail(diag, .mobi_header_invalid, m.db.offsets[m.base] + 16 + 96, error.InvalidPublication);
         }
         const cdics = try gpa.alloc([]const u8, m.huff_count - 1);
         defer gpa.free(cdics);
@@ -335,11 +387,17 @@ pub const Mobi = struct {
     /// an entry is its position in the text, tag 3 its label, tag 21 its
     /// parent.
     pub fn contents(m: *const Mobi, gpa: mem.Allocator, diag: ?*Diagnostic) Error!?index.Index {
-        const first = m.ncx_index orelse return null;
+        const first = m.recordAt(m.ncx_index orelse return null) orelse return fail(diag, .mobi_index_invalid, null, error.CorruptEntry);
         return index.read(gpa, &m.db, first) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Corrupt, error.TooManyEntries => fail(diag, .mobi_index_invalid, null, error.CorruptEntry),
         };
+    }
+
+    /// The place in the database of record `n` as this header counts them.
+    pub fn recordAt(m: *const Mobi, n: u32) ?u32 {
+        const at = @as(u64, m.base) + n;
+        return if (at < m.db.recordCount()) @intCast(at) else null;
     }
 
     /// The picture a `recindex` in the markup (1-based) refers to, or null if

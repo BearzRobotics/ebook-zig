@@ -31,8 +31,8 @@ DAISY 3 samples (we have one).
 ## 5. MOBI and AZW3 (done 2026-12-07)
 
 INDX tables of contents, KF8 reassembly, styles and fonts. Left: the KF8 half
-of combined MOBI+KF8 files (their MOBI half is read), and real samples with
-embedded fonts or HUFF/CDIC compression, both unverified.
+of combined MOBI+KF8 files (added later on 2026-12-07), and real samples with
+HUFF/CDIC compression, which is unverified.
 
 ## 6. Validation and diagnostics (done 2026-12-07, partial coverage)
 
@@ -58,8 +58,7 @@ MOBI books cut into parts, and blocks with basic styling (decision 0007).
 The maintainer's goal (2026-12-07) is as complete an ebook library as possible.
 Proposed order; nothing is scheduled.
 
-1. **Combined MOBI+KF8 files (S).** Read the KF8 half, which has the real
-   styling and structure. Six samples now.
+1. Combined MOBI+KF8 files: done 2026-12-07.
 2. **Durable reading positions (M).** A position that survives a change in the
    library or the text size: nearest anchor and offset, or quoted context.
    dkde needs it once it has highlights.

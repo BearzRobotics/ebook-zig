@@ -183,11 +183,38 @@ pub const Publication = struct {
         return error.Unsupported;
     }
 
+    /// The KF8 half of a combined file, put together; null if there is none.
+    /// On success `m` has become that half.
+    fn kf8Half(gpa: mem.Allocator, m: *Mobi, diag: *Diagnostic) Error!?kf8.Book {
+        var half = try m.kf8Half(diag) orelse return null;
+        errdefer m.discard(half);
+        const book = try kf8.read(gpa, &half, diag);
+        m.adopt(half);
+        return book;
+    }
+
     /// Takes ownership of `opened`.
     fn build(gpa: mem.Allocator, format: Format, opened: Source) Error!Publication {
         var source = opened;
         // Why an AZW3 book is being read as plain MOBI.
         var unassembled: ?Diagnostic = null;
+        // A combined file holds the book twice; the KF8 half is the better one.
+        if (source == .mobi and format == .mobi) {
+            var diag: Diagnostic = .{};
+            if (kf8Half(gpa, &source.mobi, &diag)) |found| {
+                if (found) |book| {
+                    // Copied out first: the assignment overwrites it.
+                    const mobi = source.mobi;
+                    source = .{ .kf8 = .{ .mobi = mobi, .book = book } };
+                }
+            } else |err| switch (err) {
+                error.OutOfMemory => {
+                    source.mobi.deinit();
+                    return error.OutOfMemory;
+                },
+                else => unassembled = diag,
+            }
+        }
         if (source == .mobi and format == .azw3) {
             var diag: Diagnostic = .{};
             if (kf8.read(gpa, &source.mobi, &diag)) |book| {

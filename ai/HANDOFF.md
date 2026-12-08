@@ -18,7 +18,8 @@ version was not bumped). rc.5 is the same code under the new license (decision
 Branch `complete` (local, not pushed or released) adds: bounds from a third
 security review, including `Limits.max_mobi_text`; decoded MOBI guide titles;
 PalmDOC (`TEXtREAd`) books; the KF8 half of combined MOBI+KF8 files;
-FictionBook and CBZ/CBR comics. Consumers with exhaustive switches must handle
+FictionBook and CBZ/CBR comics; saved positions (`ebook.position`, decision
+0010), which both consumers should use instead of raw offsets. Consumers with exhaustive switches must handle
 the new `Format` cases (`fb2`, `cbz`, `cbr`) and `Source` cases (`fb2`,
 `comic`). CBR brings in C code and libc by default on Linux (`-Dcbr`, decision
 0009): say so in the next release's notes. The maintainer declined an rc.6 for

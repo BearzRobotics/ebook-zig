@@ -16,6 +16,7 @@ tested.
 | Read | EPUB 2 and 3, DAISY 2.02 and 3, MOBI (and PalmDOC), AZW3/KF8, FictionBook 2, CBZ and CBR comics; EPUB and DAISY also unzipped |
 | One model | metadata, cover, resources, reading order, contents, page list, landmarks |
 | Content | any text document as a flat list of blocks: headings, paragraphs, lists, tables, notes, pictures, links, anchors; language and direction |
+| Saved places | reading positions and highlights that survive a new version of the library |
 | Audio books | media overlays and DAISY timing as a timeline and a player state machine; you supply the audio output |
 | Styles | CSS syntax; computed styles for a small set of properties (`docs/decisions/0007-blocks-and-styling.md`) |
 | Check | a subset of EPUB's rules; basic checks for the other formats |
@@ -60,8 +61,21 @@ for (book.sections) |section| {
   target's blocks gives its range. Do not show a note's blocks in place when it
   is `hidden`.
 - A contents entry is a resource and a fragment: `doc.anchor(fragment)` is its
-  offset in `doc.text`. Offsets are not promised to survive a new version of
-  the library before 0.1.0.
+  offset in `doc.text`.
+- **Do not save offsets**: a new version of the library may change them. Save a
+  position instead (`docs/decisions/0010-saved-positions.md`):
+
+  ```zig
+  var point = try ebook.position.capture(gpa, &book, index, &doc, offset, .forward);
+  defer point.deinit(gpa);
+  const line = try point.encode(gpa); // one line of text to store
+
+  var saved = try ebook.position.Point.parse(gpa, line);
+  defer saved.deinit(gpa);
+  const place = try ebook.position.resolve(gpa, &book, saved); // resource, offset, quality
+  ```
+
+  A highlight is two points, its end captured with `.backward`.
 - After `open`, `read`, `blocks` and `resolve` may be called from several
   threads at once.
 - On failure the error says what kind it is. `diag.code` is **optional**: it is

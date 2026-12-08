@@ -59,9 +59,8 @@ The maintainer's goal (2026-12-07) is as complete an ebook library as possible.
 Proposed order; nothing is scheduled.
 
 1. Combined MOBI+KF8 files: done 2026-12-07.
-2. **Durable reading positions (M).** A position that survives a change in the
-   library or the text size: nearest anchor and offset, or quoted context.
-   dkde needs it once it has highlights.
+2. Durable reading positions: done 2026-12-08 (`ebook.position`, decision
+   0010). Left: the C interface, and exchange with other readers.
 3. **CSS that books use (M to L).** `@font-face` first, so embedded fonts can be
    used; then `@media`, `calc()` and more selectors. LibCSS (decision 0007) if
    this grows too far.

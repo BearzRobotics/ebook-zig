@@ -57,7 +57,7 @@ MOBI books cut into parts, and blocks with basic styling (decision 0007).
 
 Nothing here is scheduled.
 
-- A review by a person of the code, and of decisions 0005, 0006 and 0007.
+- A review of the code by a person.
 - Real samples of HUFF/CDIC, KF8 fonts and more DAISY 3.
 - The KF8 half of combined MOBI+KF8 files (none in the private library or the
   public corpus on 2026-12-07, so there is nothing to test it on); DAISY 3

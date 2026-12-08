@@ -181,6 +181,25 @@ Proprietary or undocumented behavior must be documented separately from publishe
 
 Compatibility with DRM-protected publications is not a requirement for the initial implementation.
 
+### 3.5 FictionBook
+
+Added at the maintainer's request, 2026-12-08.
+
+Target: FictionBook 2 (`.fb2`, also zipped), after its XSD schema.
+
+Required functionality: metadata, text, sections and contents, footnotes,
+pictures, legacy Cyrillic encodings.
+
+### 3.6 Comic book archives
+
+Added at the maintainer's request, 2026-12-08.
+
+Target: CBZ (a ZIP of page pictures), with `ComicInfo.xml` metadata. CBR (RAR)
+is not covered: reading it needs a decompressor that has not been chosen.
+
+Required functionality: page order, page pictures, metadata, bookmarks,
+reading direction.
+
 ## 4. Architecture
 
 The project must use a modular architecture.

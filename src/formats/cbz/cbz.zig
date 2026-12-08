@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
+//! Comic book archives (`.cbz`): a ZIP of page pictures. There is no formal
+//! specification; pages are read in the order of their names, with numbers
+//! compared as numbers, which is what comic readers do. Metadata comes from
+//! `ComicInfo.xml` when there is one (schema 2.0,
+//! github.com/anansi-project/comicinfo).
+//!
+//! `.cbr` (RAR) and `.cb7` archives are not read.
+
+const std = @import("std");
+const mem = std.mem;
+
+const diagnostics = @import("../../diagnostics.zig");
+const Diagnostic = diagnostics.Diagnostic;
+const Error = diagnostics.Error;
+const zip = @import("../../zip.zig");
+const xmldoc = @import("../../xmldoc.zig");
+const package = @import("../epub/package.zig");
+
+const OOM = mem.Allocator.Error;
+
+/// The media type of a picture by its name, or null.
+pub fn imageType(name: []const u8) ?[]const u8 {
+    const types = [_][2][]const u8{
+        .{ ".jpg", "image/jpeg" },  .{ ".jpeg", "image/jpeg" }, .{ ".png", "image/png" },
+        .{ ".gif", "image/gif" },   .{ ".webp", "image/webp" }, .{ ".avif", "image/avif" },
+        .{ ".bmp", "image/bmp" },   .{ ".jxl", "image/jxl" },   .{ ".tif", "image/tiff" },
+        .{ ".tiff", "image/tiff" },
+    };
+    for (types) |t| if (std.ascii.endsWithIgnoreCase(name, t[0])) return t[1];
+    return null;
+}
+
+/// Files that systems and tools leave in archives.
+fn isClutter(name: []const u8) bool {
+    if (mem.startsWith(u8, name, "__MACOSX/")) return true;
+    const base = std.fs.path.basenamePosix(name);
+    return mem.startsWith(u8, base, ".") or std.ascii.eqlIgnoreCase(base, "Thumbs.db") or std.ascii.eqlIgnoreCase(base, "desktop.ini");
+}
+
+/// Whether an archive that is nothing else looks like a comic: pictures, and
+/// beside them only notes and metadata.
+pub fn looksLike(archive: *const zip.Archive) bool {
+    var pictures = false;
+    for (archive.entries) |*e| {
+        if (e.isDirectory() or isClutter(e.name)) continue;
+        if (imageType(e.name) != null) {
+            pictures = true;
+            continue;
+        }
+        const beside = [_][]const u8{ ".xml", ".txt", ".nfo", ".sfv", ".md5", ".url" };
+        for (beside) |ext| {
+            if (std.ascii.endsWithIgnoreCase(e.name, ext)) break;
+        } else return false;
+    }
+    return pictures;
+}
+
+/// Orders names with their numbers as numbers (`2` before `10`), ignoring
+/// ASCII case, and a directory's files together.
+pub fn naturalOrder(a: []const u8, b: []const u8) std.math.Order {
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < a.len and j < b.len) {
+        if (std.ascii.isDigit(a[i]) and std.ascii.isDigit(b[j])) {
+            while (i < a.len and a[i] == '0') i += 1;
+            while (j < b.len and b[j] == '0') j += 1;
+            const from_a = i;
+            const from_b = j;
+            while (i < a.len and std.ascii.isDigit(a[i])) i += 1;
+            while (j < b.len and std.ascii.isDigit(b[j])) j += 1;
+            const x = a[from_a..i];
+            const y = b[from_b..j];
+            if (x.len != y.len) return std.math.order(x.len, y.len);
+            const order = mem.order(u8, x, y);
+            if (order != .eq) return order;
+        } else {
+            const x: u8 = if (a[i] == '/') 0 else std.ascii.toLower(a[i]);
+            const y: u8 = if (b[j] == '/') 0 else std.ascii.toLower(b[j]);
+            if (x != y) return std.math.order(x, y);
+            i += 1;
+            j += 1;
+        }
+    }
+    const rest = std.math.order(a.len - i, b.len - j);
+    // `a` and `a01` differ only in what was skipped.
+    return if (rest != .eq) rest else mem.order(u8, a, b);
+}
+
+pub const Credit = struct {
+    name: []const u8,
+    /// MARC relator code.
+    role: []const u8,
+};
+
+pub const Bookmark = struct {
+    page: u32,
+    label: []const u8,
+};
+
+pub const Info = struct {
+    title: []const u8 = "",
+    series: []const u8 = "",
+    number: []const u8 = "",
+    summary: []const u8 = "",
+    publisher: []const u8 = "",
+    language: []const u8 = "",
+    date: []const u8 = "",
+    identifier: []const u8 = "",
+    credits: []const Credit = &.{},
+    genres: []const []const u8 = &.{},
+    bookmarks: []const Bookmark = &.{},
+    /// `Manga` is `YesAndRightToLeft`.
+    right_to_left: bool = false,
+    /// The page marked `FrontCover`.
+    cover: ?u32 = null,
+};
+
+pub const Book = struct {
+    arena: std.heap.ArenaAllocator,
+    archive: zip.Archive,
+    /// The pictures, in reading order.
+    pages: []const *const zip.Entry,
+    info: Info,
+    /// Why `ComicInfo.xml` could not be read.
+    problem: ?Diagnostic,
+
+    /// Takes ownership of `archive`, also when it fails.
+    pub fn openArchive(gpa: mem.Allocator, archive: zip.Archive, diag: ?*Diagnostic) Error!Book {
+        var owned = archive;
+        errdefer owned.deinit();
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        var pages: std.ArrayList(*const zip.Entry) = .empty;
+        var info_entry: ?*const zip.Entry = null;
+        for (owned.entries) |*e| {
+            if (e.isDirectory() or isClutter(e.name)) continue;
+            if (std.ascii.eqlIgnoreCase(std.fs.path.basenamePosix(e.name), "ComicInfo.xml")) info_entry = e;
+            if (imageType(e.name) == null) continue;
+            if (pages.items.len == owned.limits.max_package_entries) {
+                Diagnostic.report(diag, .limit_package_entries, "", null);
+                return error.LimitExceeded;
+            }
+            try pages.append(a, e);
+        }
+        if (pages.items.len == 0) {
+            Diagnostic.report(diag, .cbz_no_pages, "", null);
+            return error.InvalidPublication;
+        }
+        mem.sort(*const zip.Entry, pages.items, {}, struct {
+            fn before(_: void, x: *const zip.Entry, y: *const zip.Entry) bool {
+                return naturalOrder(x.name, y.name) == .lt;
+            }
+        }.before);
+
+        var info: Info = .{};
+        var problem: ?Diagnostic = null;
+        if (info_entry) |e| {
+            var found: Diagnostic = .{};
+            if (readInfo(gpa, a, &owned, e, pages.items.len, &found)) |read| {
+                info = read;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => problem = found,
+            }
+        }
+        return .{
+            .archive = owned,
+            .pages = pages.items,
+            .info = info,
+            .problem = problem,
+            // Copied last: it must hold everything allocated from it.
+            .arena = arena,
+        };
+    }
+
+    pub fn deinit(b: *Book) void {
+        b.archive.deinit();
+        b.arena.deinit();
+        b.* = undefined;
+    }
+
+    /// The document that shows page `index`; the caller frees it.
+    pub fn pageDocument(b: *const Book, gpa: mem.Allocator, index: usize) OOM![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        try out.appendSlice(gpa, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><div><img src=\"");
+        // The name as a URL path.
+        for (b.pages[index].name) |c| {
+            if (std.ascii.isAlphanumeric(c) or mem.indexOfScalar(u8, "-._~/", c) != null) {
+                try out.append(gpa, c);
+            } else try out.print(gpa, "%{X:0>2}", .{c});
+        }
+        try out.print(gpa, "\" alt=\"{d}\"/></div></body></html>\n", .{index + 1});
+        return out.toOwnedSlice(gpa);
+    }
+};
+
+fn value(a: mem.Allocator, root: *const xmldoc.Element, name: []const u8) OOM![]const u8 {
+    const el = root.child(name) orelse return "";
+    return mem.trim(u8, try el.textContent(a), " \t\r\n");
+}
+
+fn readInfo(gpa: mem.Allocator, a: mem.Allocator, archive: *zip.Archive, entry: *const zip.Entry, page_count: usize, diag: *Diagnostic) Error!Info {
+    const bytes = try archive.read(gpa, entry, diag);
+    defer gpa.free(bytes);
+    var doc = try xmldoc.parse(gpa, bytes, entry.name, archive.limits, diag);
+    defer doc.deinit();
+    const root = doc.root;
+
+    var info: Info = .{
+        .title = try value(a, root, "Title"),
+        .series = try value(a, root, "Series"),
+        .number = try value(a, root, "Number"),
+        .summary = try value(a, root, "Summary"),
+        .publisher = try value(a, root, "Publisher"),
+        .language = try value(a, root, "LanguageISO"),
+        .identifier = try value(a, root, "Web"),
+        .right_to_left = mem.eql(u8, try value(a, root, "Manga"), "YesAndRightToLeft"),
+    };
+    if (std.fmt.parseInt(u16, try value(a, root, "Year"), 10)) |year| {
+        const month = std.fmt.parseInt(u8, try value(a, root, "Month"), 10) catch 0;
+        const day = std.fmt.parseInt(u8, try value(a, root, "Day"), 10) catch 0;
+        info.date = if (month >= 1 and month <= 12 and day >= 1 and day <= 31)
+            try std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2}", .{ year, month, day })
+        else if (month >= 1 and month <= 12)
+            try std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}", .{ year, month })
+        else
+            try std.fmt.allocPrint(a, "{d:0>4}", .{year});
+    } else |_| {}
+
+    // Several names in one element are separated by commas.
+    var credits: std.ArrayList(Credit) = .empty;
+    const roles = [_][2][]const u8{
+        .{ "Writer", "aut" },   .{ "Penciller", "art" }, .{ "Inker", "art" },
+        .{ "Colorist", "clr" }, .{ "Letterer", "ill" },  .{ "CoverArtist", "cov" },
+        .{ "Editor", "edt" },
+    };
+    for (roles) |role| {
+        var names = mem.splitScalar(u8, try value(a, root, role[0]), ',');
+        while (names.next()) |raw| {
+            const name = mem.trim(u8, raw, " \t\r\n");
+            if (name.len != 0 and credits.items.len < 256) try credits.append(a, .{ .name = name, .role = role[1] });
+        }
+    }
+    info.credits = credits.items;
+    var genres: std.ArrayList([]const u8) = .empty;
+    var parts = mem.splitScalar(u8, try value(a, root, "Genre"), ',');
+    while (parts.next()) |raw| {
+        const genre = mem.trim(u8, raw, " \t\r\n");
+        if (genre.len != 0 and genres.items.len < 256) try genres.append(a, genre);
+    }
+    info.genres = genres.items;
+
+    var bookmarks: std.ArrayList(Bookmark) = .empty;
+    if (root.child("Pages")) |pages| {
+        var it = pages.elements();
+        while (it.next()) |page| {
+            const n = std.fmt.parseInt(u32, page.attr("Image") orelse continue, 10) catch continue;
+            if (n >= page_count) continue;
+            var types = mem.tokenizeAny(u8, page.attr("Type") orelse "", " \t\r\n");
+            while (types.next()) |t| {
+                if (info.cover == null and mem.eql(u8, t, "FrontCover")) info.cover = n;
+            }
+            const label = page.attr("Bookmark") orelse "";
+            if (label.len != 0 and bookmarks.items.len < page_count) try bookmarks.append(a, .{ .page = n, .label = try a.dupe(u8, label) });
+        }
+    }
+    info.bookmarks = bookmarks.items;
+    return info;
+}
+
+const testing = std.testing;
+
+test "natural order" {
+    const names = [_][]const u8{ "Page 1.jpg", "page 2.jpg", "page 10.jpg", "page 010a.jpg", "z/1.jpg", "z2/1.jpg" };
+    for (names[0 .. names.len - 1], names[1..]) |a, b| {
+        try testing.expectEqual(.lt, naturalOrder(a, b));
+        try testing.expectEqual(.gt, naturalOrder(b, a));
+    }
+    try testing.expectEqual(.eq, naturalOrder("a1", "a1"));
+}

@@ -75,6 +75,13 @@ Still expensive: an XHTML document of nothing but elements costs the XML tree
 and the block list many times its size (16 MiB of `<br>` took about 1 GB),
 bounded only by `max_xml_bytes`.
 
+## FictionBook and comics, 2026-12-08
+
+Not separately reviewed. FictionBook input is bounded by `max_xml_bytes` and
+the XML depth; sections, pictures and contents entries by
+`max_package_entries`. It is tested with allocation failures and random byte
+changes. Comic archives go through the ZIP reader and its limits.
+
 ## Fuzzing
 
 - Randomized tests run with `zig build test` (ZIP, MOBI, markup, CSS).

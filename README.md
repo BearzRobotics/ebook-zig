@@ -1,6 +1,7 @@
 # ebook-zig
 
-A Zig library for reading digital publications (EPUB, DAISY, MOBI, AZW3/KF8),
+A Zig library for reading digital publications (EPUB, DAISY, MOBI, AZW3/KF8,
+FictionBook, comic archives),
 independent of any GUI toolkit. Scope and goals: `ai/SPEC.md`. Engineering
 rules: `ai/AGENT.md`.
 
@@ -12,7 +13,7 @@ tested.
 
 | | |
 |---|---|
-| Read | EPUB 2 and 3, DAISY 2.02 and 3, MOBI, AZW3/KF8; zipped or, for EPUB and DAISY, unzipped |
+| Read | EPUB 2 and 3, DAISY 2.02 and 3, MOBI (and PalmDOC), AZW3/KF8, FictionBook 2, CBZ comics; EPUB and DAISY also unzipped |
 | One model | metadata, cover, resources, reading order, contents, page list, landmarks |
 | Content | any text document as a flat list of blocks: headings, paragraphs, lists, tables, notes, pictures, links, anchors; language and direction |
 | Audio books | media overlays and DAISY timing as a timeline and a player state machine; you supply the audio output |

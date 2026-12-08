@@ -27,6 +27,8 @@ const Mobi = @import("formats/mobi/mobi.zig").Mobi;
 const markup = @import("formats/mobi/markup.zig");
 const kf8 = @import("formats/mobi/kf8.zig");
 const split = @import("formats/mobi/split.zig");
+const fb2 = @import("formats/fb2/fb2.zig");
+const cbz = @import("formats/cbz/cbz.zig");
 
 pub const Format = detect.Format;
 
@@ -37,6 +39,8 @@ pub const Source = union(enum) {
     mobi: Mobi,
     /// An AZW3 book whose structure could be read.
     kf8: Kf8,
+    fb2: fb2.Book,
+    cbz: cbz.Book,
 };
 
 pub const Kf8 = struct {
@@ -80,6 +84,12 @@ pub const Metadata = struct {
     accessibility: []const Claim = &.{},
     /// Total playing time as the book declares it.
     duration_us: ?u64 = null,
+    /// The series the book belongs to and its place in it (FictionBook and
+    /// comics).
+    series: []const u8 = "",
+    series_number: []const u8 = "",
+    /// Pages turn from right to left (EPUB, comics).
+    right_to_left: bool = false,
 };
 
 pub const Resource = struct {
@@ -139,11 +149,12 @@ pub const Publication = struct {
     /// be read; `open` does not fail for that.
     problem: ?Diagnostic,
 
-    /// Opens an EPUB, DAISY 2.02, DAISY 3, MOBI or AZW3 publication. `bytes`
-    /// must outlive it.
+    /// Opens an EPUB, DAISY 2.02, DAISY 3, MOBI, AZW3, FictionBook or comic
+    /// (CBZ) publication. `bytes` must outlive it.
     pub fn open(gpa: mem.Allocator, bytes: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Publication {
         if (!mem.startsWith(u8, bytes, "PK")) {
             const format = try detect.detect(gpa, bytes, limits);
+            if (format == .fb2) return build(gpa, format, .{ .fb2 = try fb2.Book.open(gpa, bytes, limits, diag) });
             if (format != .mobi and format != .azw3) return unsupported(format, diag);
             return build(gpa, format, .{ .mobi = try Mobi.open(gpa, bytes, limits, diag) });
         }
@@ -170,6 +181,14 @@ pub const Publication = struct {
             .epub => .{ .epub = try Epub.openArchive(gpa, owned, diag) },
             .daisy_2_02 => .{ .daisy = try daisy.Book.openArchive(gpa, owned, diag) },
             .daisy_3 => .{ .daisy3 = try daisy3.Book.openArchive(gpa, owned, diag) },
+            .fb2 => blk: {
+                defer owned.deinit();
+                // Detection found exactly one.
+                const bytes = try owned.read(gpa, detect.fictionBookEntry(&owned).?, diag);
+                defer gpa.free(bytes);
+                break :blk .{ .fb2 = try fb2.Book.open(gpa, bytes, owned.limits, diag) };
+            },
+            .cbz => .{ .cbz = try cbz.Book.openArchive(gpa, owned, diag) },
             .mobi, .azw3, .zip, .unknown => {
                 owned.deinit();
                 return unsupported(format, diag);
@@ -255,6 +274,8 @@ pub const Publication = struct {
             .daisy3 => |*d| try b.daisy3Book(d),
             .mobi => |*m| try b.mobi(m),
             .kf8 => |*k| try b.kf8Book(k),
+            .fb2 => |*f| try b.fb2Book(f),
+            .cbz => |*c| try b.cbzBook(c),
         }
         if (archiveOf(&source)) |a| try a.seal();
         // The first section that shows each resource, for `resolve`.
@@ -327,6 +348,8 @@ pub const Publication = struct {
             .daisy3 => |d| d.archive.limits,
             .mobi => |m| m.limits,
             .kf8 => |k| k.mobi.limits,
+            .fb2 => |f| f.limits,
+            .cbz => |c| c.archive.limits,
         };
     }
 
@@ -340,8 +363,16 @@ pub const Publication = struct {
             .epub => |*e| &e.archive,
             .daisy => |*d| &d.archive,
             .daisy3 => |*d| &d.archive,
-            .mobi, .kf8 => null,
+            .cbz => |*c| &c.archive,
+            .mobi, .kf8, .fb2 => null,
         };
+    }
+
+    /// The picture that is page `section` of a comic, or null.
+    pub fn pageImage(p: *const Publication, section: u32) ?u32 {
+        if (p.source != .cbz or section >= p.sections.len) return null;
+        // The pictures are the first resources, in reading order.
+        return section;
     }
 
     pub fn deinit(p: *Publication) void {
@@ -364,6 +395,17 @@ pub const Publication = struct {
             return error.EntryNotFound;
         }
         switch (p.source) {
+            // Resources are the parts, the style sheet, then the pictures.
+            .fb2 => |*f| {
+                if (index < f.parts.len) return gpa.dupe(u8, f.parts[index].bytes);
+                if (index == f.parts.len) return gpa.dupe(u8, fb2.styleSheet());
+                return f.picture(gpa, index - f.parts.len - 1, diag);
+            },
+            // The pictures, then the document that shows each.
+            .cbz => |*c| {
+                if (index < c.pages.len) return c.archive.read(gpa, c.pages[index], diag);
+                return c.pageDocument(gpa, index - c.pages.len);
+            },
             // Resources are the manifest, in order.
             .epub => |*e| return e.readItem(gpa, &e.package.items[index], diag),
             .daisy => |*d| return d.readResource(gpa, p.resources[index].path, diag),
@@ -470,11 +512,128 @@ const Builder = struct {
         if (b.p.problem == null) b.p.problem = diag;
     }
 
+    // ------------------------------------------------------------ FictionBook
+
+    fn fb2Book(b: *Builder, f: *const fb2.Book) OOM!void {
+        const info = &f.info;
+        const m = &b.p.metadata;
+        if (info.title.len != 0) m.titles = try b.a.dupe([]const u8, &.{info.title});
+        if (info.language.len != 0) m.languages = try b.a.dupe([]const u8, &.{info.language});
+        const contributors = try b.a.alloc(Contributor, info.people.len);
+        for (info.people, contributors) |person, *c| c.* = .{
+            .name = person.name,
+            .role = if (person.translator) "trl" else "aut",
+            .file_as = person.file_as,
+            .creator = !person.translator,
+        };
+        m.contributors = contributors;
+        m.subjects = info.genres;
+        m.description = info.description;
+        m.date = info.date;
+        m.publisher = info.publisher;
+        m.identifier = info.identifier;
+        m.series = info.series;
+        m.series_number = info.series_number;
+
+        const resources = try b.a.alloc(Resource, f.parts.len + 1 + f.pictures.len);
+        for (f.parts, resources[0..f.parts.len]) |part, *r| r.* = .{ .path = part.name, .media_type = "application/xhtml+xml" };
+        resources[f.parts.len] = .{ .path = fb2.style_path, .media_type = "text/css" };
+        for (f.pictures, resources[f.parts.len + 1 ..]) |picture_, *r| r.* = .{ .path = picture_.name, .media_type = picture_.media_type };
+        try b.setResources(resources);
+
+        const sections = try b.a.alloc(Section, f.parts.len);
+        for (f.parts, sections, 0..) |part, *s, i| {
+            s.* = .{ .document = @intCast(i), .overlay = null, .linear = part.linear };
+            b.show(s.document, i);
+        }
+        b.p.sections = sections;
+        if (f.cover) |n| b.p.cover = b.picture(f.pictures[n].name);
+
+        const flat = try b.a.alloc(Flat, f.toc.len);
+        for (f.toc, flat) |e, *out| out.* = .{
+            .node = .{ .label = e.label, .target = .{ .resource = e.part, .fragment = e.fragment, .section = e.part } },
+            .parent = e.parent,
+        };
+        b.p.toc = try b.tree(flat);
+    }
+
+    // ------------------------------------------------------------ comics
+
+    fn cbzBook(b: *Builder, c: *const cbz.Book) OOM!void {
+        const info = &c.info;
+        const m = &b.p.metadata;
+        var title = info.title;
+        if (title.len == 0 and info.series.len != 0) {
+            title = if (info.number.len == 0) info.series else try std.fmt.allocPrint(b.a, "{s} #{s}", .{ info.series, info.number });
+        }
+        if (title.len != 0) m.titles = try b.a.dupe([]const u8, &.{title});
+        if (info.language.len != 0) m.languages = try b.a.dupe([]const u8, &.{info.language});
+        const contributors = try b.a.alloc(Contributor, info.credits.len);
+        for (info.credits, contributors) |credit, *out| out.* = .{
+            .name = credit.name,
+            .role = credit.role,
+            .file_as = "",
+            .creator = mem.eql(u8, credit.role, "aut") or mem.eql(u8, credit.role, "art"),
+        };
+        m.contributors = contributors;
+        m.subjects = info.genres;
+        m.description = info.summary;
+        m.date = info.date;
+        m.publisher = info.publisher;
+        m.identifier = info.identifier;
+        m.series = info.series;
+        m.series_number = info.number;
+        m.right_to_left = info.right_to_left;
+        if (c.problem) |d| b.note(d);
+
+        const n = c.pages.len;
+        const resources = try b.a.alloc(Resource, 2 * n);
+        for (c.pages, resources[0..n]) |e, *r| r.* = .{ .path = e.name, .media_type = cbz.imageType(e.name).? };
+        for (resources[n..], 1..) |*r, number| r.* = .{
+            .path = try std.fmt.allocPrint(b.a, "page{d:0>5}.xhtml", .{number}),
+            .media_type = "application/xhtml+xml",
+        };
+        try b.setResources(resources);
+
+        const sections = try b.a.alloc(Section, n);
+        const page_list = try b.a.alloc(Node, n);
+        for (sections, page_list, 0..) |*s, *page, i| {
+            s.* = .{ .document = @intCast(n + i), .overlay = null };
+            b.show(s.document, i);
+            page.* = .{
+                .label = try std.fmt.allocPrint(b.a, "{d}", .{i + 1}),
+                .target = .{ .resource = @intCast(n + i), .fragment = "", .section = @intCast(i) },
+            };
+        }
+        b.p.sections = sections;
+        b.p.page_list = page_list;
+        b.p.cover = info.cover orelse 0;
+
+        // The contents: the bookmarks, or else the folders.
+        var toc: std.ArrayList(Node) = .empty;
+        for (info.bookmarks) |mark| {
+            try toc.append(b.a, .{ .label = mark.label, .target = page_list[mark.page].target });
+        }
+        if (toc.items.len == 0) {
+            var previous: []const u8 = "";
+            for (c.pages, 0..) |e, i| {
+                const folder = e.name[0 .. mem.lastIndexOfScalar(u8, e.name, '/') orelse 0];
+                if (i != 0 and mem.eql(u8, folder, previous)) continue;
+                previous = folder;
+                try toc.append(b.a, .{ .label = std.fs.path.basenamePosix(folder), .target = page_list[i].target });
+            }
+            // One folder is no structure.
+            if (toc.items.len < 2) toc.clearRetainingCapacity();
+        }
+        b.p.toc = toc.items;
+    }
+
     // ------------------------------------------------------------ EPUB
 
     fn epub(b: *Builder, e: *Epub) Error!void {
         const pkg = &e.package;
         try b.epubMetadata(pkg);
+        b.p.metadata.right_to_left = pkg.page_progression_direction == .rtl;
 
         const resources = try b.a.alloc(Resource, pkg.items.len);
         for (pkg.items, resources) |item, *r| r.* = .{

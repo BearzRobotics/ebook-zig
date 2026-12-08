@@ -72,8 +72,10 @@ Proposed order; nothing is scheduled.
 7. **Samples.** Still none with HUFF/CDIC; one DAISY 3 book.
 8. A review of the code by a person, and longer coverage-guided fuzzing.
 
-Formats outside `ai/SPEC.md` (FictionBook, comic archives and others) would
-need the specification extended first.
+FictionBook and CBZ were added 2026-12-08 (SPEC 3.5, 3.6). Left for them: full
+FictionBook books and real comics to test with, and a decision on CBR. The
+maintainer's comics are CBR with compressed pages; the `unrar` source is not
+free software, and libarchive (BSD) is the candidate to look at.
 
 ## Not planned until decided
 

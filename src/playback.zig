@@ -222,13 +222,7 @@ const Builder = struct {
         const bytes = try b.p.read(b.gpa, overlay, diag);
         defer b.gpa.free(bytes);
         const path = b.p.resources[overlay].path;
-        const limits = switch (b.p.source) {
-            .epub => |e| e.archive.limits,
-            .daisy => |d| d.archive.limits,
-            .daisy3 => |d| d.archive.limits,
-            .mobi => |m| m.limits,
-            .kf8 => |k| k.mobi.limits,
-        };
+        const limits = b.p.openLimits();
         // Many resources may name one large file, so the total is bounded.
         b.spent +|= bytes.len;
         if (b.spent > limits.max_inflated_bytes) {

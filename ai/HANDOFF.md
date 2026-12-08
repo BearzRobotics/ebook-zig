@@ -17,7 +17,9 @@ version was not bumped). rc.5 is the same code under the new license (decision
 
 Branch `complete` (local, not pushed or released) adds: bounds from a third
 security review, including `Limits.max_mobi_text`; decoded MOBI guide titles;
-and PalmDOC (`TEXtREAd`) books.
+PalmDOC (`TEXtREAd`) books; the KF8 half of combined MOBI+KF8 files;
+FictionBook and CBZ comics (new `Format` and `Source` cases, which consumers
+with exhaustive switches must handle). Open question for the maintainer: CBR.
 
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.

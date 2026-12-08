@@ -13,6 +13,7 @@ tested.
 | `idpf/` | https://github.com/IDPF/epub3-samples, release 20230704 | Per sample, mostly CC BY-SA; see that repository. |
 | `w3c-epub-tests/` | https://github.com/w3c/epub-tests, packed from `tests/` | W3C licenses; see its `LICENSE.md`. |
 | `mobileread/` | 160 uploads from MobileRead's Kindle Books forum, fetched 2026-12-07, a few seconds apart, as a guest. `SOURCES.txt` there gives each file's thread. Not fetched by `fetch-corpus.sh`. | Offered there as public-domain books; their terms are per upload. Do not redistribute. |
+| `fb2/` | FictionBook test files of https://github.com/jgm/pandoc (`test/`) and KDE's kfilemetadata (`autotests/samplefiles/`), fetched 2026-12-08. Not fetched by `fetch-corpus.sh`. | Those projects' licenses (GPL, LGPL). Do not redistribute from here. |
 | `epubcheck/` | https://github.com/w3c/epubcheck v5.4.0 test resources, packed | BSD-3-Clause. **Many are invalid on purpose**, so failures here are not by themselves bugs. |
 
 Not used: Standard Ebooks, whose `robots.txt` bars Claude's user agents from

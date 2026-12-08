@@ -35,6 +35,8 @@ pub const mobi = struct {
     pub const huffcdic = @import("formats/mobi/huffcdic.zig");
     pub const Mobi = @import("formats/mobi/mobi.zig").Mobi;
 };
+pub const fb2 = @import("formats/fb2/fb2.zig");
+pub const cbz = @import("formats/cbz/cbz.zig");
 pub const smil = @import("smil.zig");
 pub const playback = @import("playback.zig");
 pub const validate = @import("validate.zig");
@@ -74,6 +76,10 @@ test {
     _ = mobi.index;
     _ = mobi.kf8;
     _ = playback;
+    _ = cbz;
+    _ = @import("formats/fb2/charset.zig");
+    _ = @import("formats/fb2/fb2_test.zig");
+    _ = @import("formats/cbz/cbz_test.zig");
     _ = validate;
     _ = @import("validate_test.zig");
     _ = @import("hardening_test.zig");

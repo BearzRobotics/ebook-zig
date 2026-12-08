@@ -1,6 +1,6 @@
 # NAME
 
-ebookcheck - report faults in EPUB, DAISY, MOBI and AZW3 publications
+ebookcheck - report faults in EPUB, DAISY, MOBI, AZW3, FictionBook and comic publications
 
 # SYNOPSIS
 

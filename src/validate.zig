@@ -202,14 +202,15 @@ pub fn validate(gpa: mem.Allocator, bytes: []const u8, limits: Limits) error{Out
     return .{ .arena = arena, .format = format, .findings = c.findings.items, .truncated = c.truncated };
 }
 
-/// DAISY, MOBI and AZW3: what reading them turns up.
+/// Every format but EPUB: what reading it turns up.
 fn checkOther(gpa: mem.Allocator, c: *Collector, bytes: []const u8, limits: Limits, diag: *Diagnostic) Error!void {
     var p = try publication.Publication.open(gpa, bytes, limits, diag);
     defer p.deinit();
     // Overlays are read one after another; the total stays bounded.
     if (p.containerArchive()) |a| a.metered = true;
     if (p.problem) |d| try c.diagnostic(.unreadable, d);
-    if (p.metadata.titles.len == 0) try c.add(.required_metadata, "", "no title");
+    // A comic need not say anything about itself.
+    if (p.metadata.titles.len == 0 and p.format != .cbz) try c.add(.required_metadata, "", "no title");
     try checkTargets(c, p.toc);
     try checkTargets(c, p.page_list);
 

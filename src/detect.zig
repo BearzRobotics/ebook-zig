@@ -21,13 +21,18 @@
 //!   has no published specification; this follows the community
 //!   documentation at wiki.mobileread.com/wiki/MOBI and is a third-party,
 //!   heuristic source. Combined MOBI+KF8 files carry a version 6 header and
-//!   are reported as `.mobi`.
+//!   are reported as `.mobi`. `TEXtREAd` databases (PalmDOC) are `.mobi` too.
+//! - FictionBook: XML whose root element is `FictionBook`, or a ZIP with one
+//!   `.fb2` file.
+//! - Comic: a ZIP none of the above, holding pictures and beside them only
+//!   notes and metadata. Heuristic: there is no specification.
 
 const std = @import("std");
 const mem = std.mem;
 
 const Limits = @import("limits.zig").Limits;
 const zip = @import("zip.zig");
+const cbz = @import("formats/cbz/cbz.zig");
 
 pub const Format = enum {
     epub,
@@ -35,6 +40,10 @@ pub const Format = enum {
     daisy_3,
     mobi,
     azw3,
+    /// FictionBook 2, bare or zipped.
+    fb2,
+    /// A comic archive of page pictures.
+    cbz,
     /// A ZIP archive that none of the rules above recognizes.
     zip,
     unknown,
@@ -44,7 +53,7 @@ const epub_mimetype = "application/epub+zip";
 
 pub fn detect(gpa: mem.Allocator, bytes: []const u8, limits: Limits) error{OutOfMemory}!Format {
     if (mem.startsWith(u8, bytes, "PK")) return detectZip(gpa, bytes, limits);
-    return detectPalm(bytes) orelse .unknown;
+    return detectPalm(bytes) orelse if (isFictionBook(bytes)) .fb2 else .unknown;
 }
 
 fn detectZip(gpa: mem.Allocator, bytes: []const u8, limits: Limits) error{OutOfMemory}!Format {
@@ -68,7 +77,49 @@ pub fn detectArchive(gpa: mem.Allocator, ar: *zip.Archive) error{OutOfMemory}!Fo
             if (mem.eql(u8, data, epub_mimetype)) return .epub;
         }
     }
-    return detectDaisy(gpa, ar);
+    const daisy = try detectDaisy(gpa, ar);
+    if (daisy != .zip) return daisy;
+    if (fictionBookEntry(ar) != null) return .fb2;
+    return if (cbz.looksLike(ar)) .cbz else .zip;
+}
+
+/// The one `.fb2` file of a zipped FictionBook.
+pub fn fictionBookEntry(ar: *const zip.Archive) ?*const zip.Entry {
+    var found: ?*const zip.Entry = null;
+    for (ar.entries) |*e| {
+        if (e.isDirectory() or !std.ascii.endsWithIgnoreCase(e.name, ".fb2")) continue;
+        if (found != null) return null;
+        found = e;
+    }
+    return found;
+}
+
+/// Whether the root element, near the start, is `FictionBook`.
+fn isFictionBook(bytes: []const u8) bool {
+    // Without the zero bytes UTF-16 reads like the rest.
+    var head: [4096]u8 = undefined;
+    var n: usize = 0;
+    for (bytes[0..@min(bytes.len, 2 * head.len)]) |c| {
+        if (c == 0 or n == head.len) continue;
+        head[n] = c;
+        n += 1;
+    }
+    var at: usize = 0;
+    while (mem.indexOfScalarPos(u8, head[0..n], at, '<')) |open| {
+        at = open + 1;
+        if (at >= n) break;
+        if (head[at] == '?' or head[at] == '!') {
+            // A declaration or comment; a comment may hold anything.
+            const end = if (mem.startsWith(u8, head[at..n], "!--")) "-->" else ">";
+            at = (mem.indexOfPos(u8, head[0..n], at, end) orelse return false) + end.len;
+            continue;
+        }
+        var name = head[at..n];
+        name = name[0 .. mem.indexOfAny(u8, name, " \t\r\n/>") orelse name.len];
+        if (mem.lastIndexOfScalar(u8, name, ':')) |colon| name = name[colon + 1 ..];
+        return mem.eql(u8, name, "FictionBook");
+    }
+    return false;
 }
 
 /// Looks for the DAISY marker files at depth 0 or 1 (see the header).

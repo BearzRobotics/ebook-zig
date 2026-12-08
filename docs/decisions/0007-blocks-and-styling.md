@@ -86,6 +86,11 @@ Requested by util-terminal and accepted by the maintainer (2026-12-07).
   52,000 lines of C with generated code and its own build system, needs
   libparserutils and libwapcaplet as well, and has the caller supply 36
   callbacks. Worth revisiting if a viewer needs much fuller CSS.
+  **If our subset causes problems** (maintainer, 2026-12-07): take LibCSS and
+  its dependencies in with `zig fetch`, and build them with our own `build.zig`
+  rather than their build system. That includes compiling and running its C
+  property parser generator (`css_property_parser_gen.c` over
+  `properties.gen`).
 
 ## Not included
 Layout, pagination, fonts, shaping, floats, positioning, generated content,

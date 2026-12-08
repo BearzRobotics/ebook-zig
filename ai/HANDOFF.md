@@ -13,6 +13,14 @@ and converts MOBI books at open into `partNNNN.xhtml` resources. rc.3 has what
 util-terminal reported on rc.2: `visibility: hidden`, reversed lists, notes,
 `text-transform`, table cells, and direction and language.
 
+Branch `hardening` (on top of `decision-review`), **not merged or released**,
+has: a security review of blocks and styling with its fixes, a structure-aware
+fuzz test, five more validation rules, and the DAISY 3 resource file and
+bookmarks. The rc.3 that consumers have can be made to use gigabytes of memory
+or run for minutes by a small hostile file, so these fixes are worth releasing.
+New public items: `Limits.max_css_memory`, `daisy.resources`,
+`daisy.bookmarks`, `daisy3.Book.resourceFile`, validation rule `EBZ-VAL-034`.
+
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.
 

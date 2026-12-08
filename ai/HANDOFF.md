@@ -15,6 +15,10 @@ file and bookmarks. The published rc.4 package still calls itself rc.3 (its
 version was not bumped). rc.5 is the same code under the new license (decision
 0008).
 
+Branch `complete` (local, not pushed or released) adds: bounds from a third
+security review, including `Limits.max_mobi_text`; decoded MOBI guide titles;
+and PalmDOC (`TEXtREAd`) books.
+
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.
 
@@ -28,7 +32,7 @@ No format is complete in the sense of SPEC §13.
 
 ## Unverified
 
-HUFF/CDIC and KF8 font records have only constructed test data. There is one
+HUFF/CDIC and plain-text PalmDOC have only constructed test data. There is one
 DAISY 3 sample. Only Linux x86-64 has been tried. The security review was done
 by a model, not a person.
 

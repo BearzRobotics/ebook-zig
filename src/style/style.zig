@@ -113,6 +113,7 @@ const Rule = struct {
 const max_rules = 20_000;
 /// Work allowed for matching in one document.
 pub const max_match_steps = 20_000_000;
+const max_family = 256;
 
 const default_sheet =
     \\html,body,div,p,h1,h2,h3,h4,h5,h6,ul,ol,dl,dt,dd,blockquote,pre,table,caption,thead,tbody,tfoot,tr,
@@ -141,6 +142,14 @@ pub const Sheets = struct {
     rules: std.ArrayList(Rule) = .empty,
     by_id: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
     by_class: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+    /// The element that last applied each class's rules, so that a class
+    /// written many times is looked at once.
+    class_seen: std.StringHashMapUnmanaged(u64) = .empty,
+    element: u64 = 0,
+    /// One copy of each font family name computed.
+    families: std.StringHashMapUnmanaged(void) = .empty,
+    /// Memory the book's sheets have taken to parse.
+    parsed_bytes: u64 = 0,
     by_type: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
     other: std.ArrayList(u32) = .empty,
     steps: u64 = max_match_steps,
@@ -158,11 +167,14 @@ pub const Sheets = struct {
     }
 
     fn add(s: *Sheets, bytes: []const u8, origin: u1) error{OutOfMemory}!void {
-        // The parse result lives as long as the arena.
+        // The parse results live as long as the arena, so together they may
+        // take twice what one may.
+        if (s.parsed_bytes >= s.limits.max_css_memory) return;
         const sheet = css.parse(.stylesheet, s.a, bytes, "", s.limits, null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return,
         };
+        s.parsed_bytes += sheet.used;
         try s.addRules(sheet.value, origin);
     }
 
@@ -227,23 +239,33 @@ pub const Sheets = struct {
 
     /// The computed style of `node`. `root_size` is the font size of the root
     /// element, for `rem`. `hints` are what presentation attributes ask for,
-    /// below anything a sheet says. `temp` holds the parsed `style` attribute.
-    pub fn compute(s: *Sheets, temp: mem.Allocator, node: *const selector.Node, parent: Computed, root_size: f32, hints: []const u8) error{OutOfMemory}!Computed {
+    /// below anything a sheet says. `gpa` is for parsing those and the `style`
+    /// attribute, and gets it all back.
+    pub fn compute(s: *Sheets, gpa: mem.Allocator, node: *const selector.Node, parent: Computed, root_size: f32, hints: []const u8) error{OutOfMemory}!Computed {
         var winners: [std.enums.values(Property).len]Winner = @splat(.{});
 
-        if (hints.len != 0) try s.inline_(temp, hints, 1, &winners);
+        var hinted = if (hints.len != 0) try s.inline_(gpa, hints, 1, &winners) else null;
+        defer if (hinted) |*parsed| parsed.deinit();
+        s.element += 1;
 
         const el = node.element;
         if (el.attr("id")) |id| try s.apply(s.by_id.get(id), node, &winners);
         if (el.attr("class")) |classes| {
             var it = mem.tokenizeAny(u8, classes, " \t\r\n\x0c");
             while (it.next()) |class| {
-                try s.apply(s.by_class.get(class), node, &winners);
+                const list = s.by_class.get(class) orelse continue;
+                const seen = try s.class_seen.getOrPut(s.a, class);
+                if (!seen.found_existing) {
+                    seen.key_ptr.* = try s.a.dupe(u8, class);
+                } else if (seen.value_ptr.* == s.element) continue;
+                seen.value_ptr.* = s.element;
+                try s.apply(list, node, &winners);
             }
         }
         try s.apply(s.by_type.get(el.name.local), node, &winners);
         try s.apply(s.other, node, &winners);
-        if (el.attr("style")) |style| try s.inline_(temp, style, 3, &winners);
+        var styled = if (el.attr("style")) |style| try s.inline_(gpa, style, 3, &winners) else null;
+        defer if (styled) |*parsed| parsed.deinit();
 
         var out = parent.inherit();
         // Other lengths in ems are measured in this.
@@ -252,6 +274,12 @@ pub const Sheets = struct {
             if (property == .font_size) continue;
             const v = winners[@backingInt(property)].value orelse continue;
             set(&out, property, v, parent, root_size);
+        }
+        // The name may point into a parse that ends with this call.
+        if (out.font_family.ptr != parent.font_family.ptr) {
+            const slot = try s.families.getOrPut(s.a, out.font_family);
+            if (!slot.found_existing) slot.key_ptr.* = try s.a.dupe(u8, out.font_family);
+            out.font_family = slot.key_ptr.*;
         }
         return out;
     }
@@ -275,17 +303,21 @@ pub const Sheets = struct {
 
     /// Declarations without a selector: presentation hints (level 1, below
     /// every sheet of the book) and `style` attributes (level 3, above).
-    fn inline_(s: *Sheets, temp: mem.Allocator, text: []const u8, level: u2, winners: []Winner) error{OutOfMemory}!void {
-        const block = css.parse(.block_contents, temp, text, "", s.limits, null) catch |err| switch (err) {
+    /// The winners point into what is returned.
+    fn inline_(s: *Sheets, gpa: mem.Allocator, text: []const u8, level: u2, winners: []Winner) error{OutOfMemory}!?css.Parsed([]const css.Item) {
+        var block = css.parse(.block_contents, gpa, text, "", s.limits, null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return,
+            else => return null,
         };
+        errdefer block.deinit();
+        const temp = block.arena.allocator();
         var declarations: std.ArrayList(Declaration) = .empty;
         for (block.value) |item| if (item == .declaration) try expand(temp, &declarations, item.declaration);
         for (declarations.items, 0..) |d, i| {
             const w = if (level == 1) weight(false, 1, 0, 0) else weight(d.important, 2, 0, @intCast(@min(i, std.math.maxInt(u32))));
             take(&winners[@backingInt(d.property)], w, d.value);
         }
+        return block;
     }
 
     /// `level` is 0 for the default sheet, 1 for the book's, 2 for a `style`
@@ -506,7 +538,8 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
         },
         .font_family => {
             // Kept as text; the first name is enough to choose a face.
-            if (v == .token and (v.token.type == .string or v.token.type == .ident)) out.font_family = v.token.value;
+            // No real name is long, and every run looks at it.
+            if (v == .token and (v.token.type == .string or v.token.type == .ident) and v.token.value.len <= max_family) out.font_family = v.token.value;
         },
         .font_size => {},
         .font_weight => if (keyword(v)) |k| {

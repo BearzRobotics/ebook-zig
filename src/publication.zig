@@ -124,6 +124,7 @@ pub const Publication = struct {
     metadata: Metadata,
     resources: []const Resource,
     sections: []const Section,
+    section_of: []const ?u32 = &.{},
     toc: []const Node,
     page_list: []const Node,
     landmarks: []const Node,
@@ -229,6 +230,13 @@ pub const Publication = struct {
             .kf8 => |*k| try b.kf8Book(k),
         }
         if (archiveOf(&source)) |a| try a.seal();
+        // The first section that shows each resource, for `resolve`.
+        const section_of = try arena.allocator().alloc(?u32, p.resources.len);
+        @memset(section_of, null);
+        for (p.sections, 0..) |s, i| if (s.document) |d| {
+            if (section_of[d] == null) section_of[d] = @intCast(i);
+        };
+        p.section_of = section_of;
         for ([_]bool{ false, true }) |folded| {
             // Exact names first, so that they win.
             for (p.resources, 0..) |r, i| {
@@ -273,11 +281,7 @@ pub const Publication = struct {
                 break :blk p.by_path.get(lower) orelse return null;
             };
         }
-        var section: ?u32 = null;
-        for (p.sections, 0..) |s, i| if (s.document == index) {
-            section = @intCast(i);
-            break;
-        };
+        const section = p.section_of[index];
         return .{ .resource = index, .fragment = fragment, .section = section };
     }
 

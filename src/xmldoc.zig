@@ -53,6 +53,16 @@ pub fn parseWith(gpa: std.mem.Allocator, bytes: []const u8, resource: []const u8
     };
 }
 
+/// The text directly in `el`, without that of its child elements.
+pub fn ownText(a: std.mem.Allocator, el: *const Element) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (el.children) |c| switch (c) {
+        .text, .cdata => |t| try out.appendSlice(a, t),
+        else => {},
+    };
+    return out.items;
+}
+
 test "well-formed document parses" {
     var doc = try parse(std.testing.allocator, "<?xml version=\"1.0\"?><package><metadata/></package>", "OEBPS/content.opf", .{}, null);
     defer doc.deinit();

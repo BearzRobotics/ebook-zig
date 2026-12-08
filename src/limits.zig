@@ -31,6 +31,9 @@ pub const Limits = struct {
     /// Largest style sheet accepted. Real ones are far smaller; every byte can
     /// become a token, so this bounds the parser's memory.
     max_css_bytes: u64 = 4 * mib,
+    /// Most memory one parse of CSS may ask for. A sheet of nothing but commas
+    /// costs some hundred times its size.
+    max_css_memory: u64 = 128 * mib,
     /// Deepest nesting of CSS blocks and functions; bounds recursion.
     max_css_depth: u32 = 128,
 

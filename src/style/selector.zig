@@ -201,11 +201,14 @@ fn matchCompound(tests: []const Test, node: *const Node, steps: *u64) bool {
     steps.* -= 1;
     const el = node.element;
     for (tests) |t| {
+        if (steps.* == 0) return false;
         // Finding and reading an attribute costs what it is long.
         steps.* -|= 1 + el.attributes.len / 8 + switch (t) {
             .class => if (el.attr("class")) |v| v.len / 32 else 0,
-            .attribute => |wanted| if (el.attr(wanted.name)) |v| v.len / 32 else 0,
-            else => 0,
+            .attribute => |wanted| wanted.name.len / 32 + if (el.attr(wanted.name)) |v| v.len / 32 else 0,
+            .type => |name| name.len / 32,
+            .id => |id| id.len / 32,
+            .first_child => 0,
         };
         switch (t) {
             .type => |name| if (!mem.eql(u8, el.name.local, name)) return false,

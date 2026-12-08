@@ -158,7 +158,9 @@ const ops_ns = "http://www.idpf.org/2007/ops";
 /// Elements nested deeper are left out; only a raised XML limit reaches it.
 const max_depth = 512;
 const max_sheets = 64;
-const max_sheet_bytes = 16 * 1024 * 1024;
+const max_sheet_bytes = 2 << 20;
+/// Bytes of linked sheets read, used or not, after which no more are.
+const max_sheet_read = 8 << 20;
 const OOM = mem.Allocator.Error;
 
 pub fn build(gpa: mem.Allocator, p: *Publication, resource: u32, diag: ?*Diagnostic) Error!Blocks {
@@ -254,6 +256,7 @@ const Builder = struct {
     mobi: bool,
     sheet_count: usize = 0,
     sheet_bytes: usize = 0,
+    sheet_read: usize = 0,
     seen_sheets: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     text: std.ArrayList(u8) = .empty,
@@ -284,8 +287,10 @@ const Builder = struct {
             if (sheet and forScreen(el.attr("media"))) {
                 if (el.attr("href")) |href| try b.load(b.resource, href, 0);
             }
-        } else if (mem.eql(u8, name, "style") and forScreen(el.attr("media"))) {
-            try b.addSheet(try el.textContent(b.temp), b.resource, 0);
+        } else if (mem.eql(u8, name, "style")) {
+            // Elements inside one are not more sheets.
+            if (forScreen(el.attr("media"))) try b.addSheet(try xmldoc.ownText(b.temp, el), b.resource, 0);
+            return;
         }
         var it = el.elements();
         while (it.next()) |child| try b.collectSheets(child, depth + 1);
@@ -303,6 +308,7 @@ const Builder = struct {
 
     fn load(b: *Builder, from: u32, href: []const u8, depth: u32) OOM!void {
         const target = b.p.resolve(from, href) orelse return;
+        if (b.sheet_count >= max_sheets or b.sheet_read >= max_sheet_read) return;
         if ((try b.seen_sheets.getOrPut(b.temp, target.resource)).found_existing) return;
         const bytes = b.p.read(b.gpa, target.resource, null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -310,6 +316,8 @@ const Builder = struct {
             else => return,
         };
         defer b.gpa.free(bytes);
+        b.sheet_read +|= bytes.len;
+        if (bytes.len > max_sheet_bytes - b.sheet_bytes) return;
         try b.addSheet(try b.temp.dupe(u8, bytes), target.resource, depth);
     }
 
@@ -319,7 +327,9 @@ const Builder = struct {
         b.sheet_count += 1;
         b.sheet_bytes += bytes.len;
         if (depth < 8 and std.ascii.findIgnoreCase(bytes, "@import") != null) {
-            if (css.parse(.stylesheet, b.temp, bytes, "", b.sheets.limits, null)) |sheet| {
+            if (css.parse(.stylesheet, b.gpa, bytes, "", b.sheets.limits, null)) |parsed| {
+                var sheet = parsed;
+                defer sheet.deinit();
                 var urls: css_references.List = .empty;
                 try css_references.fromRules(b.temp, &urls, sheet.value);
                 for (urls.items) |url| if (url.kind == .import) try b.load(resource, url.text, depth + 1);
@@ -369,7 +379,7 @@ const Builder = struct {
     fn element(b: *Builder, node: *const style.selector.Node, outer: Context, depth: u32) OOM!void {
         const el = node.element;
         const name = el.name.local;
-        var computed = try b.sheets.compute(b.temp, node, outer.computed, outer.root_size, try b.hints(el));
+        var computed = try b.sheets.compute(b.gpa, node, outer.computed, outer.root_size, try b.hints(el));
         const dtbook = mem.eql(u8, el.name.uri, content.dtbook_ns);
         if (dtbook and computed.display == .@"inline" and isDtbookBlock(name)) computed.display = if (mem.eql(u8, name, "li")) .list_item else .block;
 
@@ -678,14 +688,11 @@ const Builder = struct {
         // Line breaks at the end say nothing.
         while (b.text.items.len > block.start and b.text.items[b.text.items.len - 1] == '\n') _ = b.text.pop();
         block.end = @intCast(b.text.items.len);
+        b.clampAnchors();
         if (mem.trim(u8, b.text.items[block.start..], " \t\n").len == 0) {
             // Only white space, in preformatted text: no block after all.
             b.text.shrinkRetainingCapacity(block.start -| 1);
-            // Offsets only grow, so just the last ones can be past the end.
-            var i = b.anchors.items.len - b.waiting;
-            while (i > 0 and b.anchors.items[i - 1].offset > b.text.items.len) : (i -= 1) {
-                b.anchors.items[i - 1].offset = @intCast(b.text.items.len);
-            }
+            b.clampAnchors();
             if (block.style.break_before == .page) b.page_break = true;
             b.runs.clearRetainingCapacity();
             b.cells.clearRetainingCapacity();
@@ -702,6 +709,14 @@ const Builder = struct {
         block.runs = try b.a.dupe(Run, b.runs.items);
         b.runs.clearRetainingCapacity();
         try b.blocks.append(b.a, block);
+    }
+
+    /// Offsets only grow, so just the last ones can be past the end.
+    fn clampAnchors(b: *Builder) void {
+        var i = b.anchors.items.len - b.waiting;
+        while (i > 0 and b.anchors.items[i - 1].offset > b.text.items.len) : (i -= 1) {
+            b.anchors.items[i - 1].offset = @intCast(b.text.items.len);
+        }
     }
 
     fn add(b: *Builder, raw: []const u8, in: Context) OOM!void {

@@ -324,3 +324,49 @@ test "hostile input, wrong resources and out of memory" {
     try testing.expectEqualStrings("c", textOf(&b, b.blocks.len - 1));
     try testing.checkAllAllocationFailures(testing.allocator, buildOnce, .{&p});
 }
+
+test "taken-back line breaks take their anchors with them" {
+    var b = try blocksOf("", "<pre>x\n<a id='a'/>\n</pre><pre>y\n<a id='b'/>\n\n</pre>", "");
+    defer b.deinit();
+    for (b.anchors) |a| try testing.expect(a.offset <= b.text.len);
+}
+
+test "style sheets cannot take memory or time out of proportion" {
+    const css = @import("css/parser.zig");
+    // A parse asks for no more than it may.
+    const commas: [4096]u8 = @splat(',');
+    try testing.expectError(error.LimitExceeded, css.parse(.stylesheet, testing.allocator, &commas, "", .{ .max_css_memory = 8192 }, null));
+
+    // A block followed by one word of `!important` is given up on before it is
+    // built, at every level.
+    const deep = "a:{a:{a:{a:{a:{a:{a:{a:{a:{a:{a:{a:{x}important}important}important}important}important}important}important}important}important}important}important}important";
+    var parsed = try css.parse(.block_contents, testing.allocator, deep, "", .{}, null);
+    defer parsed.deinit();
+    try testing.expect(parsed.used < 64 * 1024);
+
+    // Only a `style` element's own text is a sheet; a name too long is no font.
+    var long: [600]u8 = @splat('f');
+    var sheet: std.ArrayList(u8) = .empty;
+    defer sheet.deinit(testing.allocator);
+    try sheet.print(testing.allocator, "p {{ font-family: {s} }}", .{&long});
+    var b = try blocksOf("<style>p { color: red }<style>p { display: none }</style></style>",
+        \\<p class="c c c" style="font-family: Serif">x <span style="font-family: Mono">y</span></p>
+    , sheet.items);
+    defer b.deinit();
+    try testing.expectEqualStrings("x y", b.text);
+    try testing.expectEqualStrings("Serif", b.blocks[0].style.font_family);
+    try testing.expect(b.blocks[0].runs[1].code);
+    var linked = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<p>x</p>", sheet.items);
+    defer linked.deinit();
+    try testing.expectEqualStrings("", linked.blocks[0].style.font_family);
+
+    // Out of steps in the middle of a compound, nothing more is tried.
+    const selector = @import("style/selector.zig");
+    var doc = try @import("xmldoc.zig").parse(testing.allocator, "<p class='a'/>", "t", .{}, null);
+    defer doc.deinit();
+    const node: selector.Node = .{ .element = doc.root, .parent = null, .before = &.{} };
+    var steps: u64 = 3;
+    const tests: [100]selector.Test = @splat(.{ .class = "a" });
+    try testing.expect(!selector.matches(.{ .compounds = &.{.{ .tests = &tests, .combinator = .descendant }}, .specificity = 0 }, &node, &steps));
+    try testing.expectEqual(0, steps);
+}

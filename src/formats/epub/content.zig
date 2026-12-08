@@ -279,7 +279,7 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
             try appendCss(a, &references, urls.items, base, own_path);
         }
         if (mem.eql(u8, name, "style") and (mem.eql(u8, el.name.uri, xhtml_ns) or mem.eql(u8, el.name.uri, svg_ns))) {
-            const text = try el.textContent(a);
+            const text = try xmldoc.ownText(a, el);
             var sheet = try css.parse(.stylesheet, gpa, text, path, limits, diag);
             defer sheet.deinit();
             var urls: css_references.List = .empty;

@@ -344,14 +344,17 @@ const Parser = struct {
         const mark = p.i;
         defer p.i = mark;
         try p.skip();
+        var seen: enum { nothing, bang, important } = .nothing;
         while (p.peek()) |t| : (p.i += 1) {
             if (t.type == .semicolon or (nested and t.type == .close_curly)) break;
             if (t.type == .whitespace) continue;
-            const bang = t.type == .delim and mem.eql(u8, t.value, "!");
-            const important = t.type == .ident and std.ascii.eqlIgnoreCase(t.value, "important");
-            if (!bang and !important) return false;
+            if (seen == .nothing and t.type == .delim and mem.eql(u8, t.value, "!")) {
+                seen = .bang;
+            } else if (seen == .bang and t.type == .ident and std.ascii.eqlIgnoreCase(t.value, "important")) {
+                seen = .important;
+            } else return false;
         }
-        return true;
+        return seen != .bang;
     }
 
     /// Passes over one component value without building it.
@@ -420,6 +423,8 @@ pub fn Parsed(comptime T: type) type {
     return struct {
         arena: std.heap.ArenaAllocator,
         value: T,
+        /// Bytes the parse asked for.
+        used: usize = 0,
 
         pub fn deinit(p: *@This()) void {
             p.arena.deinit();
@@ -452,21 +457,69 @@ pub fn parse(comptime entry: Entry, gpa: Allocator, bytes: []const u8, resource:
     if (bytes.len > limits.max_css_bytes) return limit(diag, resource);
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const a = arena.allocator();
+    var capped: Capped = .{ .child = arena.allocator(), .left = std.math.cast(usize, limits.max_css_memory) orelse std.math.maxInt(usize) };
+    const a = capped.allocator();
 
-    const input = try tokenizer.preprocess(a, bytes);
-    var p: Parser = .{ .arena = a, .input = input, .tokens = try tokenize(a, input, false), .max_depth = limits.max_css_depth };
+    const input = tokenizer.preprocess(a, bytes) catch |err| return if (capped.refused) limit(diag, resource) else err;
+    const tokens = tokenize(a, input, false) catch |err| return if (capped.refused) limit(diag, resource) else err;
+    var p: Parser = .{ .arena = a, .input = input, .tokens = tokens, .max_depth = limits.max_css_depth };
     const value = (switch (entry) {
         .stylesheet => p.stylesheetContents(),
         // A stray `}` ends a block's contents; skip it and carry on.
         .block_contents => allBlockContents(&p),
         .values => p.valueList(null, false),
     }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
+        error.OutOfMemory => return if (capped.refused) limit(diag, resource) else error.OutOfMemory,
         error.LimitExceeded => return limit(diag, resource),
     };
-    return .{ .arena = arena, .value = value };
+    return .{ .arena = arena, .value = value, .used = capped.used };
 }
+
+/// Refuses to hand out more than `left` bytes. Used over an arena, so nothing
+/// is counted back.
+const Capped = struct {
+    child: Allocator,
+    left: usize,
+    used: usize = 0,
+    refused: bool = false,
+
+    fn allocator(c: *Capped) Allocator {
+        return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn take(c: *Capped, n: usize) bool {
+        if (n > c.left) {
+            c.refused = true;
+            return false;
+        }
+        c.left -= n;
+        c.used += n;
+        return true;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const c: *Capped = @ptrCast(@alignCast(ctx));
+        if (!c.take(len)) return null;
+        return c.child.rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const c: *Capped = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len and !c.take(new_len - memory.len)) return false;
+        return c.child.rawResize(memory, alignment, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const c: *Capped = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len and !c.take(new_len - memory.len)) return null;
+        return c.child.rawRemap(memory, alignment, new_len, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const c: *Capped = @ptrCast(@alignCast(ctx));
+        c.child.rawFree(memory, alignment, ra);
+    }
+};
 
 fn allBlockContents(p: *Parser) Parser.Fail![]const Item {
     var items: std.ArrayList(Item) = .empty;

@@ -4,7 +4,7 @@ A Zig library for reading digital publications (EPUB, DAISY, MOBI, AZW3/KF8),
 independent of any GUI toolkit. Scope and goals: `ai/SPEC.md`. Engineering
 rules: `ai/AGENT.md`.
 
-**Status: 0.1.0-rc.2, a release candidate for feedback; no stability promise.** No format is claimed to be
+**Status: 0.1.0-rc.3, a release candidate for feedback; no stability promise.** No format is claimed to be
 completely implemented. `docs/standards.md` says what is covered and how it was
 tested.
 
@@ -65,7 +65,7 @@ for (book.sections) |section| {
 
 To depend on a release from another Zig project:
 
-    zig fetch --save https://github.com/BearzRobotics/ebook-zig/releases/download/v0.1.0-rc.2/ebook-0.1.0-rc.2.tar.gz
+    zig fetch --save https://github.com/BearzRobotics/ebook-zig/releases/download/v0.1.0-rc.3/ebook-0.1.0-rc.3.tar.gz
 
 then in `build.zig`:
 

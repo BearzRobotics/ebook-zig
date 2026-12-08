@@ -6,17 +6,12 @@ map; `docs/roadmap.md` what is next.
 
 ## State
 
-0.1.0-rc.2 is a GitHub pre-release on `main`, made for feedback from its
-consumers: dkde's PDF reader and util-terminal's document viewer. After their
-feedback on rc.1 it fixes a lifetime read limit (which also made reading unsafe
-across threads) and control characters in shown strings, and adds
-`Publication.cover`, `resolve` and `blocks` with basic styling (decision 0007).
-MOBI books are converted at open and cut into `partNNNN.xhtml` resources, and
-`zip.Archive.findNormalized` has a new signature.
-
-Branch `rc2-fixes`, **not merged or released**, has what util-terminal reported
-on rc.2: `visibility: hidden`, reversed lists, and (all accepted by the
-maintainer) notes, `text-transform`, table cells, and direction and language.
+0.1.0-rc.3 is a GitHub pre-release on `main`, made for feedback from its
+consumers: dkde's PDF reader and util-terminal's document viewer. rc.2 added
+`Publication.cover`, `resolve` and `blocks` with basic styling (decision 0007),
+and converts MOBI books at open into `partNNNN.xhtml` resources. rc.3 has what
+util-terminal reported on rc.2: `visibility: hidden`, reversed lists, notes,
+`text-transform`, table cells, and direction and language.
 
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.
@@ -25,7 +20,7 @@ No format is complete in the sense of SPEC §13.
 
 ## Waiting for the maintainer
 
-- Feedback from dkde and util-terminal on 0.1.0-rc.2.
+- Feedback from dkde and util-terminal on 0.1.0-rc.3.
 - Decisions 0005 (playback interface), 0006 (validation) and 0007 (blocks and
   styling) were implemented without a separate review.
 - Unicode 18.0.0 tables were added to the tree (Unicode License V3).

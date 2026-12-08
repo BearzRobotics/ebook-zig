@@ -431,11 +431,30 @@ const Converter = struct {
     fn guideRef(c: *Converter, attrs: []const Attr) mem.Allocator.Error!void {
         var ref: GuideRef = .{ .type = "", .title = "", .filepos = null };
         for (attrs) |at| {
-            if (std.ascii.eqlIgnoreCase(at.name, "type")) ref.type = try c.a.dupe(u8, at.value);
-            if (std.ascii.eqlIgnoreCase(at.name, "title")) ref.title = try c.a.dupe(u8, at.value);
+            if (std.ascii.eqlIgnoreCase(at.name, "type")) ref.type = try c.plain(at.value);
+            if (std.ascii.eqlIgnoreCase(at.name, "title")) ref.title = try c.plain(at.value);
             if (std.ascii.eqlIgnoreCase(at.name, "filepos")) ref.filepos = parseNumber(at.value);
         }
         try c.guide.append(c.a, ref);
+    }
+
+    /// An attribute value as text: entities and the book's character set
+    /// decoded.
+    fn plain(c: *Converter, bytes: []const u8) mem.Allocator.Error![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < bytes.len) {
+            if (bytes[i] == '&') if (entityAt(bytes[i..])) |e| {
+                try out.appendSlice(c.a, e.value);
+                i += e.len;
+                continue;
+            };
+            var j = i + 1;
+            while (j < bytes.len and bytes[j] != '&') j += 1;
+            try out.appendSlice(c.a, try decodeString(c.a, bytes[i..j], c.charset == .windows_1252));
+            i = j;
+        }
+        return out.items;
     }
 
     fn endTag(c: *Converter, raw_name: []const u8) Error!void {
@@ -709,6 +728,15 @@ test "head and guide, html and body, comments" {
     try testing.expectEqualStrings("Contents", x.guide[0].title);
     try testing.expectEqual(@as(?u32, 100), x.guide[0].filepos);
     try testing.expectEqual(@as(?u32, null), x.guide[1].filepos);
+}
+
+test "guide titles are decoded like text" {
+    var x = try convertTest("<guide><reference type=toc title=\"Table &amp; caf\xe9 &#x20AC; \x93q\x94\" filepos=1 /></guide>x", .windows_1252);
+    defer x.deinit();
+    try testing.expectEqualStrings("Table & caf\u{e9} \u{20ac} \u{201c}q\u{201d}", x.guide[0].title);
+    var y = try convertTest("<guide><reference title=\"a\xffb\" filepos=1 /></guide>x", .utf8);
+    defer y.deinit();
+    try testing.expectEqualStrings("a\u{fffd}b", y.guide[0].title);
 }
 
 test "mbp and idx tags" {

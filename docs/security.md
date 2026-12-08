@@ -21,13 +21,17 @@ engine or follows links takes on risks the library does not address.
 
 `Limits` (`src/limits.zig`) sets the bounds a caller can change: file size,
 archive entries, size per resource, total decompression, XML depth and size,
-CSS size and depth, package entries and references per document. Lower them for
+CSS size, depth and parser memory (128 MiB), package entries and references per
+document. Lower them for
 a server or a small device. Internal bounds, not configurable: 1024 bytes per
 resolved path, 32 steps of manifest fallback, 131,072 index entries and
 268 million HUFF/CDIC steps in a MOBI book, 1,048,576 playback segments,
 1,000 validation findings, and for one document's blocks: 64 style sheets of
-16 MiB together, 20,000 selectors, 20 million steps of selector matching (after
-which the book's rules stop applying) and 512 levels of elements.
+2 MiB together (the most found in a real book was 291 KB), no more linked
+sheets once 8 MiB have been read, 20,000 selectors, 20 million steps of
+selector matching (after which the book's rules stop applying), 256 bytes for a
+font family name and 512 levels of elements. A sheet over a bound styles
+nothing.
 
 Under the default limits a hostile file can still cost hundreds of megabytes of
 memory and several seconds. A 64 KB archive that asks for the same large entry
@@ -44,9 +48,24 @@ or time, six with proof-of-concept files. All 16 were changed;
 again afterwards. Not reviewed: `vendor/xml-zig`, Zig's `std.compress.flate`,
 32-bit targets, file system races under `openDirectory`.
 
+## Review of blocks and styling, 2026-12-07
+
+A second model-run review, of the code added since the first. It found no panic,
+out-of-bounds access, race or leak in the library. It did find files of a few KB
+that cost gigabytes of memory or minutes in `blocks`, and an anchor that could
+point past the end of `text`. These were fixed, with tests, and its files now
+each finish within a second and 140 MB. It did not measure MOBI conversion at
+open, or run KF8 or DAISY through `blocks`.
+
+Ids and link fragments (`Anchor.id`, `Note.id`, `Target.fragment`) are given as
+the book wrote them, so that they match each other. They can hold control
+characters: do not show them to a user unfiltered.
+
 ## Fuzzing
 
 - Randomized tests run with `zig build test` (ZIP, MOBI, markup, CSS).
+- `src/fuzz_test.zig` generates well-formed documents and style sheets for
+  `blocks`. `zig build test` tries 400; 200,000 were run once on 2026-12-07.
 - `ebookfuzz` (`examples/ebookfuzz.zig`) damages real publications and runs
   validation, reading, blocks and playback on them, checking for leaks; build it with
   `-Doptimize=ReleaseSafe`. It is not coverage-guided.

@@ -57,7 +57,8 @@ Selectors, cascade and inheritance for a subset; no layout.
 - Lengths are in ems of the reader's base size, or percentages.
 - `display: none` and `visibility: hidden` content is left out of `text`.
 - Matching has a work limit, so a hostile sheet cannot make it quadratic
-  without bound.
+  without bound. Sheet sizes and parser memory are bounded too
+  (`docs/security.md`).
 
 ## Added after 0.1.0-rc.2
 Requested by util-terminal and accepted by the maintainer (2026-12-07).

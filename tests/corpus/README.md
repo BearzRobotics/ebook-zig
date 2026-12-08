@@ -12,10 +12,12 @@ tested.
 | `gutenberg/` | Project Gutenberg's generated files, from its rsync mirror (`aleph.gutenberg.org::gutenberg-epub`), for the books in `gutenberg-ids.txt` (20 languages). EPUB 2, EPUB 3, MOBI and KF8 of each. | Public domain in the USA; Project Gutenberg's license text applies to redistribution. |
 | `idpf/` | https://github.com/IDPF/epub3-samples, release 20230704 | Per sample, mostly CC BY-SA; see that repository. |
 | `w3c-epub-tests/` | https://github.com/w3c/epub-tests, packed from `tests/` | W3C licenses; see its `LICENSE.md`. |
+| `mobileread/` | 160 uploads from MobileRead's Kindle Books forum, fetched 2026-12-07, a few seconds apart, as a guest. `SOURCES.txt` there gives each file's thread. Not fetched by `fetch-corpus.sh`. | Offered there as public-domain books; their terms are per upload. Do not redistribute. |
 | `epubcheck/` | https://github.com/w3c/epubcheck v5.4.0 test resources, packed | BSD-3-Clause. **Many are invalid on purpose**, so failures here are not by themselves bugs. |
 
 Not used: Standard Ebooks, whose `robots.txt` bars Claude's user agents from
-downloads and whose bulk downloads are for patrons.
+downloads and whose bulk downloads are for patrons, and Baen, whose
+`robots.txt` bars Anthropic's agents from the whole site.
 
 Not found yet: any MOBI using HUFF/CDIC from a source checked for it, and more
 than one DAISY 3 book.

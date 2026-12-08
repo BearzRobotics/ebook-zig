@@ -53,16 +53,28 @@ Asked for by dkde and util-terminal after 0.1.0-rc.1: repeated and threaded
 reading, no control characters in shown strings, cover and reference lookup,
 MOBI books cut into parts, and blocks with basic styling (decision 0007).
 
-## Next
+## Next: toward a complete library
 
-Nothing here is scheduled.
+The maintainer's goal (2026-12-07) is as complete an ebook library as possible.
+Proposed order; nothing is scheduled.
 
-- A review of the code by a person.
-- Real samples of HUFF/CDIC, KF8 fonts and more DAISY 3.
-- The KF8 half of combined MOBI+KF8 files (none in the private library or the
-  public corpus on 2026-12-07, so there is nothing to test it on).
-- Validation rules listed as not checked in `docs/standards.md`.
-- Coverage-guided fuzzing, with larger seeds.
+1. **Combined MOBI+KF8 files (S).** Read the KF8 half, which has the real
+   styling and structure. Six samples now.
+2. **Durable reading positions (M).** A position that survives a change in the
+   library or the text size: nearest anchor and offset, or quoted context.
+   dkde needs it once it has highlights.
+3. **CSS that books use (M to L).** `@font-face` first, so embedded fonts can be
+   used; then `@media`, `calc()` and more selectors. LibCSS (decision 0007) if
+   this grows too far.
+4. **MOBI markup repair (S).** A `<p>` should close an open `<p>`, as in HTML.
+5. **DAISY (S).** NCX `navList`, distribution information, SMIL timing.
+6. **EPUB (M).** `bindings`, `collection`, and validation of the extension
+   specifications.
+7. **Samples.** Still none with HUFF/CDIC; one DAISY 3 book.
+8. A review of the code by a person, and longer coverage-guided fuzzing.
+
+Formats outside `ai/SPEC.md` (FictionBook, comic archives and others) would
+need the specification extended first.
 
 ## Not planned until decided
 

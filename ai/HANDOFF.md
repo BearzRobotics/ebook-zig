@@ -21,9 +21,6 @@ No format is complete in the sense of SPEC §13.
 ## Waiting for the maintainer
 
 - Feedback from dkde and util-terminal on 0.1.0-rc.3.
-- Decisions 0005 (playback interface), 0006 (validation) and 0007 (blocks and
-  styling) were implemented without a separate review.
-- Unicode 18.0.0 tables were added to the tree (Unicode License V3).
 - Standard Ebooks is not in the test corpus: its robots.txt bars Claude.
 - No HTML parser; lexbor and Gumbo are Apache-2.0 and need an explicit yes.
 

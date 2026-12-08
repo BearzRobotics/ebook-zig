@@ -1,8 +1,9 @@
 # 0007: Blocks and basic styling
 
 Status: requested by the maintainer for 0.1.0-rc.2 (2026-12-07), including
-basic styling, which replaces the earlier choice of parsing CSS only. The
-design below has not been reviewed separately.
+basic styling, which replaces the earlier choice of parsing CSS only. Reviewed
+2026-12-07: the maintainer was open to LibCSS if it is a simple C library and
+left the choice to the recommendation, which is to keep our own subset.
 
 ## Problem
 A viewer gets XHTML and style sheets and has to make something of them for each
@@ -81,7 +82,10 @@ Requested by util-terminal and accepted by the maintainer (2026-12-07).
 - **A tree with styles attached.** Keeps everything, but both viewers would
   flatten it again, and it is awkward to send between processes.
 - **Plain text only.** Loses headings, emphasis and link positions.
-- **Adopt LibCSS.** Complete, but a C dependency for what is a small subset.
+- **Adopt LibCSS** (MIT). Covers far more CSS, but is not small: 0.9.2 is about
+  52,000 lines of C with generated code and its own build system, needs
+  libparserutils and libwapcaplet as well, and has the caller supply 36
+  callbacks. Worth revisiting if a viewer needs much fuller CSS.
 
 ## Not included
 Layout, pagination, fonts, shaping, floats, positioning, generated content,

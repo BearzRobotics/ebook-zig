@@ -1,7 +1,8 @@
 # 0006: Validation
 
-Status: implemented 2026-12-07 as roadmap stage 6; not yet reviewed by the
-maintainer.
+Status: implemented 2026-12-07 as roadmap stage 6; accepted by the maintainer
+the same day: the checker is worth keeping, and a broken book should still
+render what it can.
 
 ## Problem
 SPEC §7 asks for diagnostics about what is wrong with a publication. The format

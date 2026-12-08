@@ -1,7 +1,7 @@
 # 0005: Playback and text/audio synchronization
 
-Status: implemented 2026-12-06 under the maintainer's instruction to work
-through the roadmap; the design has not been reviewed separately.
+Status: implemented 2026-12-06; accepted by the maintainer 2026-12-07: audio
+output belongs to the application that renders the book.
 
 ## Problem
 SPEC §4.5 asks for playback position, duration, state, speed, navigation and

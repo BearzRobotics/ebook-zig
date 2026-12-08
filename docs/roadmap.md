@@ -25,8 +25,8 @@ it as they are added.
 DAISY 3, EPUB media overlays, unzipped books and playback synchronization
 (decision 0005). DAISY 4: the DAISY Consortium's pages name DAISY 3 as the
 current version and have no DAISY 4 specification, so it is not a target.
-Left: more DAISY 3 samples (we have one), the DAISY 3 resource file and
-bookmarks.
+The DAISY 3 resource file and bookmark files were added 2026-12-07. Left: more
+DAISY 3 samples (we have one).
 
 ## 5. MOBI and AZW3 (done 2026-12-07)
 
@@ -60,8 +60,7 @@ Nothing here is scheduled.
 - A review of the code by a person.
 - Real samples of HUFF/CDIC, KF8 fonts and more DAISY 3.
 - The KF8 half of combined MOBI+KF8 files (none in the private library or the
-  public corpus on 2026-12-07, so there is nothing to test it on); DAISY 3
-  resource file and bookmarks.
+  public corpus on 2026-12-07, so there is nothing to test it on).
 - Validation rules listed as not checked in `docs/standards.md`.
 - Coverage-guided fuzzing, with larger seeds.
 

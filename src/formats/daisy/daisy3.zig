@@ -3,8 +3,8 @@
 //! 1.2 package file (§3), the NCX (§8, the same format EPUB 2 borrowed), SMIL
 //! files (§7) and DTBook text (§4).
 //!
-//! Not read: the resource file (§10), bookmarks (§9) and distribution
-//! information (§11).
+//! The resource file (§10) is read with `resourceFile`, and exported bookmarks
+//! (§9) with `bookmarks.zig`. Not read: distribution information (§11).
 
 const std = @import("std");
 const mem = std.mem;
@@ -19,6 +19,7 @@ const smil = @import("../../smil.zig");
 const package = @import("../epub/package.zig");
 const nav = @import("../epub/nav.zig");
 const content = @import("../epub/content.zig");
+const resources = @import("resources.zig");
 
 pub const oeb_namespace = "http://openebook.org/namespaces/oeb-package/1.0/";
 pub const ncx_media_type = "application/x-dtbncx+xml";
@@ -210,6 +211,17 @@ pub const Book = struct {
         const bytes = try b.readItem(gpa, item, diag);
         defer gpa.free(bytes);
         return try nav.parseNcx(gpa, bytes, item.location.archive, b.archive.limits, diag);
+    }
+
+    /// The resource file, or null if the manifest names none.
+    pub fn resourceFile(b: *Book, gpa: mem.Allocator, diag: ?*Diagnostic) Error!?resources.ResourceFile {
+        // §3.2: its id is "resource".
+        const item = b.package.findItem("resource") orelse for (b.package.items) |*item| {
+            if (mem.eql(u8, item.media_type, resources.media_type)) break item;
+        } else return null;
+        const bytes = try b.readItem(gpa, item, diag);
+        defer gpa.free(bytes);
+        return try resources.parse(gpa, bytes, item.location.archive, b.archive.limits, diag);
     }
 
     pub fn readSmil(b: *Book, gpa: mem.Allocator, item: *const Item, diag: ?*Diagnostic) Error!smil.Smil {

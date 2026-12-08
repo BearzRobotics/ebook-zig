@@ -32,6 +32,7 @@ Only what exists is described here; the plan is in `ai/SPEC.md`.
 | `examples/ebookcheck.zig` | Command-line front end to `validate`. |
 | `src/capi.zig`, `include/ebook.h` | Optional, unstable C interface (`zig build -Dcapi`); C test in `tests/capi`. |
 | `examples/ebookfuzz.zig` | Mutation fuzzer over real publications. |
+| `src/fuzz_test.zig` | Generated documents for `blocks`; coverage-guided with `zig build test --fuzz -Doptimize=ReleaseSafe`. |
 | `examples/ebookbench.zig` | Time and peak memory per publication (`docs/performance.md`). |
 | `src/publication.zig` | `Publication`: one view of any supported format (decision 0004), built on the format modules. |
 | `src/blocks.zig` | A content document as styled blocks (`Publication.blocks`, decision 0007). |
@@ -55,6 +56,7 @@ Only what exists is described here; the plan is in `ai/SPEC.md`.
 | `src/formats/epub/accessibility.zig` | Declared accessibility metadata. |
 | `src/formats/epub/epub.zig` | `Epub`: owns archive, container and package; `readItem`. |
 | `src/formats/daisy/{ncc,book,daisy3}.zig` | DAISY 2.02 (NCC, `Book`) and DAISY 3 (OPF 1.2, `Book`), with case-insensitive resource lookup. |
+| `src/formats/daisy/{resources,bookmarks}.zig` | DAISY 3 resource file; portable bookmarks, read and written. |
 | `src/formats/mobi/palmdb.zig` | PDB record table. |
 | `src/formats/mobi/mobi.zig` | MOBI headers, EXTH, PalmDOC text, `xhtml()`, `image()`. |
 | `src/formats/mobi/huffcdic.zig` | HUFF/CDIC text decompression (compression 17480), bounded depth and work. |

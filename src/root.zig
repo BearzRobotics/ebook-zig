@@ -41,6 +41,8 @@ pub const validate = @import("validate.zig");
 pub const daisy = struct {
     pub const smil = @import("smil.zig");
     pub const daisy3 = @import("formats/daisy/daisy3.zig");
+    pub const resources = @import("formats/daisy/resources.zig");
+    pub const bookmarks = @import("formats/daisy/bookmarks.zig");
     pub const ncc = @import("formats/daisy/ncc.zig");
     pub const Book = @import("formats/daisy/book.zig").Book;
 };
@@ -87,6 +89,8 @@ test {
     _ = @import("formats/mobi/mobi.zig");
     _ = daisy.smil;
     _ = daisy.ncc;
+    _ = daisy.resources;
+    _ = daisy.bookmarks;
     _ = @import("formats/daisy/book.zig");
     _ = xmldoc;
     _ = @import("text.zig");

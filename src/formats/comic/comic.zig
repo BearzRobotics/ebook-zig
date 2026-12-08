@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
-//! Comic book archives (`.cbz`): a ZIP of page pictures. There is no formal
-//! specification; pages are read in the order of their names, with numbers
+//! Comic book archives: page pictures in a ZIP (`.cbz`) or a RAR (`.cbr`,
+//! see `rar.zig`). There is no formal specification; pages are read in the order of their names, with numbers
 //! compared as numbers, which is what comic readers do. Metadata comes from
 //! `ComicInfo.xml` when there is one (schema 2.0,
 //! github.com/anansi-project/comicinfo).
 //!
-//! `.cbr` (RAR) and `.cb7` archives are not read.
+//! `.cb7` (7-Zip) and `.cbt` (tar) archives are not read.
 
 const std = @import("std");
 const mem = std.mem;
@@ -14,6 +14,8 @@ const diagnostics = @import("../../diagnostics.zig");
 const Diagnostic = diagnostics.Diagnostic;
 const Error = diagnostics.Error;
 const zip = @import("../../zip.zig");
+const rar = @import("../../rar.zig");
+const Limits = @import("../../limits.zig").Limits;
 const xmldoc = @import("../../xmldoc.zig");
 const package = @import("../epub/package.zig");
 
@@ -116,47 +118,105 @@ pub const Info = struct {
     cover: ?u32 = null,
 };
 
+pub const Container = union(enum) {
+    zip: zip.Archive,
+    rar: rar.Archive,
+
+    fn deinit(c: *Container) void {
+        switch (c.*) {
+            inline else => |*a| a.deinit(),
+        }
+    }
+
+    fn limits(c: *const Container) Limits {
+        return switch (c.*) {
+            inline else => |a| a.limits,
+        };
+    }
+
+    fn count(c: *const Container) usize {
+        return switch (c.*) {
+            inline else => |a| a.entries.len,
+        };
+    }
+
+    fn name(c: *const Container, index: usize) []const u8 {
+        return switch (c.*) {
+            inline else => |a| a.entries[index].name,
+        };
+    }
+
+    /// The bytes of the entry at `index`, which the caller frees.
+    fn read(c: *Container, gpa: mem.Allocator, index: u32, diag: ?*Diagnostic) Error![]u8 {
+        return switch (c.*) {
+            .zip => |*z| z.read(gpa, &z.entries[index], diag),
+            .rar => |*r| r.read(gpa, &r.entries[index], diag),
+        };
+    }
+};
+
+pub const Page = struct {
+    name: []const u8,
+    /// Which entry of the container holds the picture.
+    index: u32,
+};
+
 pub const Book = struct {
     arena: std.heap.ArenaAllocator,
-    archive: zip.Archive,
+    container: Container,
     /// The pictures, in reading order.
-    pages: []const *const zip.Entry,
+    pages: []const Page,
     info: Info,
-    /// Why `ComicInfo.xml` could not be read.
+    /// Why `ComicInfo.xml` could not be read, or the archive not to its end.
     problem: ?Diagnostic,
 
     /// Takes ownership of `archive`, also when it fails.
     pub fn openArchive(gpa: mem.Allocator, archive: zip.Archive, diag: ?*Diagnostic) Error!Book {
-        var owned = archive;
+        return open(gpa, .{ .zip = archive }, diag);
+    }
+
+    /// Takes ownership of `archive`, also when it fails.
+    pub fn openRar(gpa: mem.Allocator, archive: rar.Archive, diag: ?*Diagnostic) Error!Book {
+        return open(gpa, .{ .rar = archive }, diag);
+    }
+
+    fn open(gpa: mem.Allocator, container: Container, diag: ?*Diagnostic) Error!Book {
+        var owned = container;
         errdefer owned.deinit();
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
 
-        var pages: std.ArrayList(*const zip.Entry) = .empty;
-        var info_entry: ?*const zip.Entry = null;
-        for (owned.entries) |*e| {
-            if (e.isDirectory() or isClutter(e.name)) continue;
-            if (std.ascii.eqlIgnoreCase(std.fs.path.basenamePosix(e.name), "ComicInfo.xml")) info_entry = e;
-            if (imageType(e.name) == null) continue;
-            if (pages.items.len == owned.limits.max_package_entries) {
+        var pages: std.ArrayList(Page) = .empty;
+        var info_entry: ?Page = null;
+        for (0..owned.count()) |index| {
+            const name = owned.name(index);
+            // A ZIP also lists directories; the RAR reader leaves them out.
+            if (mem.endsWith(u8, name, "/") or isClutter(name)) continue;
+            const found: Page = .{ .name = name, .index = @intCast(index) };
+            if (std.ascii.eqlIgnoreCase(std.fs.path.basenamePosix(name), "ComicInfo.xml")) info_entry = found;
+            if (imageType(name) == null) continue;
+            if (pages.items.len == owned.limits().max_package_entries) {
                 Diagnostic.report(diag, .limit_package_entries, "", null);
                 return error.LimitExceeded;
             }
-            try pages.append(a, e);
+            try pages.append(a, found);
         }
         if (pages.items.len == 0) {
-            Diagnostic.report(diag, .cbz_no_pages, "", null);
+            Diagnostic.report(diag, .comic_no_pages, "", null);
             return error.InvalidPublication;
         }
-        mem.sort(*const zip.Entry, pages.items, {}, struct {
-            fn before(_: void, x: *const zip.Entry, y: *const zip.Entry) bool {
+        mem.sort(Page, pages.items, {}, struct {
+            fn before(_: void, x: Page, y: Page) bool {
                 return naturalOrder(x.name, y.name) == .lt;
             }
         }.before);
 
         var info: Info = .{};
-        var problem: ?Diagnostic = null;
+        var problem: ?Diagnostic = switch (owned) {
+            .zip => null,
+            .rar => |r| r.problem,
+        };
         if (info_entry) |e| {
             var found: Diagnostic = .{};
             if (readInfo(gpa, a, &owned, e, pages.items.len, &found)) |read| {
@@ -167,7 +227,7 @@ pub const Book = struct {
             }
         }
         return .{
-            .archive = owned,
+            .container = owned,
             .pages = pages.items,
             .info = info,
             .problem = problem,
@@ -177,9 +237,19 @@ pub const Book = struct {
     }
 
     pub fn deinit(b: *Book) void {
-        b.archive.deinit();
+        b.container.deinit();
         b.arena.deinit();
         b.* = undefined;
+    }
+
+    pub fn limits(b: *const Book) Limits {
+        return b.container.limits();
+    }
+
+    /// The picture of page `page`, which the caller frees. Several threads may
+    /// call this at once.
+    pub fn picture(b: *Book, gpa: mem.Allocator, page: usize, diag: ?*Diagnostic) Error![]u8 {
+        return b.container.read(gpa, b.pages[page].index, diag);
     }
 
     /// The document that shows page `index`; the caller frees it.
@@ -203,10 +273,10 @@ fn value(a: mem.Allocator, root: *const xmldoc.Element, name: []const u8) OOM![]
     return mem.trim(u8, try el.textContent(a), " \t\r\n");
 }
 
-fn readInfo(gpa: mem.Allocator, a: mem.Allocator, archive: *zip.Archive, entry: *const zip.Entry, page_count: usize, diag: *Diagnostic) Error!Info {
-    const bytes = try archive.read(gpa, entry, diag);
+fn readInfo(gpa: mem.Allocator, a: mem.Allocator, container: *Container, entry: Page, page_count: usize, diag: *Diagnostic) Error!Info {
+    const bytes = try container.read(gpa, entry.index, diag);
     defer gpa.free(bytes);
-    var doc = try xmldoc.parse(gpa, bytes, entry.name, archive.limits, diag);
+    var doc = try xmldoc.parse(gpa, bytes, entry.name, container.limits(), diag);
     defer doc.deinit();
     const root = doc.root;
 

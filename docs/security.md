@@ -80,7 +80,21 @@ bounded only by `max_xml_bytes`.
 Not separately reviewed. FictionBook input is bounded by `max_xml_bytes` and
 the XML depth; sections, pictures and contents entries by
 `max_package_entries`. It is tested with allocation failures and random byte
-changes. Comic archives go through the ZIP reader and its limits.
+changes. CBZ archives go through the ZIP reader and its limits.
+
+## CBR and libarchive, 2026-12-08
+
+C code now parses untrusted input when built with `-Dcbr` (decision 0009).
+Only the RAR 4 and RAR 5 readers are registered, with no filters, from memory;
+nothing is written to disk. Entry count, name length and unpacked size follow
+`Limits`; memory libarchive takes itself does not, and it calls `exit` if some
+of its allocations fail.
+
+Checked once: the 131 RAR files of libarchive's own test suite, many of them
+hostile, gave no crash through `src/rar.zig`, and no finding from
+AddressSanitizer and UBSan on the vendored sources; random damage to the
+smaller ones, eight processes for four minutes, found nothing. This is no
+substitute for libarchive's updates.
 
 ## Fuzzing
 

@@ -80,3 +80,84 @@ test "a comic under allocation failure" {
         }
     }.run, .{file});
 }
+
+const jpeg = "\xff\xd8 picture";
+
+test "a CBR comic: page order, pictures and ComicInfo" {
+    const gpa = testing.allocator;
+    if (!ebook.rar.enabled) return error.SkipZigTest;
+    const file = try ebook.rar.testArchive(gpa, &.{
+        .{ "p10.png", "ten" },
+        .{ "p2.jpg", "two" },
+        .{ "../p1.jpg", "one" },
+        .{ "ComicInfo.xml", info },
+        .{ "Thumbs.db", "junk" },
+    });
+    defer gpa.free(file);
+    try testing.expectEqual(.cbr, try ebook.detect.detect(gpa, file, .{}));
+    var p = try Publication.open(gpa, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(.cbr, p.format);
+    try testing.expectEqual(3, p.sections.len);
+    try testing.expectEqualStrings("Tales #3", p.metadata.titles[0]);
+    try testing.expect(p.problem == null);
+    // The unsafe name was replaced, so it sorts as `entry2.jpg`.
+    for ([_][]const u8{ "one", "two", "ten" }, 0..) |expected, i| {
+        const picture = try p.read(gpa, p.pageImage(@intCast(i)).?, null);
+        defer gpa.free(picture);
+        try testing.expectEqualStrings(expected, picture);
+        var blocks = try p.blocks(gpa, p.sections[i].document.?, null);
+        defer blocks.deinit();
+        try testing.expectEqual(p.pageImage(@intCast(i)).?, blocks.blocks[0].image.?.resource.?);
+    }
+    try testing.expectEqualStrings("entry2.jpg", p.resources[0].path);
+}
+
+test "a damaged or truncated CBR gives what it can" {
+    const gpa = testing.allocator;
+    if (!ebook.rar.enabled) return error.SkipZigTest;
+    const file = try ebook.rar.testArchive(gpa, &.{ .{ "1.jpg", jpeg }, .{ "2.jpg", jpeg } });
+    defer gpa.free(file);
+
+    // A changed byte in the first picture fails its checksum; the other reads.
+    const damaged = try gpa.dupe(u8, file);
+    defer gpa.free(damaged);
+    damaged[mem.indexOf(u8, damaged, "picture").?] = 'P';
+    var p = try Publication.open(gpa, damaged, .{}, null);
+    defer p.deinit();
+    var diag: ebook.Diagnostic = .{};
+    try testing.expectError(error.CorruptEntry, p.read(gpa, 0, &diag));
+    try testing.expectEqual(.rar_invalid, diag.code);
+    const second = try p.read(gpa, 1, null);
+    defer gpa.free(second);
+    try testing.expectEqualStrings(jpeg, second);
+
+    // Every cut either opens or fails cleanly.
+    for (0..file.len) |n| {
+        var cut = Publication.open(gpa, file[0..n], .{}, null) catch continue;
+        defer cut.deinit();
+        for (0..cut.sections.len) |i| {
+            const picture = cut.read(gpa, @intCast(i), null) catch continue;
+            gpa.free(picture);
+        }
+    }
+
+    try testing.expectError(error.LimitExceeded, Publication.open(gpa, file, .{ .max_archive_entries = 1 }, null));
+    var small = try Publication.open(gpa, file, .{ .max_entry_bytes = 4 }, null);
+    defer small.deinit();
+    try testing.expectError(error.LimitExceeded, small.read(gpa, 0, null));
+}
+
+test "a CBR under allocation failure" {
+    if (!ebook.rar.enabled) return error.SkipZigTest;
+    const file = try ebook.rar.testArchive(testing.allocator, &.{ .{ "1.jpg", jpeg }, .{ "ComicInfo.xml", info } });
+    defer testing.allocator.free(file);
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: mem.Allocator, bytes: []const u8) !void {
+            var p = try Publication.open(gpa, bytes, .{}, null);
+            defer p.deinit();
+            const picture = try p.read(gpa, 0, null);
+            gpa.free(picture);
+        }
+    }.run, .{file});
+}

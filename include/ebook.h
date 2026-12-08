@@ -3,6 +3,9 @@
  * C interface to ebook-zig. UNSTABLE: names, signatures and values may change
  * in any release. Check ebz_abi_version() if that matters.
  *
+ * Linking statically takes libebook.a and, unless built with -Dcbr=false,
+ * libebook_archive.a.
+ *
  * A handle may be used by one thread at a time. Strings returned for a handle
  * are NUL terminated UTF-8, belong to it and last until ebz_close().
  */

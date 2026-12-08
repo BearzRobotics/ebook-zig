@@ -72,10 +72,9 @@ Proposed order; nothing is scheduled.
 7. **Samples.** Still none with HUFF/CDIC; one DAISY 3 book.
 8. A review of the code by a person, and longer coverage-guided fuzzing.
 
-FictionBook and CBZ were added 2026-12-08 (SPEC 3.5, 3.6). Left for them: full
-FictionBook books and real comics to test with, and a decision on CBR. The
-maintainer's comics are CBR with compressed pages; the `unrar` source is not
-free software, and libarchive (BSD) is the candidate to look at.
+FictionBook, CBZ and CBR were added 2026-12-08 (SPEC 3.5, 3.6). Left for them: full
+FictionBook books, real CBZ comics and real RAR 5 comics to test with; CB7 and
+CBT; keeping the vendored libarchive current.
 
 ## Not planned until decided
 

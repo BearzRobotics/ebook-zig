@@ -1,6 +1,6 @@
 # 0002: A small in-house ZIP reader instead of libarchive
 
-Status: accepted by the maintainer, on the condition that no target format needs more than ZIP. Checked: EPUB (OCF is ZIP), zipped DAISY (ZIP; unzipped DAISY is a directory, which needs a directory source, not an archive library), MOBI and AZW3 (Palm database records, not an archive). If a format ever needs another container, re-evaluate libarchive.
+Status: accepted by the maintainer, on the condition that no target format needs more than ZIP. Checked: EPUB (OCF is ZIP), zipped DAISY (ZIP; unzipped DAISY is a directory, which needs a directory source, not an archive library), MOBI and AZW3 (Palm database records, not an archive). If a format ever needs another container, re-evaluate libarchive. CBR did: see 0009 (ZIP is unaffected).
 
 ## Context
 EPUB's OCF container and zipped DAISY books are ZIP. SPEC §5.2 lists libarchive

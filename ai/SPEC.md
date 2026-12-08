@@ -194,8 +194,9 @@ pictures, legacy Cyrillic encodings.
 
 Added at the maintainer's request, 2026-12-08.
 
-Target: CBZ (a ZIP of page pictures), with `ComicInfo.xml` metadata. CBR (RAR)
-is not covered: reading it needs a decompressor that has not been chosen.
+Target: CBZ and CBR (page pictures in a ZIP or RAR archive), with
+`ComicInfo.xml` metadata. RAR is read through libarchive
+(`docs/decisions/0009-libarchive-for-rar.md`).
 
 Required functionality: page order, page pictures, metadata, bookmarks,
 reading direction.

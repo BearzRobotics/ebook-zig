@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 //! ebook-zig build script. `zig build test` runs every test.
 //!
-//! The library is a plain Zig module, importable as `@import("ebook")`. Nothing
-//! here needs a GUI toolkit, a C library or the network.
+//! The library is a Zig module, importable as `@import("ebook")`. Nothing here
+//! needs a GUI toolkit or the network. Reading CBR comics (`-Dcbr`, on for
+//! Linux) compiles the vendored libarchive and links libc; with `-Dcbr=false`
+//! the library is pure Zig.
 
 const std = @import("std");
 
@@ -13,12 +15,20 @@ pub fn build(b: *std.Build) void {
     // Vendored XML parser (decision 0001; docs/dependencies.md).
     const xml_dep = b.dependency("xml", .{ .target = target, .optimize = optimize });
 
+    // RAR reading for CBR comics (decision 0009).
+    const cbr = b.option(bool, "cbr", "Read CBR (RAR) comics; links libc (default: on for Linux)") orelse
+        (target.result.os.tag == .linux);
+    const options = b.addOptions();
+    options.addOption(bool, "cbr", cbr);
+    const libarchive = if (cbr) b.dependency("libarchive", .{ .target = target, .optimize = optimize }).artifact("ebook_archive") else null;
+
     const mod = b.addModule("ebook", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "xml", .module = xml_dep.module("xml") }},
     });
+    addRar(mod, options, libarchive);
 
     const test_step = b.step("test", "Run the tests");
     const unit = b.addTest(.{ .root_module = mod });
@@ -87,6 +97,8 @@ pub fn build(b: *std.Build) void {
     // `zig build -Dcapi`: static and shared libraries with include/ebook.h.
     // The interface is unstable. Zig consumers need none of this.
     if (b.option(bool, "capi", "Also build the C interface (unstable)") orelse false) {
+        // A static libebook does not contain it: link both.
+        if (libarchive) |library| b.installArtifact(library);
         inline for (.{ .static, .dynamic }) |linkage| {
             const lib = b.addLibrary(.{
                 .name = "ebook",
@@ -99,6 +111,9 @@ pub fn build(b: *std.Build) void {
                     .imports = &.{.{ .name = "xml", .module = xml_dep.module("xml") }},
                 }),
             });
+            addRar(lib.root_module, options, libarchive);
+            // So that a C toolchain can link the static library.
+            if (linkage == .static) lib.bundle_compiler_rt = true;
             lib.installHeader(b.path("include/ebook.h"), "ebook.h");
             b.installArtifact(lib);
 
@@ -112,4 +127,9 @@ pub fn build(b: *std.Build) void {
             test_step.dependOn(&run.step);
         }
     }
+}
+
+fn addRar(module: *std.Build.Module, options: *std.Build.Step.Options, libarchive: ?*std.Build.Step.Compile) void {
+    module.addOptions("build_options", options);
+    if (libarchive) |library| module.linkLibrary(library);
 }

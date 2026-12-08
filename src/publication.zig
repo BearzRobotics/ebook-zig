@@ -28,7 +28,8 @@ const markup = @import("formats/mobi/markup.zig");
 const kf8 = @import("formats/mobi/kf8.zig");
 const split = @import("formats/mobi/split.zig");
 const fb2 = @import("formats/fb2/fb2.zig");
-const cbz = @import("formats/cbz/cbz.zig");
+const comic = @import("formats/comic/comic.zig");
+const rar = @import("rar.zig");
 
 pub const Format = detect.Format;
 
@@ -40,7 +41,8 @@ pub const Source = union(enum) {
     /// An AZW3 book whose structure could be read.
     kf8: Kf8,
     fb2: fb2.Book,
-    cbz: cbz.Book,
+    /// A CBZ or CBR comic.
+    comic: comic.Book,
 };
 
 pub const Kf8 = struct {
@@ -150,8 +152,12 @@ pub const Publication = struct {
     problem: ?Diagnostic,
 
     /// Opens an EPUB, DAISY 2.02, DAISY 3, MOBI, AZW3, FictionBook or comic
-    /// (CBZ) publication. `bytes` must outlive it.
+    /// (CBZ or CBR) publication. `bytes` must outlive it.
     pub fn open(gpa: mem.Allocator, bytes: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Publication {
+        if (rar.isRar(bytes)) {
+            const archive = try rar.Archive.open(gpa, bytes, limits, diag);
+            return build(gpa, .cbr, .{ .comic = try comic.Book.openRar(gpa, archive, diag) });
+        }
         if (!mem.startsWith(u8, bytes, "PK")) {
             const format = try detect.detect(gpa, bytes, limits);
             if (format == .fb2) return build(gpa, format, .{ .fb2 = try fb2.Book.open(gpa, bytes, limits, diag) });
@@ -188,8 +194,8 @@ pub const Publication = struct {
                 defer gpa.free(bytes);
                 break :blk .{ .fb2 = try fb2.Book.open(gpa, bytes, owned.limits, diag) };
             },
-            .cbz => .{ .cbz = try cbz.Book.openArchive(gpa, owned, diag) },
-            .mobi, .azw3, .zip, .unknown => {
+            .cbz => .{ .comic = try comic.Book.openArchive(gpa, owned, diag) },
+            .mobi, .azw3, .cbr, .zip, .unknown => {
                 owned.deinit();
                 return unsupported(format, diag);
             },
@@ -275,7 +281,7 @@ pub const Publication = struct {
             .mobi => |*m| try b.mobi(m),
             .kf8 => |*k| try b.kf8Book(k),
             .fb2 => |*f| try b.fb2Book(f),
-            .cbz => |*c| try b.cbzBook(c),
+            .comic => |*c| try b.comicBook(c),
         }
         if (archiveOf(&source)) |a| try a.seal();
         // The first section that shows each resource, for `resolve`.
@@ -349,7 +355,7 @@ pub const Publication = struct {
             .mobi => |m| m.limits,
             .kf8 => |k| k.mobi.limits,
             .fb2 => |f| f.limits,
-            .cbz => |c| c.archive.limits,
+            .comic => |c| c.limits(),
         };
     }
 
@@ -363,14 +369,17 @@ pub const Publication = struct {
             .epub => |*e| &e.archive,
             .daisy => |*d| &d.archive,
             .daisy3 => |*d| &d.archive,
-            .cbz => |*c| &c.archive,
+            .comic => |*c| switch (c.container) {
+                .zip => |*z| z,
+                .rar => null,
+            },
             .mobi, .kf8, .fb2 => null,
         };
     }
 
     /// The picture that is page `section` of a comic, or null.
     pub fn pageImage(p: *const Publication, section: u32) ?u32 {
-        if (p.source != .cbz or section >= p.sections.len) return null;
+        if (p.source != .comic or section >= p.sections.len) return null;
         // The pictures are the first resources, in reading order.
         return section;
     }
@@ -402,8 +411,8 @@ pub const Publication = struct {
                 return f.picture(gpa, index - f.parts.len - 1, diag);
             },
             // The pictures, then the document that shows each.
-            .cbz => |*c| {
-                if (index < c.pages.len) return c.archive.read(gpa, c.pages[index], diag);
+            .comic => |*c| {
+                if (index < c.pages.len) return c.picture(gpa, index, diag);
                 return c.pageDocument(gpa, index - c.pages.len);
             },
             // Resources are the manifest, in order.
@@ -559,7 +568,7 @@ const Builder = struct {
 
     // ------------------------------------------------------------ comics
 
-    fn cbzBook(b: *Builder, c: *const cbz.Book) OOM!void {
+    fn comicBook(b: *Builder, c: *const comic.Book) OOM!void {
         const info = &c.info;
         const m = &b.p.metadata;
         var title = info.title;
@@ -588,7 +597,7 @@ const Builder = struct {
 
         const n = c.pages.len;
         const resources = try b.a.alloc(Resource, 2 * n);
-        for (c.pages, resources[0..n]) |e, *r| r.* = .{ .path = e.name, .media_type = cbz.imageType(e.name).? };
+        for (c.pages, resources[0..n]) |e, *r| r.* = .{ .path = e.name, .media_type = comic.imageType(e.name).? };
         for (resources[n..], 1..) |*r, number| r.* = .{
             .path = try std.fmt.allocPrint(b.a, "page{d:0>5}.xhtml", .{number}),
             .media_type = "application/xhtml+xml",

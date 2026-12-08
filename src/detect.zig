@@ -24,7 +24,9 @@
 //!   are reported as `.mobi`. `TEXtREAd` databases (PalmDOC) are `.mobi` too.
 //! - FictionBook: XML whose root element is `FictionBook`, or a ZIP with one
 //!   `.fb2` file.
-//! - Comic: a ZIP none of the above, holding pictures and beside them only
+//! - CBR: anything with a RAR signature, since comics are the only use read
+//!   here. Whether it holds pictures is found when it is opened.
+//! - CBZ: a ZIP none of the above, holding pictures and beside them only
 //!   notes and metadata. Heuristic: there is no specification.
 
 const std = @import("std");
@@ -32,7 +34,8 @@ const mem = std.mem;
 
 const Limits = @import("limits.zig").Limits;
 const zip = @import("zip.zig");
-const cbz = @import("formats/cbz/cbz.zig");
+const comic = @import("formats/comic/comic.zig");
+const rar = @import("rar.zig");
 
 pub const Format = enum {
     epub,
@@ -42,8 +45,10 @@ pub const Format = enum {
     azw3,
     /// FictionBook 2, bare or zipped.
     fb2,
-    /// A comic archive of page pictures.
+    /// A comic: page pictures in a ZIP.
     cbz,
+    /// A comic: page pictures in a RAR.
+    cbr,
     /// A ZIP archive that none of the rules above recognizes.
     zip,
     unknown,
@@ -53,6 +58,7 @@ const epub_mimetype = "application/epub+zip";
 
 pub fn detect(gpa: mem.Allocator, bytes: []const u8, limits: Limits) error{OutOfMemory}!Format {
     if (mem.startsWith(u8, bytes, "PK")) return detectZip(gpa, bytes, limits);
+    if (rar.isRar(bytes)) return .cbr;
     return detectPalm(bytes) orelse if (isFictionBook(bytes)) .fb2 else .unknown;
 }
 
@@ -80,7 +86,7 @@ pub fn detectArchive(gpa: mem.Allocator, ar: *zip.Archive) error{OutOfMemory}!Fo
     const daisy = try detectDaisy(gpa, ar);
     if (daisy != .zip) return daisy;
     if (fictionBookEntry(ar) != null) return .fb2;
-    return if (cbz.looksLike(ar)) .cbz else .zip;
+    return if (comic.looksLike(ar)) .cbz else .zip;
 }
 
 /// The one `.fb2` file of a zipped FictionBook.

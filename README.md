@@ -13,7 +13,7 @@ tested.
 
 | | |
 |---|---|
-| Read | EPUB 2 and 3, DAISY 2.02 and 3, MOBI (and PalmDOC), AZW3/KF8, FictionBook 2, CBZ comics; EPUB and DAISY also unzipped |
+| Read | EPUB 2 and 3, DAISY 2.02 and 3, MOBI (and PalmDOC), AZW3/KF8, FictionBook 2, CBZ and CBR comics; EPUB and DAISY also unzipped |
 | One model | metadata, cover, resources, reading order, contents, page list, landmarks |
 | Content | any text document as a flat list of blocks: headings, paragraphs, lists, tables, notes, pictures, links, anchors; language and direction |
 | Audio books | media overlays and DAISY timing as a timeline and a player state machine; you supply the audio output |
@@ -23,6 +23,11 @@ tested.
 
 It does **not** lay out or draw pages, apply CSS beyond that small set, shape
 text, play audio, run scripts, or open DRM-protected content.
+
+Reading CBR comics compiles a vendored part of libarchive and links libc. It is
+on by default for Linux; `-Dcbr=false` (or `.cbr = false` given to
+`b.dependency`) leaves a pure Zig library
+(`docs/decisions/0009-libarchive-for-rar.md`).
 
 ## Use
 
@@ -100,4 +105,5 @@ statically and be distributed under its own terms; changes to ebook-zig itself
 stay under the LGPL (`LICENSE`). Releases up to 0.1.0-rc.4 were
 GPL-2.0-or-later. Each source file carries an SPDX identifier. The vendored
 xml-zig keeps its MIT license; the Unicode tables in `src/unicode` are under the
-Unicode License V3.
+Unicode License V3. libarchive (only with `-Dcbr`) is under BSD licenses, whose
+notices must go with binaries (`vendor/libarchive/COPYING`).

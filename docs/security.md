@@ -67,7 +67,9 @@ characters: do not show them to a user unfiltered.
 - `src/fuzz_test.zig` generates well-formed documents and style sheets for
   `blocks`. `zig build test` tries 400; 200,000 were run once on 2026-12-07.
   `zig build test --fuzz -Doptimize=ReleaseSafe` searches guided by coverage
-  (the default debug build gives no coverage with Zig 0.17.1).
+  (the default debug build gives no coverage with Zig 0.17.1). About
+  509,000 inputs ran on 2026-12-07 without a failure; new coverage had nearly
+  stopped appearing, so more would need a richer generator.
 - `ebookfuzz` (`examples/ebookfuzz.zig`) damages real publications and runs
   validation, reading, blocks and playback on them, checking for leaks; build it with
   `-Doptimize=ReleaseSafe`. It is not coverage-guided.

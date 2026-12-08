@@ -974,7 +974,21 @@ const Builder = struct {
         var languages: std.ArrayList([]const u8) = .empty;
         var subjects: std.ArrayList([]const u8) = .empty;
         var contributors: std.ArrayList(Contributor) = .empty;
-        const title = if (m.exthRecord(503)) |r| r.data else m.full_name;
+        var title = if (m.exthRecord(503)) |r| r.data else m.full_name;
+        if (m.header_length == 0) {
+            // No header to hold them; Mobipocket wrote them into the markup.
+            const head = try m.headText(b.gpa);
+            defer b.gpa.free(head);
+            const cp1252 = m.encoding == .cp1252;
+            if (element(head, "dc:title")) |found| {
+                title = "";
+                try titles.append(b.a, try markup.plainText(b.a, found, cp1252));
+            }
+            if (element(head, "dc:creator")) |found| try contributors.append(b.a, .{ .name = try markup.plainText(b.a, found, cp1252), .role = "", .file_as = "", .creator = true });
+            if (element(head, "dc:language")) |found| try languages.append(b.a, try markup.plainText(b.a, found, cp1252));
+            if (element(head, "dc:publisher")) |found| out.publisher = try markup.plainText(b.a, found, cp1252);
+            if (element(head, "dc:date")) |found| out.date = try markup.plainText(b.a, found, cp1252);
+        }
         if (title.len != 0) try titles.append(b.a, try b.decode(m, title));
         for (m.exth) |r| {
             if (r.data.len == 0) continue;
@@ -1005,6 +1019,22 @@ const Builder = struct {
         return markup.decodeString(b.a, bytes, m.encoding == .cp1252);
     }
 };
+
+/// The text of the first `<name ...>text</name>` in loose markup.
+fn element(text: []const u8, name: []const u8) ?[]const u8 {
+    var at: usize = 0;
+    while (mem.indexOfScalarPos(u8, text, at, '<')) |open| {
+        at = open + 1;
+        if (!std.ascii.startsWithIgnoreCase(text[at..], name)) continue;
+        const after = at + name.len;
+        if (after >= text.len or (text[after] != '>' and !std.ascii.isWhitespace(text[after]))) continue;
+        const start = (mem.indexOfScalarPos(u8, text, after, '>') orelse return null) + 1;
+        const end = mem.indexOfScalarPos(u8, text, start, '<') orelse return null;
+        const found = mem.trim(u8, text[start..end], " \t\r\n");
+        return if (found.len == 0) null else found;
+    }
+    return null;
+}
 
 /// `value` with every string in it free of control characters. Recursion
 /// follows the contents tree, which is at most `max_toc_depth` deep.

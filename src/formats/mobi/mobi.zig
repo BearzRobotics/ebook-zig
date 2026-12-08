@@ -110,9 +110,11 @@ pub const Mobi = struct {
     pub fn open(gpa: mem.Allocator, bytes: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Mobi {
         var db = try palmdb.Database.open(gpa, bytes, limits, diag);
         errdefer db.deinit();
-        if (!mem.eql(u8, &db.type, "BOOK") or !mem.eql(u8, &db.creator, "MOBI")) return fail(diag, .mobi_not_palmdb, 60, error.InvalidPublication);
+        const palmdoc = mem.eql(u8, &db.type, "TEXt") and mem.eql(u8, &db.creator, "REAd");
+        if (!palmdoc and (!mem.eql(u8, &db.type, "BOOK") or !mem.eql(u8, &db.creator, "MOBI"))) return fail(diag, .mobi_not_palmdb, 60, error.InvalidPublication);
 
         const r0 = db.record(0);
+        if (palmdoc) return openPalmDoc(gpa, db, limits, diag);
         if (r0.len < 16 + 24) return fail(diag, .mobi_truncated, db.offsets[0], error.InvalidPublication);
         if (!mem.eql(u8, r0[16..20], "MOBI")) return fail(diag, .mobi_header_invalid, db.offsets[0] + 16, error.InvalidPublication);
         const header_length = be32(r0[20..]);
@@ -153,6 +155,54 @@ pub const Mobi = struct {
             .full_name = full_name,
             .exth = exth,
         };
+    }
+
+    /// A `TEXtREAd` database: the 16-byte header only. Mobipocket made books
+    /// like this before it had a header of its own; their text is its markup.
+    fn openPalmDoc(gpa: mem.Allocator, db: palmdb.Database, limits: Limits, diag: ?*Diagnostic) Error!Mobi {
+        const r0 = db.record(0);
+        if (r0.len < 16) return fail(diag, .mobi_truncated, db.offsets[0], error.InvalidPublication);
+        const text_length = be32(r0[4..]);
+        const text_record_count = be16(r0[8..]);
+        if (text_length > @min(limits.max_entry_bytes, limits.max_mobi_text)) return fail(diag, .limit_entry_bytes, db.offsets[0] + 4, error.LimitExceeded);
+        if (@as(usize, text_record_count) + 1 > db.recordCount()) return fail(diag, .mobi_header_invalid, db.offsets[0] + 8, error.InvalidPublication);
+        return .{
+            .gpa = gpa,
+            .limits = limits,
+            .db = db,
+            .compression = @fromBackingInt(@intCast(be16(r0[0..]))),
+            .text_length = text_length,
+            .text_record_count = text_record_count,
+            .text_record_size = be16(r0[10..]),
+            // Bytes 12 to 15 are the reading position here.
+            .encryption = 0,
+            .header_length = 0,
+            .mobi_type = 0,
+            .encoding = .cp1252,
+            .version = 0,
+            // Pictures, when there are any, follow the text.
+            .first_image_record = @as(u32, text_record_count) + 1,
+            .huff_first = 0,
+            .huff_count = 0,
+            .extra_flags = 0,
+            .ncx_index = null,
+            .fdst_index = null,
+            .skeleton_index = null,
+            .fragment_index = null,
+            .guide_index = null,
+            .full_name = db.name,
+            .exth = &.{},
+        };
+    }
+
+    /// The start of the text, where a PalmDOC book keeps its Dublin Core
+    /// elements; the caller frees it. Empty if it cannot be read.
+    pub fn headText(m: *const Mobi, gpa: mem.Allocator) mem.Allocator.Error![]u8 {
+        if (m.text_record_count == 0 or (m.compression != .none and m.compression != .palmdoc)) return gpa.alloc(u8, 0);
+        const room = try gpa.alloc(u8, 16 << 10);
+        defer gpa.free(room);
+        const n = m.decodeRecord(1, null, room, null) catch 0;
+        return gpa.dupe(u8, room[0..n]);
     }
 
     pub fn deinit(m: *Mobi) void {
@@ -273,6 +323,11 @@ pub const Mobi = struct {
                 for (ncx.entries) |e| if (e.get(1, 0)) |position| try anchors.append(gpa, position);
             }
         } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (m.header_length == 0 and !mem.startsWith(u8, mem.trimStart(u8, t, " \t\r\n"), "<")) {
+            const marked = try paragraphs(gpa, t);
+            defer gpa.free(marked);
+            return markup.convert(gpa, marked, set, m.limits, diag);
+        }
         return markup.convertAnchored(gpa, t, set, m.limits, anchors.items, diag);
     }
 
@@ -297,6 +352,33 @@ pub const Mobi = struct {
         return m.db.record(@intCast(i));
     }
 };
+
+/// Plain text as markup. Blank lines divide paragraphs where there are any,
+/// and otherwise every line is one.
+fn paragraphs(gpa: mem.Allocator, text: []const u8) mem.Allocator.Error![]u8 {
+    const blank = mem.indexOf(u8, text, "\n\n") != null or mem.indexOf(u8, text, "\n\r\n") != null;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var lines = mem.splitScalar(u8, text, '\n');
+    var open = false;
+    while (lines.next()) |raw| {
+        const line = mem.trimEnd(u8, raw, "\r");
+        if (mem.trim(u8, line, " \t").len != 0) {
+            try out.appendSlice(gpa, if (open) " " else "<p>");
+            open = true;
+            for (line) |c| switch (c) {
+                '&' => try out.appendSlice(gpa, "&amp;"),
+                '<' => try out.appendSlice(gpa, "&lt;"),
+                else => try out.append(gpa, c),
+            };
+            if (blank) continue;
+        }
+        if (open) try out.appendSlice(gpa, "</p>");
+        open = false;
+    }
+    if (open) try out.appendSlice(gpa, "</p>");
+    return out.toOwnedSlice(gpa);
+}
 
 fn fail(diag: ?*Diagnostic, code: diagnostics.Code, offset: ?u64, err: Error) Error {
     Diagnostic.report(diag, code, "", offset);
@@ -636,7 +718,7 @@ test "unsupported and damaged books" {
     defer testing.allocator.free(huge);
     try testing.expectError(error.LimitExceeded, Mobi.open(testing.allocator, huge, .{}, &d));
 
-    const not_mobi = try palmdb.testDatabase(testing.allocator, "TEXtREAd", &.{"x"});
+    const not_mobi = try palmdb.testDatabase(testing.allocator, "DATAxxxx", &.{"x"});
     defer testing.allocator.free(not_mobi);
     try testing.expectError(error.InvalidPublication, Mobi.open(testing.allocator, not_mobi, .{}, &d));
     try testing.expectEqual(diagnostics.Code.mobi_not_palmdb, d.code.?);
@@ -667,4 +749,29 @@ test "MOBI text has its own bound" {
     defer m.deinit();
     var x = try m.xhtml(testing.allocator, null);
     x.deinit();
+}
+
+test "PalmDOC books: Mobipocket markup and plain text" {
+    const gpa = testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "<html><body><p>one</p><p>two</p></body></html>", "<p>one</p><p>two</p>" },
+        .{ "a < b\r\nstill\r\n\r\nnext", "<p>a &lt; b still</p><p>next</p>" },
+        .{ "first\nsecond", "<p>first</p><p>second</p>" },
+    };
+    for (cases) |case| {
+        var r0: [16]u8 = @splat(0);
+        mem.writeInt(u16, r0[0..2], 1, .big);
+        mem.writeInt(u32, r0[4..8], @intCast(case[0].len), .big);
+        mem.writeInt(u16, r0[8..10], 1, .big);
+        // The reading position must not be taken for encryption.
+        mem.writeInt(u32, r0[12..16], 0x00020000, .big);
+        const file = try palmdb.testDatabase(gpa, "TEXtREAd", &.{ &r0, case[0] });
+        defer gpa.free(file);
+        var m = try Mobi.open(gpa, file, .{}, null);
+        defer m.deinit();
+        var x = try m.xhtml(gpa, null);
+        defer x.deinit();
+        try testing.expect(mem.indexOf(u8, x.bytes, case[1]) != null);
+        try testing.expect(m.image(1) == null);
+    }
 }

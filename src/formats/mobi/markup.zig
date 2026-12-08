@@ -432,30 +432,11 @@ const Converter = struct {
     fn guideRef(c: *Converter, attrs: []const Attr) mem.Allocator.Error!void {
         var ref: GuideRef = .{ .type = "", .title = "", .filepos = null };
         for (attrs) |at| {
-            if (std.ascii.eqlIgnoreCase(at.name, "type")) ref.type = try c.plain(at.value);
-            if (std.ascii.eqlIgnoreCase(at.name, "title")) ref.title = try c.plain(at.value);
+            if (std.ascii.eqlIgnoreCase(at.name, "type")) ref.type = try plainText(c.a, at.value, c.charset == .windows_1252);
+            if (std.ascii.eqlIgnoreCase(at.name, "title")) ref.title = try plainText(c.a, at.value, c.charset == .windows_1252);
             if (std.ascii.eqlIgnoreCase(at.name, "filepos")) ref.filepos = parseNumber(at.value);
         }
         try c.guide.append(c.a, ref);
-    }
-
-    /// An attribute value as text: entities and the book's character set
-    /// decoded.
-    fn plain(c: *Converter, bytes: []const u8) mem.Allocator.Error![]const u8 {
-        var out: std.ArrayList(u8) = .empty;
-        var i: usize = 0;
-        while (i < bytes.len) {
-            if (bytes[i] == '&') if (entityAt(bytes[i..])) |e| {
-                try out.appendSlice(c.a, e.value);
-                i += e.len;
-                continue;
-            };
-            var j = i + 1;
-            while (j < bytes.len and bytes[j] != '&') j += 1;
-            try out.appendSlice(c.a, try decodeString(c.a, bytes[i..j], c.charset == .windows_1252));
-            i = j;
-        }
-        return out.items;
     }
 
     fn endTag(c: *Converter, raw_name: []const u8) Error!void {
@@ -636,6 +617,24 @@ pub fn imageType(data: []const u8) ?[]const u8 {
     if (mem.startsWith(u8, data, "GIF87a") or mem.startsWith(u8, data, "GIF89a")) return "image/gif";
     if (mem.startsWith(u8, data, "BM")) return "image/bmp";
     return null;
+}
+
+/// Markup text without tags: entities and the book's character set decoded.
+pub fn plainText(a: mem.Allocator, bytes: []const u8, is_cp1252: bool) mem.Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        if (bytes[i] == '&') if (entityAt(bytes[i..])) |e| {
+            try out.appendSlice(a, e.value);
+            i += e.len;
+            continue;
+        };
+        var j = i + 1;
+        while (j < bytes.len and bytes[j] != '&') j += 1;
+        try out.appendSlice(a, try decodeString(a, bytes[i..j], is_cp1252));
+        i = j;
+    }
+    return out.items;
 }
 
 /// A short string from a header or index, as valid UTF-8.

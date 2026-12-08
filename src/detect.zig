@@ -95,8 +95,11 @@ fn detectDaisy(gpa: mem.Allocator, ar: *zip.Archive) error{OutOfMemory}!Format {
 fn detectPalm(bytes: []const u8) ?Format {
     const header_len = 78; // Palm database header up to the record list
     if (bytes.len < header_len + 8) return null;
-    if (!mem.eql(u8, bytes[60..68], "BOOKMOBI")) return null;
+    const palmdoc = mem.eql(u8, bytes[60..68], "TEXtREAd");
+    if (!palmdoc and !mem.eql(u8, bytes[60..68], "BOOKMOBI")) return null;
     if (mem.readInt(u16, bytes[76..78], .big) == 0) return null;
+    // The older Mobipocket books, and plain PalmDOC text.
+    if (palmdoc) return .mobi;
     const rec0: u64 = mem.readInt(u32, bytes[78..82], .big);
     // PalmDOC header (16 bytes), then "MOBI", header length, type, encoding,
     // unique id, file version.
@@ -124,7 +127,9 @@ test "palm database: MOBI, KF8, other" {
     try testing.expectEqual(Format.mobi, try detect(gpa, &m, .{}));
     const k = palm(8, "BOOKMOBI");
     try testing.expectEqual(Format.azw3, try detect(gpa, &k, .{}));
-    const t = palm(6, "TEXtREAd");
+    const old = palm(6, "TEXtREAd");
+    try testing.expectEqual(Format.mobi, try detect(gpa, &old, .{}));
+    const t = palm(6, "DATAxxxx");
     try testing.expectEqual(Format.unknown, try detect(gpa, &t, .{}));
     // A header cut short stays a MOBI by type and creator, not a crash.
     try testing.expectEqual(Format.mobi, try detect(gpa, k[0..130], .{}));

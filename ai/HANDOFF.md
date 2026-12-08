@@ -6,8 +6,8 @@ map; `docs/roadmap.md` what is next.
 
 ## State
 
-The code here is 0.1.0-rc.5, made for dkde's PDF reader and util-terminal's
-document viewer. rc.2 added `Publication.cover`, `resolve` and `blocks` with
+0.1.0-rc.5 is a GitHub pre-release on `main`, made for dkde's PDF reader and
+util-terminal's document viewer. rc.2 added `Publication.cover`, `resolve` and `blocks` with
 basic styling (decision 0007); rc.3 added notes, table cells, direction and
 language; rc.4 has the fixes from a security review of blocks and styling, a
 structure-aware fuzz test, five more validation rules, and the DAISY 3 resource

@@ -61,8 +61,8 @@ Proposed order; nothing is scheduled.
 1. Combined MOBI+KF8 files: done 2026-12-07.
 2. Durable reading positions: done 2026-12-08 (`ebook.position`, decision
    0010). Left: the C interface, and exchange with other readers.
-3. **CSS that books use (M to L).** `@font-face` first, so embedded fonts can be
-   used; then `@media`, `calc()` and more selectors. LibCSS (decision 0007) if
+3. **CSS that books use (M to L).** `@font-face` done 2026-12-08. Next:
+   `@media`, `calc()` and more selectors. LibCSS (decision 0007) if
    this grows too far.
 4. **MOBI markup repair (S).** A `<p>` should close an open `<p>`, as in HTML.
 5. **DAISY (S).** NCX `navList`, distribution information, SMIL timing.

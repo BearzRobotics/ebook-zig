@@ -15,6 +15,7 @@ const Error = diagnostics.Error;
 const Limits = @import("limits.zig").Limits;
 const xmldoc = @import("xmldoc.zig");
 const shown = @import("text.zig");
+const fold = @import("unicode/fold.zig");
 const content = @import("formats/epub/content.zig");
 const css = @import("css/parser.zig");
 const css_references = @import("css/references.zig");
@@ -51,6 +52,22 @@ pub const Run = struct {
     link: ?Link,
     /// The link calls for a note: see `Blocks.notes` of its target.
     noteref: bool = false,
+    /// The book's own font for this run, as an index into `Blocks.fonts`;
+    /// null to use the reader's.
+    font: ?u32 = null,
+};
+
+/// A font the book brings, from `@font-face`: `Publication.read` of
+/// `resource` gives the file (TrueType, OpenType, WOFF or WOFF2).
+pub const Font = struct {
+    family: []const u8,
+    resource: u32,
+    weight_min: u16,
+    weight_max: u16,
+    slant: style.Slant,
+    /// Entries with the same number come from one rule: other files for the
+    /// same face, best first, for a reader that cannot load the first.
+    face: u32,
 };
 
 /// A cell of a table row. In `text` cells are separated by tabs.
@@ -122,6 +139,8 @@ pub const Blocks = struct {
     /// Every id of the document, in order.
     anchors: []const Anchor,
     notes: []const Note,
+    /// The fonts the document's style sheets declare and the book holds.
+    fonts: []const Font = &.{},
 
     /// The note a `noteref` link's fragment names.
     pub fn note(b: *const Blocks, id: []const u8) ?Note {
@@ -196,12 +215,13 @@ pub fn build(gpa: mem.Allocator, p: *Publication, resource: u32, diag: ?*Diagnos
         .mobi = p.source == .mobi,
     };
     try b.collectSheets(parsed.document.root, 0);
+    try b.collectFonts();
     const root: style.selector.Node = .{ .element = parsed.document.root, .parent = null, .before = &.{} };
     try b.element(&root, .{ .computed = .{} }, 0);
     try b.close();
     try b.placeAnchors();
 
-    return .{ .arena = arena, .text = b.text.items, .blocks = b.blocks.items, .anchors = b.anchors.items, .notes = b.notes.items };
+    return .{ .arena = arena, .text = b.text.items, .blocks = b.blocks.items, .anchors = b.anchors.items, .notes = b.notes.items, .fonts = b.fonts.items };
 }
 
 /// What the blocks made inside an element are.
@@ -274,6 +294,74 @@ const Builder = struct {
     cells: std.ArrayList(Cell) = .empty,
     notes: std.ArrayList(Note) = .empty,
     families: std.StringHashMapUnmanaged([]const u8) = .empty,
+    fonts: std.ArrayList(Font) = .empty,
+    /// The case-folded family of each of `fonts`.
+    font_keys: std.ArrayList([]const u8) = .empty,
+    font_choices: std.AutoHashMapUnmanaged(Wanted, ?u32) = .empty,
+
+    /// What a run asks of a font; the family is an interned string.
+    const Wanted = struct { family: usize, weight: u16, italic: bool };
+
+    // -------------------------------------------------------- fonts
+
+    fn collectFonts(b: *Builder) OOM!void {
+        for (b.sheets.faces.items, 0..) |face, number| {
+            for (face.sources) |url| {
+                const target = b.p.resolve(face.base, url) orelse continue;
+                try b.font_keys.append(b.temp, try fold.key(b.temp, face.family));
+                try b.fonts.append(b.a, .{
+                    .family = try b.a.dupe(u8, face.family),
+                    .resource = target.resource,
+                    .weight_min = face.weight_min,
+                    .weight_max = face.weight_max,
+                    .slant = face.slant,
+                    .face = @intCast(number),
+                });
+            }
+        }
+    }
+
+    /// The best of the book's fonts for a run, after CSS Fonts 4 §5.2: names
+    /// match without regard to case, then the slant is chosen, then the
+    /// weight. Of two rules that are equally good, the later one.
+    fn chooseFont(b: *Builder, family: []const u8, weight: u16, italic: bool) OOM!?u32 {
+        if (b.fonts.items.len == 0 or family.len == 0) return null;
+        const slot = try b.font_choices.getOrPut(b.temp, .{ .family = @intFromPtr(family.ptr), .weight = weight, .italic = italic });
+        if (slot.found_existing) return slot.value_ptr.*;
+        slot.value_ptr.* = null;
+        const key = try fold.key(b.temp, family);
+        var best: ?u32 = null;
+        var best_rank: u32 = std.math.maxInt(u32);
+        var best_face: u32 = 0;
+        for (b.fonts.items, b.font_keys.items, 0..) |f, other, i| {
+            if (!mem.eql(u8, key, other)) continue;
+            const slant: u32 = switch (f.slant) {
+                .normal => if (italic) 2 else 0,
+                .italic => if (italic) 0 else 2,
+                .oblique => 1,
+            };
+            const rank = slant * 4000 + weightRank(weight, std.math.clamp(weight, f.weight_min, f.weight_max));
+            if (rank < best_rank or (rank == best_rank and f.face != best_face)) {
+                best = @intCast(i);
+                best_rank = rank;
+                best_face = f.face;
+            }
+        }
+        slot.value_ptr.* = best;
+        return best;
+    }
+
+    /// Lower is tried first.
+    fn weightRank(wanted: u16, have: u16) u32 {
+        const w: u32 = wanted;
+        const h: u32 = have;
+        if (w >= 400 and w <= 500) {
+            if (h >= w and h <= 500) return h - w;
+            return if (h < w) 1000 + w - h else 2000 + h - 500;
+        }
+        if (w < 400) return if (h <= w) w - h else 1000 + h - w;
+        return if (h >= w) h - w else 1000 + w - h;
+    }
 
     // -------------------------------------------------------- sheets
 
@@ -341,6 +429,7 @@ const Builder = struct {
                 for (urls.items) |url| if (url.kind == .import) try b.load(resource, url.text, depth + 1);
             } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
         }
+        b.sheets.base = resource;
         try b.sheets.addAuthor(bytes);
     }
 
@@ -782,6 +871,7 @@ const Builder = struct {
     /// Starts a run where the look or the link changes.
     fn style_(b: *Builder, in: Context) OOM!void {
         const c = in.computed;
+        const family = try b.intern(c.font_family);
         const run: Run = .{
             .start = @intCast(b.text.items.len),
             .end = @intCast(b.text.items.len),
@@ -789,7 +879,8 @@ const Builder = struct {
             .italic = c.italic,
             .code = in.code or std.ascii.findIgnoreCase(c.font_family, "mono") != null,
             .font_size = c.font_size,
-            .font_family = try b.intern(c.font_family),
+            .font_family = family,
+            .font = try b.chooseFont(family, c.font_weight, c.italic),
             .color = c.color,
             .transform = c.text_transform,
             .direction = c.direction,
@@ -800,7 +891,7 @@ const Builder = struct {
         if (b.runs.items.len != 0) {
             const last = b.runs.items[b.runs.items.len - 1];
             if (last.bold == run.bold and last.italic == run.italic and last.code == run.code and last.font_size == run.font_size and
-                last.font_family.ptr == run.font_family.ptr and std.meta.eql(last.color, run.color) and sameLink(last.link, run.link) and
+                last.font_family.ptr == run.font_family.ptr and last.font == run.font and std.meta.eql(last.color, run.color) and sameLink(last.link, run.link) and
                 last.transform == run.transform and last.direction == run.direction and last.lang.ptr == run.lang.ptr and last.noteref == run.noteref) return;
         }
         try b.runs.append(b.temp, run);

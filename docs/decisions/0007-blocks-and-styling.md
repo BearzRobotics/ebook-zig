@@ -96,6 +96,7 @@ Requested by util-terminal and accepted by the maintainer (2026-12-07).
 ## Not included
 Layout, pagination, fonts, shaping, floats, positioning, generated content,
 tables beyond rows of text, SVG documents as blocks. Percent margins of outer
-elements are not added up. `font-family` keeps only the first name. Of the old
+elements are not added up. `font-family` keeps only the first name
+(embedded fonts were added on 2026-12-08: `Blocks.fonts` and `Run.font`). Of the old
 HTML presentation attributes only `align`, `<font>` and MOBI's paragraph
 `width` and `height` are read.

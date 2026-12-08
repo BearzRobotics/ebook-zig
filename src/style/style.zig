@@ -109,6 +109,92 @@ const Rule = struct {
     order: u32,
 };
 
+pub const Slant = enum { normal, italic, oblique };
+
+/// An `@font-face` rule (CSS Fonts 4 §4), as far as it is read: the family,
+/// where the font is, and the weights and slant it is for. `unicode-range`,
+/// `font-stretch` and `local()` sources are not read.
+pub const Face = struct {
+    family: []const u8,
+    weight_min: u16,
+    weight_max: u16,
+    slant: Slant,
+    /// The `url()` sources, best first, as written.
+    sources: []const []const u8,
+    /// What the URLs are relative to: `Sheets.base` when the sheet was added.
+    base: u32,
+};
+
+const max_faces = 256;
+const max_sources = 8;
+
+/// A family name from the start of `values`, up to a comma: one string, or
+/// identifiers joined by single spaces (§2.1.1). Null if it is neither.
+fn familyName(a: mem.Allocator, values: []const css.Value) error{OutOfMemory}!?[]const u8 {
+    var name: std.ArrayList(u8) = .empty;
+    var words: usize = 0;
+    var only: []const u8 = "";
+    for (values) |v| {
+        if (isSpace(v)) continue;
+        if (v != .token) return null;
+        switch (v.token.type) {
+            .comma => break,
+            .string => return if (words == 0 and v.token.value.len != 0 and v.token.value.len <= max_family) v.token.value else null,
+            .ident => {},
+            else => return null,
+        }
+        words += 1;
+        if (words == 1) {
+            only = v.token.value;
+            continue;
+        }
+        if (words == 2) try name.appendSlice(a, only);
+        if (name.items.len + 1 + v.token.value.len > max_family) return null;
+        try name.append(a, ' ');
+        try name.appendSlice(a, v.token.value);
+    }
+    if (words == 0 or only.len > max_family) return null;
+    return if (words == 1) only else name.items;
+}
+
+/// A `format()` hint that names a kind of font a reader may well load.
+fn usableFormat(v: css.Value) bool {
+    if (v != .group or v.group.open != .function or !std.ascii.eqlIgnoreCase(v.group.name, "format")) return true;
+    for (v.group.values) |inner| {
+        if (isSpace(inner) or inner != .token) continue;
+        var name = inner.token.value;
+        if (std.ascii.endsWithIgnoreCase(name, "-variations")) name = name[0 .. name.len - "-variations".len];
+        return eqlAny(name, &.{ "opentype", "truetype", "woff", "woff2", "collection" });
+    }
+    return false;
+}
+
+fn sourceUrl(v: css.Value) ?[]const u8 {
+    switch (v) {
+        .token => |t| return if (t.type == .url) t.value else null,
+        .group => |g| {
+            if (g.open != .function or !std.ascii.eqlIgnoreCase(g.name, "url")) return null;
+            for (g.values) |inner| {
+                if (isSpace(inner)) continue;
+                return if (inner == .token and inner.token.type == .string) inner.token.value else null;
+            }
+            return null;
+        },
+    }
+}
+
+/// `normal`, `bold` or a number from 1 to 1000.
+fn faceWeight(v: css.Value) ?u16 {
+    if (v != .token) return null;
+    if (v.token.type == .ident) {
+        if (std.ascii.eqlIgnoreCase(v.token.value, "normal")) return 400;
+        if (std.ascii.eqlIgnoreCase(v.token.value, "bold")) return 700;
+        return null;
+    }
+    if (v.token.type != .number or !(v.token.number >= 1 and v.token.number <= 1000)) return null;
+    return @intFromFloat(v.token.number);
+}
+
 /// Selectors beyond these are not kept.
 const max_rules = 20_000;
 /// Work allowed for matching in one document.
@@ -146,6 +232,9 @@ pub const Sheets = struct {
     /// written many times is looked at once.
     class_seen: std.StringHashMapUnmanaged(u64) = .empty,
     element: u64 = 0,
+    faces: std.ArrayList(Face) = .empty,
+    /// Recorded in the faces of the next sheet added.
+    base: u32 = 0,
     /// One copy of each font family name computed.
     families: std.StringHashMapUnmanaged(void) = .empty,
     /// Memory the book's sheets have taken to parse.
@@ -178,9 +267,60 @@ pub const Sheets = struct {
         try s.addRules(sheet.value, origin);
     }
 
+    /// A rule without both a family and a source it can use is ignored. Of a
+    /// descriptor written twice, the last one counts.
+    fn addFace(s: *Sheets, declarations: []const css.Declaration) error{OutOfMemory}!void {
+        if (s.faces.items.len >= max_faces) return;
+        var face: Face = .{ .family = "", .weight_min = 400, .weight_max = 400, .slant = .normal, .sources = &.{}, .base = s.base };
+        for (declarations) |d| {
+            const value = trim(d.value);
+            if (value.len == 0) continue;
+            if (std.ascii.eqlIgnoreCase(d.name, "font-family")) {
+                face.family = try familyName(s.a, value) orelse "";
+            } else if (std.ascii.eqlIgnoreCase(d.name, "font-style")) {
+                const k = keyword(value[0]) orelse continue;
+                if (std.ascii.eqlIgnoreCase(k, "normal")) face.slant = .normal;
+                if (std.ascii.eqlIgnoreCase(k, "italic")) face.slant = .italic;
+                if (std.ascii.eqlIgnoreCase(k, "oblique")) face.slant = .oblique;
+            } else if (std.ascii.eqlIgnoreCase(d.name, "font-weight")) {
+                var weights: [2]u16 = undefined;
+                var n: usize = 0;
+                for (value) |v| {
+                    if (isSpace(v)) continue;
+                    const w = faceWeight(v) orelse break;
+                    if (n == 2) break;
+                    weights[n] = w;
+                    n += 1;
+                } else if (n != 0) {
+                    face.weight_min = @min(weights[0], weights[n - 1]);
+                    face.weight_max = @max(weights[0], weights[n - 1]);
+                }
+            } else if (std.ascii.eqlIgnoreCase(d.name, "src")) {
+                var sources: std.ArrayList([]const u8) = .empty;
+                var url: ?[]const u8 = null;
+                var usable = true;
+                for (value, 0..) |v, i| {
+                    const comma = v == .token and v.token.type == .comma;
+                    if (!comma) {
+                        if (sourceUrl(v)) |found| url = found;
+                        if (!usableFormat(v)) usable = false;
+                    }
+                    if (comma or i == value.len - 1) {
+                        if (url) |u| if (usable and sources.items.len < max_sources) try sources.append(s.a, u);
+                        url = null;
+                        usable = true;
+                    }
+                }
+                face.sources = sources.items;
+            }
+        }
+        if (face.family.len != 0 and face.sources.len != 0) try s.faces.append(s.a, face);
+    }
+
     fn addRules(s: *Sheets, rules: []const css.Rule, origin: u1) error{OutOfMemory}!void {
         for (rules) |rule| {
             if (rule.kind == .at) {
+                if (std.ascii.eqlIgnoreCase(rule.name, "font-face")) try s.addFace(rule.declarations);
                 if (std.ascii.eqlIgnoreCase(rule.name, "media") and forScreen(rule.prelude)) try s.addRules(rule.rules, origin);
                 continue;
             }
@@ -367,6 +507,18 @@ fn trim(values: []const css.Value) []const css.Value {
     return values[from..to];
 }
 
+/// `Times New Roman` without quotes is one name: made into one string here.
+fn joinFamily(a: mem.Allocator, value: []const css.Value) error{OutOfMemory}![]const css.Value {
+    const name = try familyName(a, value) orelse return value;
+    if (value[0] != .token or value[0].token.type != .ident or name.ptr == value[0].token.value.ptr) return value;
+    var token = value[0].token;
+    token.type = .string;
+    token.value = name;
+    const one = try a.alloc(css.Value, 1);
+    one[0] = .{ .token = token };
+    return one;
+}
+
 /// Turns a declaration into the properties it sets.
 fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), d: css.Declaration) error{OutOfMemory}!void {
     const value = trim(d.value);
@@ -384,7 +536,8 @@ fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), d: css.Declaratio
         .{ "page-break-before", .break_before }, .{ "page-break-after", .break_after },
     };
     for (names) |n| if (std.ascii.eqlIgnoreCase(d.name, n[0])) {
-        return list.append(a, .{ .property = n[1], .value = value, .important = d.important });
+        const kept = if (n[1] == .font_family) try joinFamily(a, value) else value;
+        return list.append(a, .{ .property = n[1], .value = kept, .important = d.important });
     };
 
     // The shorthands. Each part is one component value.
@@ -425,7 +578,7 @@ fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), d: css.Declaratio
         try list.append(a, .{ .property = .font_style, .value = if (style) |s| value[s .. s + 1] else normal, .important = d.important });
         try list.append(a, .{ .property = .font_weight, .value = if (heavy) |h| value[h .. h + 1] else normal, .important = d.important });
         try list.append(a, .{ .property = .font_size, .value = value[at .. at + 1], .important = d.important });
-        try list.append(a, .{ .property = .font_family, .value = value[parts.items[family]..], .important = d.important });
+        try list.append(a, .{ .property = .font_family, .value = try joinFamily(a, value[parts.items[family]..]), .important = d.important });
     }
 }
 

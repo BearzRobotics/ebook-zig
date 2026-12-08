@@ -77,7 +77,8 @@ const declarations = [_][]const u8{
     "font-size:0",           "font-size:1e40em",          "font-size:-1%",      "font-weight:900",   "margin:1em -2em",
     "margin-left:9e99%",     "text-indent:1e308px",       "text-align:justify", "color:#abc",        "color:rgb(999,-1,50%)",
     "font-family:'a',b",     "text-transform:capitalize", "direction:rtl",      "break-before:page", "page-break-after:always !important",
-    "font:bold 2em/3 serif", "font-style:oblique",        "color:inherit",      "display:",
+    "font:bold 2em/3 serif", "font-style:oblique",        "color:inherit",      "display:",          "font-family:A",
+    "font-family:b  c d",    "font:1em b c d",            "font-family:b , c",
 };
 
 /// Choices from the fuzzer or from a seeded generator.
@@ -150,12 +151,25 @@ fn document(gpa: mem.Allocator, s: Source, out: *std.ArrayList(u8)) !void {
     try out.appendSlice(gpa, "</body></html>");
 }
 
+const descriptors = [_][]const u8{
+    "font-family:a",    "font-family:'A'",      "font-family:b c d",                      "font-family:1",
+    "src:url(s.css)",   "src:url('a.xhtml')",   "src:url(gone),url(s.css) format(woff2)", "src:local(a),",
+    "src:format(",      "src:url(#),,url()",    "font-weight:bold",                       "font-weight:900 1",
+    "font-weight:0",    "font-weight:1e99",     "font-style:italic",                      "font-style:oblique 9deg",
+    "src:url(data:,x)", "unicode-range:U+0-FF",
+};
+
 fn stylesheet(gpa: mem.Allocator, s: Source, out: *std.ArrayList(u8)) !void {
     for (0..s.below(12)) |_| {
         try out.print(gpa, "{s} {{", .{s.one(&selectors)});
         for (0..s.below(4)) |_| try out.print(gpa, "{s};", .{s.one(&declarations)});
         // Now and then a rule is left open.
         if (s.below(16) != 0) try out.append(gpa, '}');
+        if (s.below(4) == 0) {
+            try out.appendSlice(gpa, "@font-face{");
+            for (0..s.below(5)) |_| try out.print(gpa, "{s};", .{s.one(&descriptors)});
+            if (s.below(16) != 0) try out.append(gpa, '}');
+        }
     }
 }
 
@@ -179,6 +193,7 @@ fn check(b: *const Blocks) !void {
             cell_at = c.end;
         }
         if (block.note) |n| try testing.expect(n < b.notes.len);
+        for (block.runs) |r| if (r.font) |f| try testing.expect(f < b.fonts.len);
     }
     for (b.notes) |n| try testing.expect(n.first <= n.end and n.end <= b.blocks.len);
     for (b.anchors) |a| try testing.expect(a.offset <= b.text.len);

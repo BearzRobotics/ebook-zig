@@ -370,3 +370,49 @@ test "style sheets cannot take memory or time out of proportion" {
     try testing.expect(!selector.matches(.{ .compounds = &.{.{ .tests = &tests, .combinator = .descendant }}, .specificity = 0 }, &node, &steps));
     try testing.expectEqual(0, steps);
 }
+
+test "fonts the book brings are chosen for its runs" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<p>a <b>b</b> <i>c</i> <b><i>d</i></b></p><p class='two'>e</p><p class='other'>f</p><p class='none'>g</p>",
+        \\@font-face { font-family: Book Face; src: url(i.png) }
+        \\@font-face { font-family: "book face"; font-weight: bold; src: url(t.css) format("truetype") }
+        \\@font-face { font-family: Book Face; font-style: italic; font-weight: 300 800;
+        \\             src: local("x"), url(gone.ttf), url(s.css) format("svg"), url(a.xhtml) format(woff2), url(i.png) }
+        \\@font-face { font-family: Lost; src: url(gone.ttf) }
+        \\@font-face { src: url(i.png) } @font-face { font-family: NoSource }
+        \\p { font-family: BOOK FACE, serif }
+        \\.two { font: 12px Times  New Roman }
+        \\.other { font-family: Lost }
+        \\.none { font-family: inherit }
+    );
+    defer b.deinit();
+    // a.xhtml is resource 0, s.css 1, t.css 2 and i.png 3.
+    try testing.expectEqual(4, b.fonts.len);
+    try testing.expectEqualStrings("Book Face", b.fonts[0].family);
+    const runs = b.blocks[0].runs;
+    var chosen: [4]u32 = undefined;
+    var n: usize = 0;
+    for (runs) |r| {
+        const text = std.mem.trim(u8, b.text[r.start..r.end], " ");
+        if (text.len == 0) continue;
+        chosen[n] = b.fonts[r.font.?].resource;
+        n += 1;
+    }
+    // Plain, bold, italic, bold italic.
+    try testing.expectEqualSlices(u32, &.{ 3, 2, 0, 0 }, &chosen);
+    // The italic face has two usable files, of one rule.
+    try testing.expectEqual(b.fonts[2].face, b.fonts[3].face);
+    try testing.expectEqual(3, b.fonts[3].resource);
+    try testing.expectEqual(300, b.fonts[2].weight_min);
+
+    try testing.expectEqualStrings("Times New Roman", b.blocks[1].runs[0].font_family);
+    try testing.expect(b.blocks[1].runs[0].font == null);
+    // Declared, but the file is not there.
+    try testing.expect(b.blocks[2].runs[0].font == null);
+    try testing.expectEqualStrings("BOOK FACE", b.blocks[0].style.font_family);
+}
+
+test "of two rules for the same face the later one is used" {
+    var b = try blocksOf("<style>@font-face{font-family:f;src:url(i.png)} @font-face{font-family:F;src:url(s.css)} p{font-family:f}</style>", "<p>a</p>", "");
+    defer b.deinit();
+    try testing.expectEqual(1, b.fonts[b.blocks[0].runs[0].font.?].resource);
+}

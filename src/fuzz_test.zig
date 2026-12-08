@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Generated documents and style sheets through `Publication.blocks`.
+//!
+//! The documents are well formed, so the input reaches the block builder and
+//! the cascade instead of stopping at the XML parser. `zig build test` tries a
+//! fixed set; `zig build test --fuzz` searches, guided by coverage.
+
+const std = @import("std");
+const mem = std.mem;
+const testing = std.testing;
+
+const Publication = @import("publication.zig").Publication;
+const Blocks = @import("blocks.zig").Blocks;
+const zip = @import("zip.zig");
+
+const container = "<container xmlns='urn:oasis:names:tc:opendocument:xmlns:container'><rootfiles><rootfile full-path='p.opf' media-type='application/oebps-package+xml'/></rootfiles></container>";
+const package = "<package xmlns='http://www.idpf.org/2007/opf' version='3.0'><metadata/><manifest>" ++
+    "<item id='a' href='a.xhtml' media-type='application/xhtml+xml'/><item id='s' href='s.css' media-type='text/css'/>" ++
+    "<item id='i' href='i.png' media-type='image/png'/></manifest><spine><itemref idref='a'/></spine></package>";
+
+const elements = [_][]const u8{
+    "p",   "div",        "span", "a",     "em",   "b",       "code",    "h1",     "h6",
+    "ul",  "ol",         "li",   "table", "tr",   "td",      "th",      "thead",  "caption",
+    "pre", "blockquote", "hr",   "br",    "img",  "svg",     "image",   "text",   "aside",
+    "dl",  "dt",         "dd",   "ruby",  "rt",   "font",    "section", "figure", "nav",
+    "q",   "sup",        "wbr",  "style", "head", "details", "summary", "bdo",    "math",
+};
+
+/// Nestings that random single elements would rarely build.
+const chains = [_][]const []const u8{
+    &.{ "table", "tr", "td" },
+    &.{ "tr", "th" },
+    &.{ "ol", "li" },
+    &.{ "aside", "p" },
+    &.{ "p", "a" },
+    &.{ "svg", "text" },
+};
+
+/// One group per attribute name, so that no element gets a name twice.
+const attributes = [_][]const []const u8{
+    &.{ "id='a'", "id='b'", "id=''", "id='n1'" },
+    &.{ "class='c'", "class='c d'" },
+    &.{ "href='#a'", "href='a.xhtml#n1'", "href='https://example.org/'", "href=''", "href='%zz'" },
+    &.{ "src='i.png'", "src='gone.png'", "src=''", "src='data:,x'" },
+    &.{ "alt='pic'", "alt=''", "alt='&#9;&#10;'" },
+    &.{ "epub:type='footnote'", "epub:type='noteref'", "epub:type='endnote x'" },
+    &.{ "role='doc-footnote'", "role='doc-noteref'" },
+    &.{"hidden=''"},
+    &.{ "dir='rtl'", "dir='auto'", "dir='x'" },
+    &.{ "lang='en'", "xml:lang='he'", "lang=''" },
+    &.{ "colspan='2'", "colspan='0'", "colspan='4294967296'" },
+    &.{ "rowspan='3'", "rowspan='0'", "rowspan='-1'" },
+    &.{ "start='4294967295'", "start='-5'" },
+    &.{"reversed=''"},
+    &.{ "value='0'", "value='99999999999'" },
+    &.{ "style='display:none'", "style='visibility:hidden'", "style='visibility:visible'", "style='white-space:pre'", "style='display:table-row'", "style='display:table-cell'", "style='display:list-item'", "style='display:block'", "style='display:inline'" },
+    &.{ "align='center'", "width='3em'", "height='-1'" },
+};
+
+const texts = [_][]const u8{
+    "word",  " ",          "  \n\t ", "a b ",  "&#xA0;", "&#xAD;", "&#x2028;", "&#x85;",
+    "é",
+    "שלום",
+    "ǅ",
+    "&amp;", "&#x10FFFF;", "&#x7F;",  "&#13;", "x\r\ny",
+};
+
+const selectors = [_][]const u8{
+    "p",       "*",      ".c",    "#a",         "td",            "p > span", "div p",
+    "li + li", "h1 ~ p", "[id]",  "[class~=d]", "p:first-child", "aside",    "tr",
+    "svg",     "body",   "a, em", "p::before",  "> p",           "",
+};
+
+const declarations = [_][]const u8{
+    "display:none",          "display:block",             "display:inline",     "display:table-row", "display:table-cell",
+    "display:list-item",     "visibility:hidden",         "visibility:visible", "white-space:pre",   "white-space:normal",
+    "font-size:0",           "font-size:1e40em",          "font-size:-1%",      "font-weight:900",   "margin:1em -2em",
+    "margin-left:9e99%",     "text-indent:1e308px",       "text-align:justify", "color:#abc",        "color:rgb(999,-1,50%)",
+    "font-family:'a',b",     "text-transform:capitalize", "direction:rtl",      "break-before:page", "page-break-after:always !important",
+    "font:bold 2em/3 serif", "font-style:oblique",        "color:inherit",      "display:",
+};
+
+/// Choices from the fuzzer or from a seeded generator.
+const Source = union(enum) {
+    smith: *testing.Smith,
+    random: std.Random,
+
+    fn below(s: Source, n: usize) usize {
+        return switch (s) {
+            .smith => |x| x.index(n),
+            .random => |r| r.uintLessThan(usize, n),
+        };
+    }
+
+    fn one(s: Source, list: []const []const u8) []const u8 {
+        return list[s.below(list.len)];
+    }
+};
+
+fn someAttributes(gpa: mem.Allocator, s: Source, out: *std.ArrayList(u8)) !void {
+    var used: std.StaticBitSet(attributes.len) = .empty;
+    // Mostly none: attributes that hide things would keep most text unread.
+    if (s.below(2) == 0) return;
+    for (0..s.below(4)) |_| {
+        const group = s.below(attributes.len);
+        if (used.isSet(group)) continue;
+        used.set(group);
+        try out.print(gpa, " {s}", .{s.one(attributes[group])});
+    }
+}
+
+fn document(gpa: mem.Allocator, s: Source, out: *std.ArrayList(u8)) !void {
+    try out.appendSlice(gpa, "<html xmlns='http://www.w3.org/1999/xhtml' xmlns:epub='http://www.idpf.org/2007/ops'>" ++
+        "<head><title>T</title><link rel='stylesheet' href='s.css'/></head><body>");
+    var open: [48][]const u8 = undefined;
+    var depth: usize = 0;
+    for (0..s.below(120)) |_| {
+        switch (s.below(6)) {
+            5 => for (chains[s.below(chains.len)]) |name| {
+                if (depth == open.len) break;
+                try out.print(gpa, "<{s}", .{name});
+                try someAttributes(gpa, s, out);
+                try out.append(gpa, '>');
+                open[depth] = name;
+                depth += 1;
+            },
+            0, 1 => {
+                const name = s.one(&elements);
+                try out.print(gpa, "<{s}", .{name});
+                try someAttributes(gpa, s, out);
+                if (depth == open.len or s.below(5) == 0) {
+                    try out.appendSlice(gpa, "/>");
+                } else {
+                    try out.append(gpa, '>');
+                    open[depth] = name;
+                    depth += 1;
+                }
+            },
+            2, 3 => try out.appendSlice(gpa, s.one(&texts)),
+            else => if (depth != 0) {
+                depth -= 1;
+                try out.print(gpa, "</{s}>", .{open[depth]});
+            },
+        }
+    }
+    while (depth != 0) {
+        depth -= 1;
+        try out.print(gpa, "</{s}>", .{open[depth]});
+    }
+    try out.appendSlice(gpa, "</body></html>");
+}
+
+fn stylesheet(gpa: mem.Allocator, s: Source, out: *std.ArrayList(u8)) !void {
+    for (0..s.below(12)) |_| {
+        try out.print(gpa, "{s} {{", .{s.one(&selectors)});
+        for (0..s.below(4)) |_| try out.print(gpa, "{s};", .{s.one(&declarations)});
+        // Now and then a rule is left open.
+        if (s.below(16) != 0) try out.append(gpa, '}');
+    }
+}
+
+fn check(b: *const Blocks) !void {
+    try testing.expect(std.unicode.utf8ValidateSlice(b.text));
+    for (b.text) |c| try testing.expect(c == '\n' or c == '\t' or (c >= 0x20 and c != 0x7f));
+    var at: u32 = 0;
+    for (b.blocks) |block| {
+        try testing.expect(block.start >= at and block.end >= block.start and block.end <= b.text.len);
+        at = block.end;
+        var from = block.start;
+        for (block.runs) |r| {
+            try testing.expect(r.start == from and r.end >= r.start and r.end <= block.end);
+            from = r.end;
+        }
+        if (block.runs.len != 0) try testing.expectEqual(block.end, from);
+        var cell_at = block.start;
+        for (block.cells) |c| {
+            try testing.expect(c.start >= cell_at and c.end >= c.start and c.end <= block.end);
+            try testing.expect(c.columns >= 1);
+            cell_at = c.end;
+        }
+        if (block.note) |n| try testing.expect(n < b.notes.len);
+    }
+    for (b.notes) |n| try testing.expect(n.first <= n.end and n.end <= b.blocks.len);
+    for (b.anchors) |a| try testing.expect(a.offset <= b.text.len);
+}
+
+fn run(s: Source) !void {
+    const gpa = testing.allocator;
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(gpa);
+    var sheet: std.ArrayList(u8) = .empty;
+    defer sheet.deinit(gpa);
+    try document(gpa, s, &doc);
+    try stylesheet(gpa, s, &sheet);
+    errdefer std.debug.print("document: {s}\nsheet: {s}\n", .{ doc.items, sheet.items });
+
+    const file = try zip.testArchive(&.{
+        .{ .name = "mimetype", .data = "application/epub+zip" },
+        .{ .name = "META-INF/container.xml", .data = container },
+        .{ .name = "p.opf", .data = package },
+        .{ .name = "a.xhtml", .data = doc.items },
+        .{ .name = "s.css", .data = sheet.items },
+        .{ .name = "i.png", .data = "x" },
+    });
+    defer gpa.free(file);
+    var p = try Publication.open(gpa, file, .{}, null);
+    defer p.deinit();
+    var b = try p.blocks(gpa, 0, null);
+    defer b.deinit();
+    try check(&b);
+}
+
+test "generated documents" {
+    var prng = std.Random.DefaultPrng.init(0x65626f6f6b);
+    for (0..400) |_| try run(.{ .random = prng.random() });
+}
+
+fn fuzzOne(_: void, smith: *testing.Smith) !void {
+    try run(.{ .smith = smith });
+}
+
+test "fuzz blocks" {
+    try testing.fuzz({}, fuzzOne, .{});
+}

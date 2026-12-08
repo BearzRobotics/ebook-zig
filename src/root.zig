@@ -91,5 +91,6 @@ test {
     _ = xmldoc;
     _ = @import("text.zig");
     _ = @import("blocks_test.zig");
+    _ = @import("fuzz_test.zig");
     _ = @import("formats/mobi/split.zig");
 }

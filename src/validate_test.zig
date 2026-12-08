@@ -71,6 +71,24 @@ test "faults are found" {
     try testing.expect(r.count(.@"error") > r.count(.warning));
 }
 
+test "META-INF files, remote and overlay faults" {
+    const opf =
+        \\<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="u">
+        \\<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="u">i</dc:identifier><dc:title>T</dc:title><dc:language>en</dc:language>
+        \\<meta property="dcterms:modified">2026-01-01T00:00:00Z</meta><meta property="media:active-class">a b</meta></metadata>
+        \\<manifest><item id="n" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav rendition:layout-pre-paginated"/>
+        \\<item id="r" href="https://example.org/d.xhtml" media-type="application/xhtml+xml"/>
+        \\<item id="f" href="https://example.org/f.woff" media-type="font/woff"/></manifest>
+        \\<spine><itemref idref="n"/></spine></package>
+    ;
+    var r = try report(opf, good_nav, &.{.{ .name = "META-INF/signatures.xml", .data = container }});
+    defer r.deinit();
+    var remote: usize = 0;
+    for (r.findings) |f| remote += @intFromBool(f.rule == .remote_resource);
+    try testing.expectEqual(1, remote);
+    for ([_]validate.Rule{ .container_file, .property_value, .media_overlay }) |rule| try testing.expect(r.has(rule));
+}
+
 test "unreadable input is a finding; findings are capped" {
     var r = try validate.validate(testing.allocator, "not a book", .{});
     defer r.deinit();

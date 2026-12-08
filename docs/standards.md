@@ -75,7 +75,7 @@ error was reported (not whether it was the same error EPUBCheck gives):
 
 | EPUBCheck expects | Files | Result |
 |---|---|---|
-| an error | 231 | 169 reported with an error |
+| an error | 231 | 174 reported with an error |
 | valid | 175 | 1 reported with an error |
 | a warning | 31 | 3 reported with any finding |
 
@@ -85,12 +85,17 @@ property, which EPUB 3.3 §6.3.2 counts as scripting.
 Checked since 2026-12-07 as well: fallbacks for foreign resources where content
 shows them (§3.3–3.5), `direction` and `unicode-bidi` and the encoding of style
 sheets (§6.3.1.2), external identifiers (appendix B), viewport values (§8.2.2.6),
-overlay audio types (§9), `encryption.xml` and obfuscated fonts. AVIF, JPEG XL
+overlay audio types (§9), `encryption.xml` and obfuscated fonts, the content of
+`container.xml` and `signatures.xml` (§4.2.6.3), remote manifest items that may
+never be remote (§3.6), rendition properties on manifest items, and the overlay
+class names (§9.3.4). AVIF, JPEG XL
 and a few types that EPUBCheck's tests accept beyond the EPUB 3.3 table are
 accepted.
 
 Not checked: schema validity of XHTML, SVG, package and NCX; CSS beyond the
-above; the extension specifications (about 40 of the 62 files missed). DAISY,
+above (EPUB 3.3 was not found to require valid CSS or that overlays follow the
+reading order, though EPUBCheck reports both); the extension specifications
+(about 40 of the 57 files missed). DAISY,
 MOBI and AZW3 are only checked for what stops or hampers reading.
 
 On real books: of 391 Gutenberg EPUBs 4 had errors (`file:` links, `direction`

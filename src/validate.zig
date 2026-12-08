@@ -57,6 +57,7 @@ pub const Rule = enum {
     foreign_resource,
     css,
     doctype,
+    container_file,
 
     pub const Info = struct {
         id: []const u8,
@@ -102,6 +103,7 @@ pub const Rule = enum {
             .foreign_resource => .{ .id = "EBZ-VAL-031", .severity = e, .category = .invalid_publication, .message = "resource is not a core media type and has no fallback", .remedy = "use a core media type or add a fallback" },
             .css => .{ .id = "EBZ-VAL-032", .severity = e, .category = .invalid_publication, .message = "style sheet breaks a rule", .remedy = "see the detail" },
             .doctype => .{ .id = "EBZ-VAL-033", .severity = e, .category = .invalid_publication, .message = "document type declaration is not allowed", .remedy = "remove the external identifier or entity declaration" },
+            .container_file => .{ .id = "EBZ-VAL-034", .severity = e, .category = .invalid_publication, .message = "a file in META-INF breaks a rule", .remedy = "see the detail" },
         };
     }
 };

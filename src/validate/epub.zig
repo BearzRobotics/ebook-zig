@@ -46,6 +46,7 @@ pub fn check(gpa: mem.Allocator, c: *Collector, bytes: []const u8, limits: Limit
     try k.spine();
     try k.layoutAndPrefixes();
     try k.documents();
+    try k.remoteItems();
     try k.navigation();
     try k.reachability();
     try k.overlays();
@@ -107,12 +108,76 @@ const Checker = struct {
 
     // ------------------------------------------------------- container
 
-    fn container(k: *Checker) OOM!void {
+    fn container(k: *Checker) Error!void {
         if (k.epub.container.mimetype != .ok) try k.print(.mimetype, "mimetype", "{t}", .{k.epub.container.mimetype});
         const archive = &k.epub.archive;
         // §4.3.3: the mimetype entry has no extra field.
         if (k.epub.container.mimetype == .ok and archive.bytes.len > 30) {
             if (mem.readInt(u16, archive.bytes[28..30], .little) != 0) try k.add(.mimetype, "mimetype", "has an extra field");
+        }
+        if (k.epub3()) {
+            try k.containerFile("META-INF/container.xml", "container");
+            try k.containerFile("META-INF/signatures.xml", "signatures");
+        }
+    }
+
+    /// §4.2.6.3.1 and §4.2.6.3.6. Elements of other namespaces are passed over,
+    /// as the specification asks.
+    fn containerFile(k: *Checker, path: []const u8, name: []const u8) Error!void {
+        const ns = "urn:oasis:names:tc:opendocument:xmlns:container";
+        const entry = k.epub.archive.find(path) orelse return;
+        var diag: Diagnostic = .{};
+        const bytes = k.epub.archive.read(k.gpa, entry, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return k.c.diagnostic(.unreadable, diag),
+        };
+        defer k.gpa.free(bytes);
+        var doc = xmldoc.parse(k.gpa, bytes, path, k.limits, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return k.c.diagnostic(.document_malformed, diag),
+        };
+        defer doc.deinit();
+        const root = doc.root;
+        if (!root.name.is(ns, name)) return k.add(.container_file, path, "wrong root element");
+
+        var children = root.elements();
+        if (mem.eql(u8, name, "signatures")) {
+            while (children.next()) |child| {
+                if (child.name.is("http://www.w3.org/2000/09/xmldsig#", "Signature")) return;
+            }
+            return k.add(.container_file, path, "no Signature");
+        }
+        if (!mem.eql(u8, root.attr("version") orelse "", "1.0")) try k.add(.container_file, path, "version is not 1.0");
+        var lists: usize = 0;
+        while (children.next()) |child| {
+            if (!mem.eql(u8, child.name.uri, ns)) continue;
+            if (mem.eql(u8, child.name.local, "rootfiles")) {
+                lists += 1;
+                var files = child.elements();
+                while (files.next()) |file| {
+                    if (mem.eql(u8, file.name.uri, ns) and !mem.eql(u8, file.name.local, "rootfile")) try k.add(.container_file, path, file.name.local);
+                }
+            } else if (!mem.eql(u8, child.name.local, "links")) try k.add(.container_file, path, child.name.local);
+        }
+        if (lists != 1) try k.add(.container_file, path, "there must be one rootfiles");
+    }
+
+    /// §3.6: only audio, video, fonts and what scripts fetch may be outside the
+    /// container. Some types are none of those however they are used; for the
+    /// others the references say.
+    fn remoteItems(k: *Checker) OOM!void {
+        var documents_ = k.parsed.valueIterator();
+        while (documents_.next()) |d| if (d.scripted) return;
+        for (k.pkg.items) |*item| {
+            if (item.location != .remote) continue;
+            if (std.ascii.startsWithIgnoreCase(item.href, "data:") or std.ascii.startsWithIgnoreCase(item.href, "file:")) continue;
+            for ([_][]const u8{ "application/xhtml+xml", "text/css", "image/jpeg", "image/png", "image/gif", "image/webp" }) |never| {
+                if (!mem.eql(u8, item.media_type, never)) continue;
+                // A reference to it may have said so already.
+                for (k.c.findings.items) |f| {
+                    if (f.rule == .remote_resource and mem.eql(u8, f.detail, item.href)) break;
+                } else try k.add(.remote_resource, k.pkg.path, item.href);
+            }
         }
     }
 
@@ -287,7 +352,11 @@ const Checker = struct {
             if (item.fallback.len != 0) try k.fallbackChain(item);
             var words = mem.tokenizeAny(u8, item.properties, " \t\r\n");
             while (words.next()) |word| {
-                if (mem.indexOfScalar(u8, word, ':') != null) continue;
+                if (mem.indexOfScalar(u8, word, ':') != null) {
+                    // The rendition vocabulary has nothing for manifest items.
+                    if (mem.startsWith(u8, word, "rendition:")) try k.add(.property_value, path, word);
+                    continue;
+                }
                 for ([_][]const u8{ "cover-image", "mathml", "nav", "remote-resources", "scripted", "svg", "switch", "data-nav", "dictionary", "glossary", "index", "search-key-map" }) |known| {
                     if (mem.eql(u8, word, known)) break;
                 } else try k.add(.property_value, path, word);
@@ -957,6 +1026,13 @@ const Checker = struct {
     // -------------------------------------------------------- overlays
 
     fn overlays(k: *Checker) Error!void {
+        // §9.3.4: one class name each, for the publication as a whole.
+        for (k.pkg.metas) |m| {
+            if (!mem.eql(u8, m.property, "media:active-class") and !mem.eql(u8, m.property, "media:playback-active-class")) continue;
+            const value = mem.trim(u8, m.value, " \t\r\n");
+            if (m.refines.len != 0 or value.len == 0 or value[0] == '.' or mem.indexOfAny(u8, value, " \t\r\n") != null)
+                try k.add(.media_overlay, k.pkg.path, m.property);
+        }
         const media = "http://www.idpf.org/epub/vocab/overlays/#";
         var any = false;
         var parsed_overlays: std.StringHashMapUnmanaged(void) = .empty;

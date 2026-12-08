@@ -190,6 +190,34 @@ const Builder = struct {
         return false;
     }
 
+    /// What a `par` takes from the containers it is in.
+    const Inherited = struct {
+        tags: []const []const u8,
+        /// The innermost escapable container.
+        group: ?u32,
+    };
+
+    /// Worked out once for each container, so that a long `class` costs the
+    /// same however much is inside. Nesting is bounded by the XML depth.
+    fn inherited(b: *Builder, containers: []const smil.Container, memo: []?Inherited, i: u32) OOM!Inherited {
+        if (memo[i]) |known| return known;
+        const c = containers[i];
+        var tags: std.ArrayList([]const u8) = .empty;
+        try b.addTags(&tags, &.{ c.class, c.type, c.custom_test });
+        var out: Inherited = .{ .tags = &.{}, .group = if (isEscapable(c)) i else null };
+        if (c.parent) |parent| {
+            const outer = try b.inherited(containers, memo, parent);
+            for (outer.tags) |tag| {
+                if (tags.items.len == max_tags) break;
+                try tags.append(b.a, tag);
+            }
+            if (out.group == null) out.group = outer.group;
+        }
+        out.tags = tags.items;
+        memo[i] = out;
+        return out;
+    }
+
     fn section(b: *Builder, section_index: u32, overlay: u32, diag: ?*Diagnostic) Error!void {
         const bytes = try b.p.read(b.gpa, overlay, diag);
         defer b.gpa.free(bytes);
@@ -218,6 +246,10 @@ const Builder = struct {
             try b.default_skip.append(b.a, try b.a.dupe(u8, t.id));
         }
 
+        const memo = try b.gpa.alloc(?Inherited, doc.containers.len);
+        defer b.gpa.free(memo);
+        @memset(memo, null);
+
         const first = b.segments.items.len;
         // The innermost escapable container of each segment of this file.
         var groups: std.ArrayList(?u32) = .empty;
@@ -229,14 +261,17 @@ const Builder = struct {
             var tags: std.ArrayList([]const u8) = .empty;
             try b.addTags(&tags, &.{ par.class, par.type, par.custom_test, par.system_required });
             var group: ?u32 = null;
-            var inside = par.container;
-            var container_id: []const u8 = "";
-            while (inside) |i| {
-                const c = doc.containers[i];
-                try b.addTags(&tags, &.{ c.class, c.type, c.custom_test });
-                if (group == null and isEscapable(c)) group = i;
-                if (container_id.len == 0) container_id = c.id;
-                inside = c.parent;
+            var shared_tags: ?[]const []const u8 = null;
+            if (par.container) |i| {
+                const outer = try b.inherited(doc.containers, memo, i);
+                // A `par` with none of its own shares the container's.
+                if (tags.items.len == 0) {
+                    shared_tags = outer.tags;
+                } else for (outer.tags) |tag| {
+                    if (tags.items.len == max_tags) break;
+                    try tags.append(b.a, tag);
+                }
+                group = outer.group;
             }
             var text: ?Target = null;
             if (par.text_src.len != 0) {
@@ -256,7 +291,7 @@ const Builder = struct {
                     .begin_us = 0,
                     .end_us = 0,
                     .start_us = b.time,
-                    .tags = tags.items,
+                    .tags = shared_tags orelse tags.items,
                     .escape_to = null,
                     .ids = ids,
                 };

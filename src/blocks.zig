@@ -161,6 +161,8 @@ const max_sheets = 64;
 const max_sheet_bytes = 2 << 20;
 /// Bytes of linked sheets read, used or not, after which no more are.
 const max_sheet_read = 8 << 20;
+/// Linked sheets that fail to read; each may cost what it claims to hold.
+const max_sheet_failures = 4;
 const OOM = mem.Allocator.Error;
 
 pub fn build(gpa: mem.Allocator, p: *Publication, resource: u32, diag: ?*Diagnostic) Error!Blocks {
@@ -257,6 +259,7 @@ const Builder = struct {
     sheet_count: usize = 0,
     sheet_bytes: usize = 0,
     sheet_read: usize = 0,
+    sheet_failures: u32 = 0,
     seen_sheets: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     text: std.ArrayList(u8) = .empty,
@@ -308,12 +311,15 @@ const Builder = struct {
 
     fn load(b: *Builder, from: u32, href: []const u8, depth: u32) OOM!void {
         const target = b.p.resolve(from, href) orelse return;
-        if (b.sheet_count >= max_sheets or b.sheet_read >= max_sheet_read) return;
+        if (b.sheet_count >= max_sheets or b.sheet_read >= max_sheet_read or b.sheet_failures >= max_sheet_failures) return;
         if ((try b.seen_sheets.getOrPut(b.temp, target.resource)).found_existing) return;
         const bytes = b.p.read(b.gpa, target.resource, null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // A sheet that cannot be read styles nothing.
-            else => return,
+            else => {
+                b.sheet_failures += 1;
+                return;
+            },
         };
         defer b.gpa.free(bytes);
         b.sheet_read +|= bytes.len;

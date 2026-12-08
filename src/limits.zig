@@ -31,6 +31,9 @@ pub const Limits = struct {
     /// Largest style sheet accepted. Real ones are far smaller; every byte can
     /// become a token, so this bounds the parser's memory.
     max_css_bytes: u64 = 4 * mib,
+    /// Largest text of a MOBI or AZW3 book. Converting it takes up to some
+    /// forty times as much memory.
+    max_mobi_text: u64 = 64 * mib,
     /// Most memory one parse of CSS may ask for. A sheet of nothing but commas
     /// costs some hundred times its size.
     max_css_memory: u64 = 128 * mib,

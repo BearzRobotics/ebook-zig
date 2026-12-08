@@ -180,7 +180,8 @@ const Lexer = struct {
                     value = t[v_start..i];
                 }
             }
-            if (an.len != 0) try l.attrs.append(gpa, .{ .name = an, .value = value });
+            // Far more than any real tag has.
+            if (an.len != 0 and l.attrs.items.len < 256) try l.attrs.append(gpa, .{ .name = an, .value = value });
         }
         l.pos = i;
         return .{ .start = .{ .start = start, .name = name, .self_closing = self_closing } };
@@ -283,7 +284,7 @@ const Converter = struct {
                 .skipped => |p| p,
             };
             if (!c.in_head) try c.anchorsUpTo(at);
-            if (c.out.items.len > c.limits.max_entry_bytes * 2) return c.limit();
+            if (c.out.items.len > c.limits.max_entry_bytes *| 2) return c.limit();
             switch (tok) {
                 .text => |t| if (!c.in_head) try c.emitText(t.start, t.end),
                 .start => |s| try c.startTag(s.name, s.self_closing, lx.attrs.items),

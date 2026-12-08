@@ -89,7 +89,7 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
             if (marks.items.len >= limits.max_references) continue;
             try marks.append(a, .{ .bookmark = .{
                 .label = try shown.clean(a, try a.dupe(u8, el.attr("label") orelse ""), .one),
-                .lang = try a.dupe(u8, el.attrNs(xmldoc.xml_namespace, "lang") orelse ""),
+                .lang = try shown.clean(a, try a.dupe(u8, el.attrNs(xmldoc.xml_namespace, "lang") orelse ""), .one),
                 .at = try positionOf(a, el) orelse continue,
                 .note = if (child(el, "note")) |n| try noteOf(a, n) else null,
             } });
@@ -244,7 +244,10 @@ fn escape(w: *Writer, text: []const u8) Writer.Error!void {
             i += 1;
             continue;
         };
-        if (i + n > text.len) return;
+        if (i + n > text.len) {
+            i += 1;
+            continue;
+        }
         const bytes = text[i..][0..n];
         const cp = std.unicode.utf8Decode(bytes) catch {
             i += 1;
@@ -303,4 +306,14 @@ test "bookmarks: wrong root and out of memory" {
             p.deinit();
         }
     }.run, .{});
+}
+
+test "a cut-off character loses only itself, and languages are cleaned" {
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try write(&out.writer, .{ .uid = "\xf0ab" });
+    try std.testing.expect(mem.indexOf(u8, out.written(), "<uid>ab</uid>") != null);
+    var p = try parse(std.testing.allocator, "<bookmarkSet><bookmark xml:lang='e&#x9b;n'><URI>a#b</URI></bookmark></bookmarkSet>", "b", .{}, null);
+    defer p.deinit();
+    try std.testing.expect(mem.indexOfScalar(u8, p.set.marks[0].bookmark.lang, 0x9b) == null);
 }

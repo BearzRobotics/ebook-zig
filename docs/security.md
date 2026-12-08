@@ -61,6 +61,20 @@ Ids and link fragments (`Anchor.id`, `Note.id`, `Target.fragment`) are given as
 the book wrote them, so that they match each other. They can hold control
 characters: do not show them to a user unfiltered.
 
+## Review of MOBI, AZW3 and DAISY, 2026-12-07
+
+A third model-run review, of what the second left out. No crash, out-of-bounds
+access or leak reachable from a file. Small files could cost minutes (timeline
+building, a DAISY 3 spine naming one file, MOBI index tags) or gigabytes (MOBI
+conversion, shared contents labels). Fixed: tag lists are worked out once per
+container, DAISY 3 lists are bounded, a MOBI index may define 256 tags, a tag
+may have 256 attributes, and MOBI text is bounded by `Limits.max_mobi_text`
+(64 MiB; converting that much can still take about 1.1 GB).
+
+Still expensive: an XHTML document of nothing but elements costs the XML tree
+and the block list many times its size (16 MiB of `<br>` took about 1 GB),
+bounded only by `max_xml_bytes`.
+
 ## Fuzzing
 
 - Randomized tests run with `zig build test` (ZIP, MOBI, markup, CSS).

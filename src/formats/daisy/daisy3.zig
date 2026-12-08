@@ -102,6 +102,7 @@ pub const Package = struct {
             if (!mem.eql(u8, el.name.local, "item")) continue;
             const id = try a.dupe(u8, el.attr("id") orelse "");
             const href = try a.dupe(u8, el.attr("href") orelse "");
+            if (items.items.len == limits.max_package_entries) return tooMany(diag, path);
             const slot = try item_index.getOrPut(a, id);
             if (!slot.found_existing) slot.value_ptr.* = @intCast(items.items.len);
             try items.append(a, .{
@@ -116,6 +117,7 @@ pub const Package = struct {
         it = spine_el.elements();
         while (it.next()) |el| {
             if (!mem.eql(u8, el.name.local, "itemref")) continue;
+            if (spine.items.len == limits.max_package_entries) return tooMany(diag, path);
             try spine.append(a, item_index.get(el.attr("idref") orelse ""));
         }
         const own_path = try a.dupe(u8, path);
@@ -154,6 +156,11 @@ pub const Package = struct {
         return null;
     }
 };
+
+fn tooMany(diag: ?*Diagnostic, path: []const u8) Error {
+    Diagnostic.report(diag, .limit_package_entries, path, null);
+    return error.LimitExceeded;
+}
 
 pub const Book = struct {
     archive: zip.Archive,
@@ -311,4 +318,12 @@ test "not a package" {
     try testing.expectError(error.InvalidPublication, Package.parse(testing.allocator, "<html/>", "x.opf", .{}, &d));
     try testing.expectEqual(.daisy_package_invalid, d.code.?);
     try testing.expectError(error.InvalidPublication, Package.parse(testing.allocator, "<package/>", "x.opf", .{}, &d));
+}
+
+test "the manifest and spine are bounded" {
+    const many = "<package><metadata/><manifest><item id='a' href='a'/><item id='b' href='b'/></manifest><spine/></package>";
+    const long = "<package><metadata/><manifest/><spine><itemref/><itemref/></spine></package>";
+    for ([_][]const u8{ many, long }) |opf| {
+        try testing.expectError(error.LimitExceeded, Package.parse(testing.allocator, opf, "x.opf", .{ .max_package_entries = 1 }, null));
+    }
 }

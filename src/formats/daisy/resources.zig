@@ -122,7 +122,7 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
 
 fn labelOf(a: mem.Allocator, resource: *const xmldoc.Element) error{OutOfMemory}!Label {
     var out: Label = .{
-        .lang = try a.dupe(u8, resource.attrNs(xmldoc.xml_namespace, "lang") orelse ""),
+        .lang = try shown.clean(a, try a.dupe(u8, resource.attrNs(xmldoc.xml_namespace, "lang") orelse ""), .one),
         .text = "",
         .right_to_left = false,
         .audio = null,

@@ -121,7 +121,7 @@ pub const Mobi = struct {
 
         const text_length = be32(r0[4..]);
         const text_record_count = be16(r0[8..]);
-        if (text_length > limits.max_entry_bytes) return fail(diag, .limit_entry_bytes, db.offsets[0] + 4, error.LimitExceeded);
+        if (text_length > @min(limits.max_entry_bytes, limits.max_mobi_text)) return fail(diag, .limit_entry_bytes, db.offsets[0] + 4, error.LimitExceeded);
         if (@as(usize, text_record_count) + 1 > db.recordCount()) return fail(diag, .mobi_header_invalid, db.offsets[0] + 8, error.InvalidPublication);
 
         const hdr = r0[16..][0..header_length];
@@ -656,4 +656,15 @@ test "fuzz: random corruption never crashes" {
         defer m.deinit();
         if (m.text(testing.allocator, null)) |t| testing.allocator.free(t) else |_| {}
     }
+}
+
+test "MOBI text has its own bound" {
+    const file = try testBook(.{ .compression = 1 }, &.{"Hello"}, 5);
+    defer testing.allocator.free(file);
+    try testing.expectError(error.LimitExceeded, Mobi.open(testing.allocator, file, .{ .max_mobi_text = 4 }, null));
+    // A raised entry bound must not overflow in conversion.
+    var m = try Mobi.open(testing.allocator, file, .{ .max_entry_bytes = std.math.maxInt(u64) }, null);
+    defer m.deinit();
+    var x = try m.xhtml(testing.allocator, null);
+    x.deinit();
 }

@@ -141,7 +141,7 @@ fn flowName(a: mem.Allocator, i: usize, svg: bool) ![]const u8 {
 const Anchor = struct { at: usize, id: []const u8 };
 
 /// Longest element id a link keeps.
-const max_id = 256;
+const max_id = 128;
 
 const Tag = struct {
     start: usize,
@@ -180,6 +180,8 @@ const Builder = struct {
     /// By part; filled by `tagsOf`.
     tags: []?[]const Tag = &.{},
     embeds: std.ArrayList(Embed) = .empty,
+    /// Decoded contents labels, by where the text is.
+    labels: std.AutoHashMapUnmanaged(usize, []const u8) = .empty,
     toc: std.ArrayList(Entry) = .empty,
     landmarks: std.ArrayList(Entry) = .empty,
 
@@ -344,7 +346,10 @@ const Builder = struct {
 
     fn label(b: *Builder, from: *const index.Index, offset: ?u32) OOM![]const u8 {
         const raw = from.string(offset orelse return "") orelse return "";
-        return markup.decodeString(b.a, raw, b.m.encoding == .cp1252);
+        if (raw.len == 0) return "";
+        const slot = try b.labels.getOrPut(b.a, @intFromPtr(raw.ptr));
+        if (!slot.found_existing) slot.value_ptr.* = try markup.decodeString(b.a, raw, b.m.encoding == .cp1252);
+        return slot.value_ptr.*;
     }
 
     /// The element at `position` of the uncut text.
@@ -452,6 +457,8 @@ const Builder = struct {
         }
         var out: std.ArrayList(u8) = .empty;
         var copied: usize = 0;
+        // A link may become longer than it was; past this they stay as written.
+        var growth: usize = data.len / 2 + 65536;
         var next_anchor: usize = 0;
         var search: usize = 0;
         while (true) {
@@ -467,9 +474,11 @@ const Builder = struct {
             var end = link;
             while (end < data.len and mem.indexOfScalar(u8, "\"' )<>\t\r\n", data[end]) == null) end += 1;
             search = end;
+            if (growth == 0) continue;
             const replacement = try b.relative(data[link..end], flows) orelse continue;
             try out.appendSlice(b.a, data[copied..link]);
             try out.appendSlice(b.a, replacement);
+            growth -|= replacement.len -| (end - link);
             copied = end;
         }
         try out.appendSlice(b.a, data[copied..]);
@@ -564,6 +573,8 @@ pub fn font(gpa: mem.Allocator, record: []const u8, limits: Limits, diag: ?*Diag
         if (data.len != size) return badFont(diag);
         return data;
     }
+    // Deflate cannot expand further than this, whatever the header claims.
+    if (size > @as(u64, data.len) * 1032 + 64) return badFont(diag);
     const out = try gpa.alloc(u8, size);
     errdefer gpa.free(out);
     var in: std.Io.Reader = .fixed(data);

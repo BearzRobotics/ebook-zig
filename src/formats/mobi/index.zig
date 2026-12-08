@@ -100,6 +100,8 @@ pub fn read(gpa: mem.Allocator, db: *const palmdb.Database, first: usize) Error!
     const tagx_length = try be32(tagx, 4);
     const control_bytes = try be32(tagx, 8);
     if (tagx_length < 12 or tagx_length > tagx.len or control_bytes > 8) return error.Corrupt;
+    // Every entry walks them all. A tag id is a byte.
+    if ((tagx_length - 12) / 4 > 256) return error.Corrupt;
     const defs = try a.alloc(TagDef, (tagx_length - 12) / 4);
     for (defs, 0..) |*d, i| {
         const t = tagx[12 + i * 4 ..][0..4];

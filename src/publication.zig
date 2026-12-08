@@ -714,18 +714,27 @@ const Builder = struct {
         try b.setResources(resources);
 
         const sections = try b.a.alloc(Section, pkg.spine.len);
+        // The spine may name one file many times.
+        var seen: std.AutoHashMapUnmanaged(u32, ?u32) = .empty;
+        defer seen.deinit(b.gpa);
         for (pkg.spine, sections, 0..) |found, *s, i| {
             s.* = .{ .document = null, .overlay = found };
-            const item = &pkg.items[found orelse continue];
-            var diag: Diagnostic = .{};
-            if (book.readSmil(b.gpa, item, &diag)) |opened| {
-                var timing = opened;
-                defer timing.deinit();
-                s.document = try b.firstText(item.location.archive, &timing);
-            } else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => b.note(diag),
+            const index = found orelse continue;
+            const slot = try seen.getOrPut(b.gpa, index);
+            if (!slot.found_existing) {
+                slot.value_ptr.* = null;
+                const item = &pkg.items[index];
+                var diag: Diagnostic = .{};
+                if (book.readSmil(b.gpa, item, &diag)) |opened| {
+                    var timing = opened;
+                    defer timing.deinit();
+                    slot.value_ptr.* = try b.firstText(item.location.archive, &timing);
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => b.note(diag),
+                }
             }
+            s.document = slot.value_ptr.*;
             b.show(s.overlay, i);
             b.show(s.document, i);
         }
@@ -855,12 +864,22 @@ const Builder = struct {
         }
     }
 
+    /// One copy of each distinct string, found by where it already is.
+    fn shared(b: *Builder, copies: *std.AutoHashMapUnmanaged(usize, []const u8), s: []const u8) OOM![]const u8 {
+        if (s.len == 0) return "";
+        const slot = try copies.getOrPut(b.gpa, @intFromPtr(s.ptr));
+        if (!slot.found_existing) slot.value_ptr.* = try b.dupe(s);
+        return slot.value_ptr.*;
+    }
+
     fn kf8Entries(b: *Builder, entries: []const kf8.Entry) OOM![]const Flat {
+        var copies: std.AutoHashMapUnmanaged(usize, []const u8) = .empty;
+        defer copies.deinit(b.gpa);
         const out = try b.a.alloc(Flat, entries.len);
         for (entries, out) |e, *f| {
             // Parts are the first resources and sections.
             const to: ?Target = if (e.place) |at| .{ .resource = at.part, .fragment = try b.dupe(at.fragment), .section = at.part } else null;
-            f.* = .{ .node = .{ .label = try b.dupe(e.label), .target = to }, .parent = e.parent };
+            f.* = .{ .node = .{ .label = try b.shared(&copies, e.label), .target = to }, .parent = e.parent };
         }
         return out;
     }
@@ -874,11 +893,19 @@ const Builder = struct {
         var ncx = found orelse return;
         defer ncx.deinit();
         const flat = try b.a.alloc(Flat, ncx.entries.len);
+        var labels: std.AutoHashMapUnmanaged(usize, []const u8) = .empty;
+        defer labels.deinit(b.gpa);
         for (ncx.entries, flat) |e, *f| {
             var to: ?Target = null;
             if (e.get(1, 0)) |position| to = try b.filepos(cut, position);
             const label = ncx.string(e.get(3, 0) orelse std.math.maxInt(u32)) orelse "";
-            f.* = .{ .node = .{ .label = try b.decode(m, label), .target = to }, .parent = e.get(21, 0) };
+            var decoded: []const u8 = "";
+            if (label.len != 0) {
+                const slot = try labels.getOrPut(b.gpa, @intFromPtr(label.ptr));
+                if (!slot.found_existing) slot.value_ptr.* = try b.decode(m, label);
+                decoded = slot.value_ptr.*;
+            }
+            f.* = .{ .node = .{ .label = decoded, .target = to }, .parent = e.get(21, 0) };
         }
         b.p.toc = try b.tree(flat);
     }

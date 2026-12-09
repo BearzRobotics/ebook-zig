@@ -983,3 +983,26 @@ test "@page rules and the page property" {
     try testing.expectEqualStrings("wide", b.blocks[0].style.page);
     try testing.expectEqualStrings("", b.blocks[1].style.page);
 }
+
+test "the font shorthand sets and resets all it should" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<p class='a'>a</p><p class='b'>b</p><p class='c'>c</p><p class='d'>d</p>",
+        \\.a { font-variant: oldstyle-nums; font-kerning: none; font: italic small-caps bold condensed 20px/1.5 "Foo Bar", serif }
+        \\.b { font-weight: 700; font: normal normal normal normal normal 20px serif }
+        \\.c { font-weight: 700; font: menu }
+        \\.d { font-weight: 700; font: bold 12px }
+    );
+    defer b.deinit();
+    const a = b.blocks[0].style;
+    try testing.expect(a.italic);
+    try testing.expectEqual(.small_caps, a.typography.font_variant_caps);
+    try testing.expectEqual(700, a.font_weight);
+    try testing.expectEqual(75, a.typography.font_stretch);
+    try testing.expectEqual(1.5, a.typography.line_height.number);
+    try testing.expectEqual(.auto, a.typography.font_kerning);
+    try testing.expectEqual(.normal, a.typography.font_variant_numeric.figure);
+    // Five words before the size are too many: nothing is set.
+    try testing.expectEqual(700, b.blocks[1].style.font_weight);
+    try testing.expectEqual(400, b.blocks[2].style.font_weight);
+    // A declaration without a family is not one.
+    try testing.expectEqual(700, b.blocks[3].style.font_weight);
+}

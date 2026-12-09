@@ -1486,7 +1486,7 @@ fn copy(a: mem.Allocator, list: []const css.Value) error{OutOfMemory}![]const cs
 /// What a shorthand sets.
 const shorthands = [_]struct { []const u8, []const Property }{
     .{ "margin", &.{ .margin_top, .margin_right, .margin_bottom, .margin_left } },
-    .{ "font", &.{ .font_style, .font_weight, .font_size, .font_family, .line_height } },
+    .{ "font", &font_longhands },
     .{ "text-decoration", &.{ .decoration_line, .decoration_style, .decoration_color, .decoration_thickness } },
     .{ "padding", &.{ .padding_top, .padding_right, .padding_bottom, .padding_left } },
     .{ "inset", &.{ .top, .right, .bottom, .left } },
@@ -1545,7 +1545,7 @@ const named_as_fields = blk: {
 /// nothing, so that what came before it still holds.
 fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Declaration, viewport: ?Viewport, trusted: bool) error{OutOfMemory}!void {
     const from = list.items.len;
-    try split(a, list, written);
+    try split(a, list, written, viewport);
     if (trusted) return;
     for (list.items[from..]) |one| {
         if (one.pending != null or one.value.ptr == initial_value.ptr) continue;
@@ -1553,7 +1553,7 @@ fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Decl
     }
 }
 
-fn split(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Declaration) error{OutOfMemory}!void {
+fn split(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Declaration, viewport: ?Viewport) error{OutOfMemory}!void {
     var d = written;
     for (aliases) |alias| {
         if (std.ascii.eqlIgnoreCase(d.name, alias[0])) d.name = alias[1];
@@ -1624,41 +1624,103 @@ fn split(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Decla
         if (std.ascii.eqlIgnoreCase(short[0], "font")) break;
         return otherShorthand(a, list, value, parts.items, d.important);
     }
-    if (std.ascii.eqlIgnoreCase(d.name, "font")) {
-        // `[style || weight]* size [/ line-height] family`.
-        var style: ?usize = null;
-        var heavy: ?usize = null;
-        var size: ?usize = null;
+    if (std.ascii.eqlIgnoreCase(d.name, "font")) return fontShorthand(a, list, value, parts.items, d.important, viewport);
+}
+
+/// What `font` sets: all of these, and the ones it resets to their initial.
+const font_longhands = [_]Property{
+    .font_style,          .font_variant_caps,     .font_variant_ligatures,  .font_variant_numeric, .font_variant_east_asian, .font_variant_position, .font_variant_emoji,
+    .font_weight,         .font_stretch,          .font_size,               .line_height,          .font_family,             .font_size_adjust,      .font_kerning,
+    .font_optical_sizing, .font_feature_settings, .font_variation_settings,
+};
+
+/// `[ <style> || <variant> || <weight> || <stretch> ]? <size> [ / <line-height> ]?
+/// <family>`, or the name of a system font (CSS Fonts 4 §3.7). One part that
+/// does not fit and nothing is set.
+fn fontShorthand(a: mem.Allocator, list: *std.ArrayList(Declaration), value: []const css.Value, parts: []const usize, important: bool, viewport: ?Viewport) error{OutOfMemory}!void {
+    if (parts.len == 0) return;
+    var each: [font_longhands.len][]const css.Value = @splat(initial_value);
+    const set_at = struct {
+        fn of(property: Property) usize {
+            return for (font_longhands, 0..) |p, i| {
+                if (p == property) break i;
+            } else unreachable;
+        }
+    }.of;
+    if (parts.len == 1 and keyword(value[parts[0]]) != null and eqlAny(keyword(value[parts[0]]).?, &.{ "inherit", "initial", "unset", "revert", "revert-layer" })) {
+        each = @splat(value[parts[0] .. parts[0] + 1]);
+    } else if (parts.len == 1 and keyword(value[parts[0]]) != null and eqlAny(keyword(value[parts[0]]).?, &.{ "caption", "icon", "menu", "message-box", "small-caption", "status-bar" })) {
+        // The system's own font is the reader's: its size is the reader's medium.
+    } else {
+        var slots: [4]bool = @splat(false); // style, variant, weight, stretch
+        var normals: usize = 0;
         var i: usize = 0;
-        while (i < parts.items.len) : (i += 1) {
-            const v = value[parts.items[i]];
+        var size_at: ?usize = null;
+        while (i < parts.len) : (i += 1) {
+            const at = parts[i];
+            const v = value[at];
             if (keyword(v)) |k| {
-                if (eqlAny(k, &.{ "italic", "oblique" })) style = parts.items[i];
-                if (eqlAny(k, &.{ "bold", "bolder", "lighter" })) heavy = parts.items[i];
-                if (fontKeyword(k) == null) continue;
-            } else if (v == .token and v.token.type == .number and v.token.number >= 100) {
-                heavy = parts.items[i];
+                if (std.ascii.eqlIgnoreCase(k, "normal")) {
+                    normals += 1;
+                    continue;
+                }
+                if (eqlAny(k, &.{ "italic", "oblique" })) {
+                    if (slots[0]) return;
+                    slots[0] = true;
+                    var end = at + 1;
+                    // `oblique` may take an angle.
+                    if (std.ascii.eqlIgnoreCase(k, "oblique") and i + 1 < parts.len and values.angle(value[parts[i + 1]]) != null and value[parts[i + 1]] == .token and value[parts[i + 1]].token.type == .dimension) {
+                        i += 1;
+                        end = parts[i] + 1;
+                    }
+                    each[set_at(.font_style)] = value[at..end];
+                    continue;
+                }
+                if (std.ascii.eqlIgnoreCase(k, "small-caps")) {
+                    if (slots[1]) return;
+                    slots[1] = true;
+                    each[set_at(.font_variant_caps)] = value[at .. at + 1];
+                    continue;
+                }
+                if (eqlAny(k, &.{ "bold", "bolder", "lighter" })) {
+                    if (slots[2]) return;
+                    slots[2] = true;
+                    each[set_at(.font_weight)] = value[at .. at + 1];
+                    continue;
+                }
+                if (eqlAny(k, &.{ "ultra-condensed", "extra-condensed", "condensed", "semi-condensed", "semi-expanded", "expanded", "extra-expanded", "ultra-expanded" })) {
+                    if (slots[3]) return;
+                    slots[3] = true;
+                    each[set_at(.font_stretch)] = value[at .. at + 1];
+                    continue;
+                }
+            } else if (v == .token and v.token.type == .number and v.token.number >= 1 and v.token.number <= 1000) {
+                if (slots[2]) return;
+                slots[2] = true;
+                each[set_at(.font_weight)] = value[at .. at + 1];
                 continue;
             }
-            size = i;
+            size_at = i;
             break;
         }
-        var family = (size orelse return) + 1;
-        var line_height: []const css.Value = initial_value;
-        if (family + 1 < parts.items.len and delim(value[parts.items[family]], "/")) {
-            line_height = value[parts.items[family + 1] .. parts.items[family + 1] + 1];
+        const size_index = size_at orelse return;
+        if (normals + @as(usize, @intFromBool(slots[0])) + @intFromBool(slots[1]) + @intFromBool(slots[2]) + @intFromBool(slots[3]) > 4) return;
+        const size_value = value[parts[size_index] .. parts[size_index] + 1];
+        if (!valid.valid(.font_size, size_value, viewport, a)) return;
+        each[set_at(.font_size)] = size_value;
+        var family = size_index + 1;
+        if (family + 1 < parts.len and delim(value[parts[family]], "/")) {
+            const lh = value[parts[family + 1] .. parts[family + 1] + 1];
+            if (!valid.valid(.line_height, lh, viewport, a)) return;
+            each[set_at(.line_height)] = lh;
             family += 2;
         }
-        if (family >= parts.items.len) return;
-        if (!valid.valid(.font_family, value[parts.items[family]..], null, a)) return;
-        try list.append(a, .{ .property = .line_height, .value = line_height, .important = d.important });
-        const at = parts.items[size.?];
-        const normal = initial_value;
-        try list.append(a, .{ .property = .font_style, .value = if (style) |s| value[s .. s + 1] else normal, .important = d.important });
-        try list.append(a, .{ .property = .font_weight, .value = if (heavy) |h| value[h .. h + 1] else normal, .important = d.important });
-        try list.append(a, .{ .property = .font_size, .value = value[at .. at + 1], .important = d.important });
-        try list.append(a, .{ .property = .font_family, .value = try joinFamily(a, value[parts.items[family]..]), .important = d.important });
+        if (family >= parts.len) return;
+        const rest = value[parts[family]..];
+        if (!valid.valid(.font_family, rest, null, a)) return;
+        each[set_at(.font_family)] = try joinFamily(a, rest);
     }
+    for (font_longhands, each) |property, part| try list.append(a, .{ .property = property, .value = part, .important = important });
 }
 
 pub const initial_value: []const css.Value = &.{.{ .token = .{ .type = .ident, .start = 0, .end = 0, .value = "initial" } }};

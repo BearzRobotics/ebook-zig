@@ -76,7 +76,8 @@ Proposed order; nothing is scheduled.
    HTML; a `<p>` under an open `<b>` or similar is left as it was.
 5. **DAISY (S).** NCX `navList`: done 2026-12-09 (`Publication.nav_lists`). Left:
    distribution information, SMIL timing.
-6. **EPUB (M).** `bindings`, `collection`, and validation of the extension
+6. **EPUB (M).** `bindings` and `collection`: read into `Package`, 2026-12-09.
+   Left: exposing them in `Publication`, and validation of the extension
    specifications.
 7. **Samples.** Still none with HUFF/CDIC; one DAISY 3 book.
 8. A review of the code by a person, and longer coverage-guided fuzzing.

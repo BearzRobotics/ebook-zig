@@ -17,7 +17,10 @@
 //! - elements this parser does not interpret inside `metadata` are counted in
 //!   `ignored_metadata_elements`, never silently dropped.
 //!
-//! Not parsed yet (see docs/standards.md): `bindings`, `collection`, the
+//! `bindings` (EPUB 3.3 §E.1, deprecated) and `collection` (§5.7, the
+//! role, id, title, links and nested collections) are read.
+//!
+//! Not parsed yet (see docs/standards.md): the
 //! `prefix` vocabulary mechanism beyond keeping the raw attribute, and meta
 //! refinement resolution (`refines` is kept as written).
 
@@ -191,6 +194,25 @@ pub const Itemref = struct {
     item: ?u32,
 };
 
+/// A `bindings/mediaType` (deprecated): `handler` is the `id` of the manifest
+/// item that handles `media_type`.
+pub const Binding = struct {
+    media_type: []const u8,
+    handler: []const u8,
+};
+
+/// A `collection` of the package (EPUB 3.3 §5.7): a role, a title if its
+/// metadata has one, links to resources and nested collections. Its other
+/// metadata is not read.
+pub const Collection = struct {
+    role: []const u8,
+    id: []const u8,
+    title: []const u8,
+    /// The `href`s of its `link` elements, as written.
+    links: []const []const u8,
+    children: []const Collection,
+};
+
 /// A `guide/reference` of an EPUB 2 package (deprecated in EPUB 3).
 pub const Reference = struct {
     type: []const u8,
@@ -223,6 +245,8 @@ pub const Package = struct {
     page_progression_direction: Direction,
     spine: []const Itemref,
     guide: []const Reference,
+    bindings: []const Binding = &.{},
+    collections: []const Collection = &.{},
     item_index: std.StringHashMapUnmanaged(u32),
     /// Declared prefixes; of repeated ones the first counts.
     prefix_index: std.StringHashMapUnmanaged([]const u8),
@@ -341,8 +365,68 @@ pub const Package = struct {
             }
             pkg.guide = guide.items;
         }
+        if (root.childNs(opf_ns, "bindings")) |bindings_el| {
+            var bindings: std.ArrayList(Binding) = .empty;
+            it = bindings_el.elements();
+            while (it.next()) |el| {
+                if (!el.name.is(opf_ns, "mediaType")) continue;
+                if (bindings.items.len == limits.max_package_entries) {
+                    Diagnostic.report(diag, .limit_package_entries, path, null);
+                    return error.LimitExceeded;
+                }
+                try bindings.append(a, .{
+                    .media_type = try a.dupe(u8, el.attr("media-type") orelse ""),
+                    .handler = try idAttr(a, el, "handler"),
+                });
+            }
+            pkg.bindings = bindings.items;
+        }
+        var budget: u32 = limits.max_package_entries;
+        pkg.collections = try readCollections(a, root, &budget) orelse {
+            Diagnostic.report(diag, .limit_package_entries, path, null);
+            return error.LimitExceeded;
+        };
         pkg.arena = arena;
         return pkg;
+    }
+
+    /// The `collection` children of `parent`; null if there are more than
+    /// `budget` collections and links altogether. The nesting is bounded by the
+    /// depth of the XML.
+    fn readCollections(a: mem.Allocator, parent: *const xmldoc.Element, budget: *u32) mem.Allocator.Error!?[]const Collection {
+        var out: std.ArrayList(Collection) = .empty;
+        var it = parent.elements();
+        while (it.next()) |el| {
+            if (!el.name.is(opf_ns, "collection")) continue;
+            if (budget.* == 0) return null;
+            budget.* -= 1;
+            var links: std.ArrayList([]const u8) = .empty;
+            var title: []const u8 = "";
+            var parts = el.elements();
+            while (parts.next()) |part| {
+                if (part.name.is(opf_ns, "link")) {
+                    if (budget.* == 0) return null;
+                    budget.* -= 1;
+                    try links.append(a, try a.dupe(u8, part.attr("href") orelse ""));
+                } else if (part.name.is(opf_ns, "metadata") and title.len == 0) {
+                    var meta = part.elements();
+                    while (meta.next()) |m| {
+                        if (mem.eql(u8, m.name.uri, dc_ns) and mem.eql(u8, m.name.local, "title")) {
+                            title = try text(a, m);
+                            break;
+                        }
+                    }
+                }
+            }
+            try out.append(a, .{
+                .role = try a.dupe(u8, el.attr("role") orelse ""),
+                .id = try idAttr(a, el, "id"),
+                .title = title,
+                .links = links.items,
+                .children = try readCollections(a, el, budget) orelse return null,
+            });
+        }
+        return out.items;
     }
 
     pub fn deinit(p: *Package) void {
@@ -788,4 +872,32 @@ test "href resolution" {
     }
     // A colon after a slash is part of a path, not a scheme.
     try testing.expectEqualStrings("OEBPS/a/b:c", (try resolveHref(a, "OEBPS", "a/b:c")).archive);
+}
+
+test "bindings and collections" {
+    const opf =
+        \\<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+        \\  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">x</dc:identifier></metadata>
+        \\  <manifest><item id="a" href="a.xhtml" media-type="application/xhtml+xml"/></manifest>
+        \\  <spine><itemref idref="a"/></spine>
+        \\  <bindings><mediaType media-type="image/x-foo" handler="a"/><other/></bindings>
+        \\  <collection role="index" id="c1"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Index</dc:title></metadata>
+        \\    <link href="a.xhtml"/><collection role="index-group"><link href="b.xhtml"/><link href="c.xhtml"/></collection></collection>
+        \\  <collection role="dictionary"/>
+        \\</package>
+    ;
+    var p = try Package.parse(testing.allocator, opf, "content.opf", .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(@as(usize, 1), p.bindings.len);
+    try testing.expectEqualStrings("image/x-foo", p.bindings[0].media_type);
+    try testing.expectEqualStrings("a", p.bindings[0].handler);
+    try testing.expectEqual(@as(usize, 2), p.collections.len);
+    try testing.expectEqualStrings("index", p.collections[0].role);
+    try testing.expectEqualStrings("c1", p.collections[0].id);
+    try testing.expectEqualStrings("Index", p.collections[0].title);
+    try testing.expectEqualStrings("a.xhtml", p.collections[0].links[0]);
+    try testing.expectEqual(@as(usize, 2), p.collections[0].children[0].links.len);
+    try testing.expectEqualStrings("dictionary", p.collections[1].role);
+    // Too many collections is a limit, not a crash.
+    try testing.expectError(error.LimitExceeded, Package.parse(testing.allocator, opf, "content.opf", .{ .max_package_entries = 3 }, null));
 }

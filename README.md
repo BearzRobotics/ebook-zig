@@ -59,6 +59,8 @@ for (book.sections) |section| {
   and show them only where a line breaks.
 - `run.font` is the book's own font for a run, if it has one: an index into
   `doc.fonts`, whose `resource` you `read` to get the file.
+- Set `book.viewport` (CSS pixels) to your page size, so that style sheets
+  with size conditions (`@media (max-width: ...)`) apply.
 - A run with `noteref` links to a footnote or endnote: `note(fragment)` on the
   target's blocks gives its range. Do not show a note's blocks in place when it
   is `hidden`.

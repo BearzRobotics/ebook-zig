@@ -66,9 +66,11 @@ const texts = [_][]const u8{
 };
 
 const selectors = [_][]const u8{
-    "p",       "*",      ".c",    "#a",         "td",            "p > span", "div p",
-    "li + li", "h1 ~ p", "[id]",  "[class~=d]", "p:first-child", "aside",    "tr",
-    "svg",     "body",   "a, em", "p::before",  "> p",           "",
+    "p",       "*",               ".c",              "#a",            "td",            "p > span", "div p",
+    "li + li", "h1 ~ p",          "[id]",            "[class~=d]",    "p:first-child", "aside",    "tr",
+    "svg",     "body",            "a, em",           "p::before",     "> p",           "",         "a:link",
+    ":root p", "p:first-of-type", "p:not(.c, [id])", ":not(:not(p))", "[class^=c]",    "[id|=a]",  "[class*='']",
+    ":not()",  "div:not(p > a)",
 };
 
 const declarations = [_][]const u8{
@@ -159,8 +161,15 @@ const descriptors = [_][]const u8{
     "src:url(data:,x)", "unicode-range:U+0-FF",
 };
 
+const queries = [_][]const u8{
+    "screen",                               "print",      "not amzn-kf8", "(min-width:1px)", "screen and (max-width: 9em)", "not (width)", "((", "a,,b", "",
+    "(orientation:portrait) or (height:0)", "screen and",
+};
+
 fn stylesheet(gpa: mem.Allocator, s: Source, out: *std.ArrayList(u8)) !void {
     for (0..s.below(12)) |_| {
+        if (s.below(8) == 0) try out.print(gpa, "@media {s}{{", .{s.one(&queries)});
+        if (s.below(16) == 0) try out.print(gpa, "@import 's.css' {s};", .{s.one(&queries)});
         try out.print(gpa, "{s} {{", .{s.one(&selectors)});
         for (0..s.below(4)) |_| try out.print(gpa, "{s};", .{s.one(&declarations)});
         // Now and then a rule is left open.

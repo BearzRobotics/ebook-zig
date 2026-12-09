@@ -142,6 +142,10 @@ pub const Publication = struct {
     landmarks: []const Node,
     /// The cover picture, if the book says which it is.
     cover: ?u32 = null,
+    /// The size books are laid out into, for style sheets that ask (`@media
+    /// (min-width: ...)`); with null, no size condition holds. It affects
+    /// `blocks`, so change it only while no call to that is running.
+    viewport: ?block_list.style.Viewport = null,
     /// A MOBI book's text, converted and cut up at `open`; its parts are the
     /// first resources. Empty if it could not be converted.
     mobi_parts: []const []const u8 = &.{},

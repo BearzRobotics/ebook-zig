@@ -177,6 +177,7 @@ const ops_ns = "http://www.idpf.org/2007/ops";
 /// Elements nested deeper are left out; only a raised XML limit reaches it.
 const max_depth = 512;
 const max_sheets = 64;
+const max_media_bytes = 1024;
 const max_sheet_bytes = 2 << 20;
 /// Bytes of linked sheets read, used or not, after which no more are.
 const max_sheet_read = 8 << 20;
@@ -214,6 +215,7 @@ pub fn build(gpa: mem.Allocator, p: *Publication, resource: u32, diag: ?*Diagnos
         .sheets = try style.Sheets.init(scratch.allocator(), limits),
         .mobi = p.source == .mobi,
     };
+    b.sheets.viewport = p.viewport;
     try b.collectSheets(parsed.document.root, 0);
     try b.collectFonts();
     const root: style.selector.Node = .{ .element = parsed.document.root, .parent = null, .before = &.{} };
@@ -375,26 +377,31 @@ const Builder = struct {
                 if (std.ascii.eqlIgnoreCase(word, "stylesheet")) sheet = true;
                 if (std.ascii.eqlIgnoreCase(word, "alternate")) return;
             }
-            if (sheet and forScreen(el.attr("media"))) {
+            if (sheet and try b.mediaMatches(el.attr("media"))) {
                 if (el.attr("href")) |href| try b.load(b.resource, href, 0);
             }
         } else if (mem.eql(u8, name, "style")) {
             // Elements inside one are not more sheets.
-            if (forScreen(el.attr("media"))) try b.addSheet(try xmldoc.ownText(b.temp, el), b.resource, 0);
+            if (try b.mediaMatches(el.attr("media"))) try b.addSheet(try xmldoc.ownText(b.temp, el), b.resource, 0);
             return;
         }
         var it = el.elements();
         while (it.next()) |child| try b.collectSheets(child, depth + 1);
     }
 
-    fn forScreen(media: ?[]const u8) bool {
-        var it = mem.tokenizeAny(u8, media orelse return true, " ,\t\r\n");
-        var empty = true;
-        while (it.next()) |word| {
-            empty = false;
-            if (std.ascii.eqlIgnoreCase(word, "all") or std.ascii.eqlIgnoreCase(word, "screen")) return true;
-        }
-        return empty;
+    /// Whether a `media` attribute applies.
+    fn mediaMatches(b: *Builder, attribute: ?[]const u8) OOM!bool {
+        const text = attribute orelse return true;
+        // Nothing that could end the rule it is parsed as the prelude of.
+        if (text.len > max_media_bytes or mem.findAny(u8, text, "{};") != null) return false;
+        const wrapped = try std.fmt.allocPrint(b.temp, "@media {s}{{}}", .{text});
+        var sheet = css.parse(.stylesheet, b.gpa, wrapped, "", b.sheets.limits, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        defer sheet.deinit();
+        if (sheet.value.len != 1) return false;
+        return style.media.matches(sheet.value[0].prelude, b.p.viewport);
     }
 
     fn load(b: *Builder, from: u32, href: []const u8, depth: u32) OOM!void {
@@ -415,6 +422,23 @@ const Builder = struct {
         try b.addSheet(try b.temp.dupe(u8, bytes), target.resource, depth);
     }
 
+    /// The media query list of an `@import`: what follows the URL and any
+    /// `layer` or `supports()`, neither of which is looked into.
+    fn importMedia(prelude: []const css.Value) []const css.Value {
+        var url = false;
+        for (prelude, 0..) |v, i| {
+            if (v == .token and v.token.type == .whitespace) continue;
+            if (!url) {
+                url = true;
+                continue;
+            }
+            const word = if (v == .token) (if (v.token.type == .ident) v.token.value else "") else v.group.name;
+            if (std.ascii.eqlIgnoreCase(word, "layer") or std.ascii.eqlIgnoreCase(word, "supports")) continue;
+            return prelude[i..];
+        }
+        return &.{};
+    }
+
     /// Imports first, then the sheet itself.
     fn addSheet(b: *Builder, bytes: []const u8, resource: u32, depth: u32) OOM!void {
         if (b.sheet_count >= max_sheets or bytes.len > max_sheet_bytes - b.sheet_bytes) return;
@@ -424,9 +448,13 @@ const Builder = struct {
             if (css.parse(.stylesheet, b.gpa, bytes, "", b.sheets.limits, null)) |parsed| {
                 var sheet = parsed;
                 defer sheet.deinit();
-                var urls: css_references.List = .empty;
-                try css_references.fromRules(b.temp, &urls, sheet.value);
-                for (urls.items) |url| if (url.kind == .import) try b.load(resource, url.text, depth + 1);
+                for (sheet.value) |at| {
+                    if (at.kind != .at or !std.ascii.eqlIgnoreCase(at.name, "import")) continue;
+                    if (!style.media.matches(importMedia(at.prelude), b.p.viewport)) continue;
+                    var urls: css_references.List = .empty;
+                    try css_references.fromRules(b.temp, &urls, &.{at});
+                    for (urls.items) |url| try b.load(resource, url.text, depth + 1);
+                }
             } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
         }
         b.sheets.base = resource;

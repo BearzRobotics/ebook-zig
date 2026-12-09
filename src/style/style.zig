@@ -13,6 +13,8 @@ const css = @import("../css/parser.zig");
 const Limits = @import("../limits.zig").Limits;
 const xmldoc = @import("../xmldoc.zig");
 pub const selector = @import("selector.zig");
+pub const media = @import("media.zig");
+pub const Viewport = media.Viewport;
 
 pub const Length = union(enum) {
     em: f32,
@@ -235,6 +237,8 @@ pub const Sheets = struct {
     faces: std.ArrayList(Face) = .empty,
     /// Recorded in the faces of the next sheet added.
     base: u32 = 0,
+    /// For `@media` conditions on size; set before adding the book's sheets.
+    viewport: ?Viewport = null,
     /// One copy of each font family name computed.
     families: std.StringHashMapUnmanaged(void) = .empty,
     /// Memory the book's sheets have taken to parse.
@@ -321,7 +325,7 @@ pub const Sheets = struct {
         for (rules) |rule| {
             if (rule.kind == .at) {
                 if (std.ascii.eqlIgnoreCase(rule.name, "font-face")) try s.addFace(rule.declarations);
-                if (std.ascii.eqlIgnoreCase(rule.name, "media") and forScreen(rule.prelude)) try s.addRules(rule.rules, origin);
+                if (std.ascii.eqlIgnoreCase(rule.name, "media") and media.matches(rule.prelude, s.viewport)) try s.addRules(rule.rules, origin);
                 continue;
             }
             if (rule.kind != .qualified or rule.declarations.len == 0) continue;
@@ -471,29 +475,6 @@ pub const Sheets = struct {
         if (w >= winner.weight) winner.* = .{ .weight = w, .value = value };
     }
 };
-
-fn forScreen(prelude: []const css.Value) bool {
-    var alone = true;
-    var matched = false;
-    for (prelude) |v| {
-        if (v != .token) {
-            alone = false;
-        } else switch (v.token.type) {
-            .whitespace => {},
-            .comma => {
-                if (matched and alone) return true;
-                matched = false;
-                alone = true;
-            },
-            .ident => {
-                if (matched) alone = false;
-                if (std.ascii.eqlIgnoreCase(v.token.value, "all") or std.ascii.eqlIgnoreCase(v.token.value, "screen")) matched = true else alone = false;
-            },
-            else => alone = false,
-        }
-    }
-    return matched and alone;
-}
 
 fn isSpace(v: css.Value) bool {
     return v == .token and v.token.type == .whitespace;

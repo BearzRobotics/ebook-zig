@@ -44,13 +44,15 @@ Publication.blocks(gpa, resource, diag) -> Blocks
 ### Styling
 Selectors, cascade and inheritance for a subset; no layout.
 
-- Selectors: type, universal, class, id, attribute (presence, `=` and `~=`),
-  descendant, child and sibling combinators, `:first-child`. A selector using
-  anything else matches nothing.
+- Selectors: type, universal, class, id and attribute (all the operators),
+  descendant, child and sibling combinators, `:link`, `:any-link`, `:root`,
+  `:first-child`, `:first-of-type` and `:not()`. A selector using anything else
+  matches nothing.
 - Cascade: a built-in default sheet, then the document's sheets in order
   (linked, imported, `style` elements), then `style` attributes; specificity
-  and `!important`. `@media` applies only for `all` and `screen` without
-  conditions.
+  and `!important`. `@media` conditions on size hold only when the caller
+  gives a viewport (`Publication.viewport`); the reader counts as `screen`, so
+  Amazon's `amzn-kf8` and `amzn-mobi` do not match.
 - Properties: `display`, `margin`, `text-indent`, `text-align`, `font-family`,
   `font-size`, `font-weight`, `font-style`, `color`, `white-space`, `visibility`,
   `page-break-*` and `break-*`.

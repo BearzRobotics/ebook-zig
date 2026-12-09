@@ -135,6 +135,57 @@ test "the cascade" {
     try testing.expectEqual(blocks.style.Color{ .r = 1, .g = 2, .b = 3 }, b.blocks[4].runs[0].color.?);
 }
 
+test "pseudo-classes and attribute operators" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<p><a href='#x'>a</a><a id='x'>b</a></p><div><span>c</span><p class='en-GB'>d</p><p>e</p></div>",
+        \\:root { color: #010101 }
+        \\a:link { color: #020202 } a:visited { color: #ff0000 }
+        \\div p:first-of-type { text-align: right }
+        \\p:not(.en-GB, :root) { text-indent: 2em }
+        \\[class|=en] { font-style: italic } [class^=en][class$=GB][class*=n-G] { font-weight: bold }
+        \\[class^=""] { display: none }
+        \\a:not(p > a) { display: none }
+    );
+    defer b.deinit();
+    try testing.expectEqual(4, b.blocks.len);
+    try testing.expectEqualStrings("ab", textOf(&b, 0));
+    try testing.expectEqual(blocks.style.Color{ .r = 2, .g = 2, .b = 2 }, b.blocks[0].runs[0].color.?);
+    try testing.expectEqual(blocks.style.Color{ .r = 1, .g = 1, .b = 1 }, b.blocks[0].runs[1].color.?);
+    try testing.expectEqual(2, b.blocks[0].style.text_indent.em);
+    // `span` before it does not stop `p` being the first of its type.
+    const named = b.blocks[2];
+    try testing.expectEqual(.right, named.style.text_align);
+    try testing.expect(named.runs[0].bold and named.runs[0].italic);
+    try testing.expectEqual(0, named.style.text_indent.em);
+    try testing.expectEqual(.start, b.blocks[3].style.text_align);
+    try testing.expectEqual(2, b.blocks[3].style.text_indent.em);
+}
+
+test "media conditions follow the viewport" {
+    const head = "<link rel='stylesheet' href='s.css' media='screen and (max-width: 500px)'/>" ++
+        "<style media='print'>p { display: none }</style>";
+    const bytes = try bookOf(head, "<p>a</p>", "p { text-align: right }");
+    defer testing.allocator.free(bytes);
+    var p = try Publication.open(testing.allocator, bytes, .{}, null);
+    defer p.deinit();
+    for ([_]struct { ?blocks.style.Viewport, blocks.style.Align }{
+        .{ null, .start },
+        .{ .{ .width = 400, .height = 600 }, .right },
+        .{ .{ .width = 800, .height = 600 }, .start },
+    }) |case| {
+        p.viewport = case[0];
+        var b = try p.blocks(testing.allocator, p.sections[0].document.?, null);
+        defer b.deinit();
+        try testing.expectEqual(1, b.blocks.len);
+        try testing.expectEqual(case[1], b.blocks[0].style.text_align);
+    }
+}
+
+test "an import keeps its media condition" {
+    var b = try blocksOf("<style>@import url(s.css) print; @import 'missing.css' screen;</style>", "<p>a</p>", "p { display: none }");
+    defer b.deinit();
+    try testing.expectEqual(1, b.blocks.len);
+}
+
 fn buildOnce(gpa: std.mem.Allocator, p: *Publication) !void {
     var b = try p.blocks(gpa, 0, null);
     b.deinit();

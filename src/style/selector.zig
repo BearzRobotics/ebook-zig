@@ -6,15 +6,27 @@
 //! `:nth-child(An+B of S)`; `&` and relative selectors in nested rules (CSS
 //! Nesting 1); and the pseudo-elements of `Pseudo`.
 //!
-//! A selector using anything else is not kept, so it matches nothing. That is
-//! the right answer for `:visited`, `:hover` and the other states of a page in
-//! use. `:has()` is not supported.
+//! `:has()` looks down and along the tree, so it needs memory for the nodes it
+//! visits; the caller gives it some, and without it `:has()` matches nothing.
+//! The states of a page in use (`:hover`, `:focus`, `:visited`, `:target` and
+//! the like) and the pseudo-elements of controls and shadow trees are read, and
+//! nothing in a book is ever in them. A selector using any other name is not
+//! kept, as the standard says.
 
 const std = @import("std");
 const mem = std.mem;
 
 const css = @import("../css/parser.zig");
 const xmldoc = @import("../xmldoc.zig");
+
+/// What matching may spend: steps, and memory for `:has()`.
+pub const Budget = struct {
+    left: u64,
+    a: ?mem.Allocator = null,
+};
+
+/// How far down `:has()` looks.
+const max_has_depth = 256;
 
 /// More compounds than this and the selector is not kept.
 const max_compounds = 16;
@@ -41,10 +53,26 @@ pub const Test = union(enum) {
     lang: []const []const u8,
     /// `:dir()`: true for `rtl`.
     dir: bool,
+    /// `:has()`: any of these.
+    has: []const Relative,
+    /// Only this element. Made while matching `:has()`.
+    element: *const xmldoc.Element,
+    /// A state no element of a book is in: `:hover`, `:visited`, `:target`...
+    never,
+    /// A state of a form control, from its attributes.
+    state: State,
     /// `:is()` and `:where()`.
     any: []const Selector,
     /// `:not()`.
     none: []const Selector,
+};
+
+pub const State = enum { defined, checked, disabled, enabled, required, optional, read_only, read_write, placeholder_shown };
+
+/// One of the selectors of `:has()`, and how it starts from the element.
+pub const Relative = struct {
+    combinator: Combinator,
+    selector: Selector,
 };
 
 pub const Attribute = struct {
@@ -71,7 +99,16 @@ pub const Nth = struct {
 };
 
 /// The part of an element a selector is for.
-pub const Pseudo = enum { none, before, after, first_letter, first_line, marker };
+pub const Pseudo = enum {
+    none,
+    before,
+    after,
+    first_letter,
+    first_line,
+    marker,
+    /// One a book has no use for, such as `::placeholder` or `::part()`.
+    other,
+};
 
 pub const Combinator = enum { descendant, child, next_sibling, later_sibling };
 
@@ -122,14 +159,18 @@ pub const Namespaces = struct {
     default: ?[]const u8 = null,
 };
 
-/// Appends the selectors of a rule's prelude. Names borrow from the parse.
+/// Appends the selectors of a rule's prelude, or none if any of them is not
+/// valid. Names borrow from the parse.
 /// `parent` holds the selectors of the rule this one is nested in.
 pub fn parse(a: mem.Allocator, list: *std.ArrayList(Selector), prelude: []const css.Value, namespaces: *const Namespaces, parent: ?[]const Selector) mem.Allocator.Error!void {
     var p: Parser = .{ .a = a, .namespaces = namespaces, .parent = parent };
     var items: Items = .{ .values = prelude };
+    const from = list.items.len;
     while (items.next()) |item| {
         const whole = if (parent != null) try relative(a, item) else item;
-        if (try p.complex(whole)) |s| try list.append(a, s);
+        // One that cannot be read spoils the rule (Selectors 4 §3.1).
+        const s = try p.complex(whole) orelse return list.shrinkRetainingCapacity(from);
+        try list.append(a, s);
     }
 }
 
@@ -210,6 +251,7 @@ const Parser = struct {
     namespaces: *const Namespaces,
     parent: ?[]const Selector,
     depth: u32 = 0,
+    in_has: bool = false,
 
     const Error = mem.Allocator.Error;
 
@@ -232,8 +274,16 @@ const Parser = struct {
                 i += 1;
                 continue;
             }
-            // Nothing follows a pseudo-element.
-            if (pseudo != .none) return null;
+            // Only the states of a page in use may follow a pseudo-element.
+            if (pseudo != .none) {
+                if (!(v == .token and v.token.type == .colon) or i + 1 >= values.len) return null;
+                const name = ident(values[i + 1]) orelse return null;
+                if (!listed(name, &user_actions)) return null;
+                try tests.append(p.a, .never);
+                weight[1] += 1;
+                i += 2;
+                continue;
+            }
             if (delim(v, '>') or delim(v, '+') or delim(v, '~')) {
                 if (!any or next != .descendant) return null;
                 next = if (delim(v, '>')) .child else if (delim(v, '+')) .next_sibling else .later_sibling;
@@ -250,7 +300,7 @@ const Parser = struct {
                 started = false;
             }
             if (pseudoElement(values[i..])) |found| {
-                if (p.depth != 0) return null;
+                if (p.depth != 0 or p.in_has) return null;
                 // Alone, it belongs to any element.
                 if (!started) if (p.namespaces.default) |uri| try tests.append(p.a, .{ .namespace = uri });
                 pseudo = found[0];
@@ -364,6 +414,23 @@ const Parser = struct {
                     weight[1] += 1;
                     return s[1];
                 };
+                const states = [_]struct { []const u8, State }{
+                    .{ "defined", .defined },     .{ "checked", .checked },       .{ "disabled", .disabled },
+                    .{ "enabled", .enabled },     .{ "required", .required },     .{ "optional", .optional },
+                    .{ "read-only", .read_only }, .{ "read-write", .read_write }, .{ "placeholder-shown", .placeholder_shown },
+                };
+                for (states) |st| if (std.ascii.eqlIgnoreCase(name, st[0])) {
+                    weight[1] += 1;
+                    return .{ .state = st[1] };
+                };
+                if (std.ascii.eqlIgnoreCase(name, "scope")) {
+                    weight[1] += 1;
+                    return .root;
+                }
+                if (listed(name, &user_actions) or listed(name, &never_classes)) {
+                    weight[1] += 1;
+                    return .never;
+                }
                 return null;
             },
             .group => |g| {
@@ -373,7 +440,41 @@ const Parser = struct {
                     addPacked(weight, highest(list));
                     return .{ .none = list };
                 }
-                const is = std.ascii.eqlIgnoreCase(g.name, "is");
+                if (std.ascii.eqlIgnoreCase(g.name, "has")) {
+                    if (p.in_has or p.depth >= max_nesting) return null;
+                    p.in_has = true;
+                    p.depth += 1;
+                    defer {
+                        p.in_has = false;
+                        p.depth -= 1;
+                    }
+                    var found: std.ArrayList(Relative) = .empty;
+                    var items: Items = .{ .values = g.values };
+                    while (items.next()) |item| {
+                        var from: usize = 0;
+                        while (from < item.len and space(item[from])) from += 1;
+                        var combinator: Combinator = .descendant;
+                        if (from < item.len and (delim(item[from], '>') or delim(item[from], '+') or delim(item[from], '~'))) {
+                            combinator = if (delim(item[from], '>')) .child else if (delim(item[from], '+')) .next_sibling else .later_sibling;
+                            from += 1;
+                        }
+                        const inner = try p.complex(item[from..]) orelse return null;
+                        try found.append(p.a, .{ .combinator = combinator, .selector = inner });
+                    }
+                    if (found.items.len == 0) return null;
+                    var worst: u32 = 0;
+                    for (found.items) |r| worst = @max(worst, r.selector.specificity);
+                    addPacked(weight, worst);
+                    return .{ .has = found.items };
+                }
+                if (listed(g.name, &never_functions)) {
+                    // `:state(name)` and the others take something.
+                    if (only(g.values) == null) return null;
+                    weight[1] += 1;
+                    return .never;
+                }
+                const is = std.ascii.eqlIgnoreCase(g.name, "is") or std.ascii.eqlIgnoreCase(g.name, "matches") or
+                    std.ascii.eqlIgnoreCase(g.name, "-webkit-any") or std.ascii.eqlIgnoreCase(g.name, "-moz-any");
                 if (is or std.ascii.eqlIgnoreCase(g.name, "where")) {
                     const list = try p.nested(g.values, true) orelse return null;
                     // `:where()` adds nothing.
@@ -475,6 +576,32 @@ const Parser = struct {
 
 /// `::name`, or the one colon that the four oldest may still be written with,
 /// and how many values it takes.
+fn listed(name: []const u8, list: []const []const u8) bool {
+    for (list) |n| if (std.ascii.eqlIgnoreCase(name, n)) return true;
+    return false;
+}
+
+/// The states of a page in use.
+const user_actions = [_][]const u8{ "hover", "active", "focus", "focus-visible", "focus-within", "target-within", "visited", "user-valid", "user-invalid" };
+const never_classes = [_][]const u8{
+    "target",             "local-link",   "current",          "past",                  "future",        "playing",                "paused",
+    "seeking",            "buffering",    "stalled",          "muted",                 "volume-locked", "fullscreen",             "modal",
+    "picture-in-picture", "popover-open", "open",             "closed",                "autofill",      "valid",                  "invalid",
+    "in-range",           "out-of-range", "indeterminate",    "default",               "host",          "blank",                  "-webkit-autofill",
+    "-moz-focusring",     "focusring",    "-moz-placeholder", "-ms-input-placeholder", "paused",        "active-view-transition",
+};
+const never_functions = [_][]const u8{ "host", "host-context", "state", "current", "nth-col", "nth-last-col", "active-view-transition-type" };
+/// Pseudo-elements a book has nothing for.
+const other_idents = [_][]const u8{
+    "placeholder",                "selection",           "backdrop",      "file-selector-button", "spelling-error", "grammar-error",   "target-text",
+    "scroll-marker",              "scroll-marker-group", "column",        "checkmark",            "picker-icon",    "details-content", "view-transition",
+    "view-transition-image-pair", "marker-group",        "scroll-button", "cue",                  "cue-region",
+};
+const other_functions = [_][]const u8{
+    "part",                "slotted",             "highlight",     "picker", "cue", "cue-region", "view-transition-group", "view-transition-image-pair",
+    "view-transition-old", "view-transition-new", "scroll-button",
+};
+
 fn pseudoElement(values: []const css.Value) ?struct { Pseudo, usize } {
     const colon = struct {
         fn f(v: css.Value) bool {
@@ -485,7 +612,15 @@ fn pseudoElement(values: []const css.Value) ?struct { Pseudo, usize } {
     const double = colon(values[1]);
     const at: usize = if (double) 2 else 1;
     if (at >= values.len) return null;
+    // `::part(name)` and the other functional ones.
+    if (double and values[at] == .group and values[at].group.open == .function) {
+        const g = values[at].group;
+        return if (listed(g.name, &other_functions) and only(g.values) != null) .{ .other, at + 1 } else null;
+    }
     const name = ident(values[at]) orelse return null;
+    if (double and (listed(name, &other_idents) or mem.startsWith(u8, name, "-webkit-") or mem.startsWith(u8, name, "-moz-") or mem.startsWith(u8, name, "-ms-") or mem.startsWith(u8, name, "-o-"))) {
+        return .{ .other, at + 1 };
+    }
     const names = [_]struct { []const u8, Pseudo }{
         .{ "before", .before },         .{ "after", .after },   .{ "first-letter", .first_letter },
         .{ "first-line", .first_line }, .{ "marker", .marker },
@@ -555,11 +690,14 @@ fn anPlusB(values: []const css.Value) ?struct { i32, i32 } {
 
 /// Whether `selector` matches `node`. `steps` is the work still allowed; at 0
 /// nothing matches.
-pub fn matches(selector: Selector, node: *const Node, steps: *u64) bool {
-    return matchAt(selector.compounds, node, steps);
+/// `scratch` is memory for `:has()`; null and it never matches.
+pub fn matches(selector: Selector, node: *const Node, steps: *u64, scratch: ?mem.Allocator) bool {
+    var budget: Budget = .{ .left = steps.*, .a = scratch };
+    defer steps.* = budget.left;
+    return matchAt(selector.compounds, node, &budget);
 }
 
-fn matchAt(compounds: []const Compound, node: *const Node, steps: *u64) bool {
+fn matchAt(compounds: []const Compound, node: *const Node, steps: *Budget) bool {
     const c = compounds[compounds.len - 1];
     if (!matchCompound(c.tests, node, steps)) return false;
     const rest = compounds[0 .. compounds.len - 1];
@@ -569,7 +707,7 @@ fn matchAt(compounds: []const Compound, node: *const Node, steps: *u64) bool {
         .descendant => {
             var p = node.parent;
             while (p) |ancestor| : (p = ancestor.parent) {
-                if (steps.* == 0) return false;
+                if (steps.left == 0) return false;
                 if (matchAt(rest, ancestor, steps)) return true;
             }
             return false;
@@ -578,7 +716,7 @@ fn matchAt(compounds: []const Compound, node: *const Node, steps: *u64) bool {
             var i = node.before().len;
             while (i > 0) {
                 i -= 1;
-                if (steps.* == 0) return false;
+                if (steps.left == 0) return false;
                 const sibling = node.sibling(i);
                 if (matchAt(rest, &sibling, steps)) return true;
                 if (c.combinator == .next_sibling) break;
@@ -588,22 +726,22 @@ fn matchAt(compounds: []const Compound, node: *const Node, steps: *u64) bool {
     }
 }
 
-fn matchAny(list: []const Selector, node: *const Node, steps: *u64) bool {
+fn matchAny(list: []const Selector, node: *const Node, steps: *Budget) bool {
     for (list) |s| {
-        if (steps.* == 0) return false;
+        if (steps.left == 0) return false;
         if (matchAt(s.compounds, node, steps)) return true;
     }
     return false;
 }
 
-fn matchCompound(tests: []const Test, node: *const Node, steps: *u64) bool {
-    if (steps.* == 0) return false;
-    steps.* -= 1;
+fn matchCompound(tests: []const Test, node: *const Node, steps: *Budget) bool {
+    if (steps.left == 0) return false;
+    steps.left -= 1;
     const el = node.element;
     for (tests) |t| {
-        if (steps.* == 0) return false;
+        if (steps.left == 0) return false;
         // Finding and reading an attribute costs what it is long.
-        steps.* -|= 1 + el.attributes.len / 8 + switch (t) {
+        steps.left -|= 1 + el.attributes.len / 8 + switch (t) {
             .class => if (el.attr("class")) |v| v.len / 32 else 0,
             .attribute => |wanted| wanted.name.len / 32 + if (attributeValue(el, wanted)) |v| attributeCost(v, wanted.value orelse "", wanted.operator) else 0,
             .type => |name| name.len / 32,
@@ -632,21 +770,98 @@ fn matchCompound(tests: []const Test, node: *const Node, steps: *u64) bool {
                 else => {},
             },
             .only => |of_type| for (node.siblings, 0..) |other, i| {
-                steps.* -|= 1;
+                steps.left -|= 1;
                 if (i != node.index and (!of_type or sameType(other, el))) return false;
             },
             .nth => |nth| if (!matchNth(nth, node, steps)) return false,
             .lang => |ranges| if (!matchLang(ranges, node, steps)) return false,
             .dir => |rtl| if (rightToLeft(node, steps) != rtl) return false,
+            .never => return false,
+            .element => |only_el| if (only_el != el) return false,
+            .state => |state| if (!matchState(state, el)) return false,
+            .has => |list| if (!matchHas(list, node, steps)) return false,
             .any => |list| if (!matchAny(list, node, steps)) return false,
             .none => |list| {
                 if (matchAny(list, node, steps)) return false;
                 // Out of work is not the same as "does not match".
-                if (steps.* == 0) return false;
+                if (steps.left == 0) return false;
             },
         }
     }
     return true;
+}
+
+fn isControl(name: []const u8) bool {
+    return listed(name, &.{ "button", "input", "select", "textarea", "optgroup", "option", "fieldset" });
+}
+
+/// What the markup says of a form control. Nothing is ever typed into a book.
+fn matchState(state: State, el: *const xmldoc.Element) bool {
+    const name = el.name.local;
+    const type_ = el.attr("type") orelse "";
+    const text_like = mem.eql(u8, name, "textarea") or (mem.eql(u8, name, "input") and
+        (type_.len == 0 or listed(type_, &.{ "text", "search", "url", "tel", "email", "password", "date", "month", "week", "time", "datetime-local", "number" })));
+    return switch (state) {
+        .defined => true,
+        .checked => (mem.eql(u8, name, "input") and listed(type_, &.{ "checkbox", "radio" }) and el.attr("checked") != null) or
+            (mem.eql(u8, name, "option") and el.attr("selected") != null),
+        .disabled => isControl(name) and el.attr("disabled") != null,
+        .enabled => isControl(name) and el.attr("disabled") == null,
+        .required => (mem.eql(u8, name, "input") or mem.eql(u8, name, "select") or mem.eql(u8, name, "textarea")) and el.attr("required") != null,
+        .optional => (mem.eql(u8, name, "input") or mem.eql(u8, name, "select") or mem.eql(u8, name, "textarea")) and el.attr("required") == null,
+        .read_write => (text_like and el.attr("readonly") == null and el.attr("disabled") == null) or
+            (if (el.attr("contenteditable")) |v| !std.ascii.eqlIgnoreCase(v, "false") else false),
+        .read_only => !matchState(.read_write, el),
+        .placeholder_shown => text_like and (el.attr("placeholder") orelse @as([]const u8, "")).len != 0 and (el.attr("value") orelse @as([]const u8, "")).len == 0,
+    };
+}
+
+/// Whether some element below, or after, `node` is related to it as one of
+/// `list` says.
+fn matchHas(list: []const Relative, node: *const Node, steps: *Budget) bool {
+    const a = steps.a orelse return false;
+    for (list) |rel| {
+        if (steps.left == 0) return false;
+        const count = rel.selector.compounds.len;
+        if (count + 1 > max_compounds + 1) continue;
+        // The element, then the selector joined to it as the combinator says.
+        var buffer: [max_compounds + 1]Compound = undefined;
+        const only_it = [_]Test{.{ .element = node.element }};
+        buffer[0] = .{ .tests = &only_it, .combinator = .descendant };
+        @memcpy(buffer[1 .. count + 1], rel.selector.compounds);
+        buffer[1].combinator = rel.combinator;
+        const whole = buffer[0 .. count + 1];
+        switch (rel.combinator) {
+            .descendant, .child => if (below(whole, node, steps, a, 0)) return true,
+            .next_sibling, .later_sibling => {
+                const after = node.after();
+                for (after, 0..) |_, i| {
+                    if (steps.left == 0) return false;
+                    const sibling = node.sibling(node.index + 1 + i);
+                    if (matchAt(whole, &sibling, steps) or below(whole, &sibling, steps, a, 0)) return true;
+                    if (rel.combinator == .next_sibling) break;
+                }
+            },
+        }
+    }
+    return false;
+}
+
+/// Whether `whole` matches any element below `parent`.
+fn below(whole: []const Compound, parent: *const Node, steps: *Budget, a: mem.Allocator, depth: u32) bool {
+    if (depth >= max_has_depth) return false;
+    var children: std.ArrayList(*const xmldoc.Element) = .empty;
+    var it = parent.element.elements();
+    while (it.next()) |child| {
+        children.append(a, child) catch return false;
+        steps.left -|= 1;
+    }
+    for (children.items, 0..) |child, i| {
+        if (steps.left == 0) return false;
+        const at: Node = .{ .element = child, .parent = parent, .siblings = children.items, .index = i };
+        if (matchAt(whole, &at, steps) or below(whole, &at, steps, a, depth + 1)) return true;
+    }
+    return false;
 }
 
 fn attributeValue(el: *const xmldoc.Element, wanted: Attribute) ?[]const u8 {
@@ -662,15 +877,15 @@ fn sameType(a: *const xmldoc.Element, b: *const xmldoc.Element) bool {
 }
 
 /// Where `node` comes among the siblings that count, from 1.
-fn matchNth(nth: Nth, node: *const Node, steps: *u64) bool {
+fn matchNth(nth: Nth, node: *const Node, steps: *Budget) bool {
     if (nth.of.len != 0 and !matchAny(nth.of, node, steps)) return false;
     const others = if (nth.from_end) node.after() else node.before();
     var position: i64 = 1;
     if (!nth.of_type and nth.of.len == 0) {
         position += @intCast(others.len);
     } else for (0..others.len) |i| {
-        if (steps.* == 0) return false;
-        steps.* -= 1;
+        if (steps.left == 0) return false;
+        steps.left -= 1;
         if (nth.of_type) {
             if (sameType(others[i], node.element)) position += 1;
         } else {
@@ -683,14 +898,14 @@ fn matchNth(nth: Nth, node: *const Node, steps: *u64) bool {
     return @rem(past, nth.a) == 0 and @divTrunc(past, nth.a) >= 0;
 }
 
-fn matchLang(ranges: []const []const u8, node: *const Node, steps: *u64) bool {
+fn matchLang(ranges: []const []const u8, node: *const Node, steps: *Budget) bool {
     var at: ?*const Node = node;
     const language = while (at) |n| : (at = n.parent) {
-        steps.* -|= 1 + n.element.attributes.len / 8;
+        steps.left -|= 1 + n.element.attributes.len / 8;
         if (n.element.attrNs(xmldoc.xml_namespace, "lang") orelse n.element.attr("lang")) |found| break found;
     } else return false;
     for (ranges) |range| {
-        steps.* -|= 1;
+        steps.left -|= 1;
         if (range.len == 0 or !std.ascii.startsWithIgnoreCase(language, range)) continue;
         if (language.len == range.len or language[range.len] == '-') return true;
     }
@@ -698,10 +913,10 @@ fn matchLang(ranges: []const []const u8, node: *const Node, steps: *u64) bool {
 }
 
 /// The direction the markup gives. `dir="auto"` is not worked out here.
-fn rightToLeft(node: *const Node, steps: *u64) bool {
+fn rightToLeft(node: *const Node, steps: *Budget) bool {
     var at: ?*const Node = node;
     while (at) |n| : (at = n.parent) {
-        steps.* -|= 1 + n.element.attributes.len / 8;
+        steps.left -|= 1 + n.element.attributes.len / 8;
         const found = n.element.attr("dir") orelse continue;
         if (std.ascii.eqlIgnoreCase(found, "rtl")) return true;
         if (std.ascii.eqlIgnoreCase(found, "ltr")) return false;

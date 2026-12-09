@@ -667,6 +667,7 @@ pub const Sheets = struct {
             if (s.rules.items.len >= max_rules) return;
             const n: u32 = @intCast(s.rules.items.len);
             try s.rules.append(s.a, .{ .selector = sel, .declarations = declarations.items, .custom = custom.items, .origin = place.origin, .order = n, .layer = place.layer });
+            if (sel.pseudo == .other) continue;
             s.pseudos.insert(sel.pseudo);
             try s.file(sel, n);
         }
@@ -1018,7 +1019,7 @@ pub const Sheets = struct {
             if (rule.origin == 1 and s.steps == 0) return;
             var unlimited: u64 = 1 << 20;
             const steps = if (rule.origin == 0) &unlimited else &s.steps;
-            if (!selector.matches(rule.selector, node, steps)) continue;
+            if (!selector.matches(rule.selector, node, steps, temp)) continue;
             steps.* -|= rule.declarations.len + rule.custom.len;
             cascade.matched = true;
             for (rule.declarations) |d| {

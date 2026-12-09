@@ -483,7 +483,10 @@ test "nested rules and @supports" {
         .{ "@supports (display: grid) { p { font-weight: 100 } }", 400 },
         .{ "@supports not (display: flex) { p { font-weight: 100 } }", 100 },
         .{ "@supports (nonsense: 1) or selector(p > a) { p { font-weight: 100 } }", 100 },
-        .{ "@supports selector(p:has(a)) { p { font-weight: 100 } }", 400 },
+        .{ "@supports selector(p:has(a)) { p { font-weight: 100 } }", 100 },
+        .{ "@supports selector(p:has(a:has(b))) { p { font-weight: 100 } }", 400 },
+        .{ "@supports selector(p:hover) { p { font-weight: 100 } }", 100 },
+        .{ "@supports selector(::slotted(a)) { p { font-weight: 100 } }", 100 },
         .{ "@supports (color: red) and (nonsense: 1) { p { font-weight: 100 } }", 400 },
         .{ "@supports (color: red) or (color: red) and (color: red) { p { font-weight: 100 } }", 400 },
     };
@@ -595,6 +598,44 @@ test "a value the property does not take is dropped, so the one before holds" {
     try testing.expectEqual(5.0 / 16.0, b.blocks[2].style.margin_top.em);
     try testing.expectEqual(.list_item, b.blocks[3].kind);
     try testing.expectEqual(0, b.blocks[3].style.text_indent.em);
+}
+
+test ":has() and the states of a page in use" {
+    const cases = [_][2][]const u8{
+        .{ "div:has(.t)", "x" },
+        .{ "div:has(> .t)", "" },
+        .{ "div:has(> section > .t)", "x" },
+        .{ "p:has(+ .s)", "y" },
+        .{ "p:has(~ .s)", "y" },
+        .{ "p:has(+ .nope)", "" },
+        .{ ".c:has(i), .b:has(.nope)", "w" },
+        .{ "div:not(:has(p))", "w" },
+        .{ ":has(:hover)", "" },
+        .{ "p:hover, p:focus-visible", "" },
+        .{ "p:not(:visited):not(:hover)", "xy" },
+        .{ "p::selection, p::-webkit-foo, p::part(x)", "" },
+        .{ "p::before:hover", "" },
+        .{ "a:has(b:has(c)), p", "" },
+        .{ "p:has()", "" },
+        .{ "p:has(::before)", "" },
+    };
+    for (cases) |case| {
+        const sheet = try std.fmt.allocPrint(testing.allocator, "{s} {{ text-indent: 16px }}", .{case[0]});
+        defer testing.allocator.free(sheet);
+        var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<div class='a'><section><p class='t'>x</p></section></div>" ++
+            "<div class='b'><p>y</p><span class='s'>z</span></div><div class='c'><i>w</i></div>", sheet);
+        defer b.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        for (b.blocks, 0..) |block, i| {
+            if (block.style.text_indent.em == 1) try out.appendSlice(testing.allocator, textOf(&b, i));
+        }
+        // `p, a:has(b:has(c))` is spoiled as a whole, so is `a:has(...), p`.
+        testing.expectEqualStrings(case[1], out.items) catch |err| {
+            std.debug.print("selector: {s}\n", .{case[0]});
+            return err;
+        };
+    }
 }
 
 fn buildOnce(gpa: std.mem.Allocator, p: *Publication) !void {
@@ -829,7 +870,7 @@ test "style sheets cannot take memory or time out of proportion" {
     const node: selector.Node = .{ .element = doc.root, .parent = null };
     var steps: u64 = 3;
     const tests: [100]selector.Test = @splat(.{ .class = "a" });
-    try testing.expect(!selector.matches(.{ .compounds = &.{.{ .tests = &tests, .combinator = .descendant }}, .specificity = 0 }, &node, &steps));
+    try testing.expect(!selector.matches(.{ .compounds = &.{.{ .tests = &tests, .combinator = .descendant }}, .specificity = 0 }, &node, &steps, null));
     try testing.expectEqual(0, steps);
 }
 

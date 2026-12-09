@@ -312,7 +312,7 @@ const Dummy = struct {
 /// The properties judged here, rather than by reading them into a field.
 fn judgedHere(property: Property) bool {
     return switch (property) {
-        .display, .font_family, .font_size, .font_weight, .font_style, .color, .text_align, .text_indent, .white_space, .visibility, .text_transform, .direction, .margin_top, .margin_right, .margin_bottom, .margin_left, .break_before, .break_after, .decoration_line, .decoration_style, .decoration_color, .decoration_thickness, .vertical_align, .quotes, .content, .counter_reset, .counter_set, .counter_increment => true,
+        .display, .font_family, .font_size, .font_weight, .font_style, .color, .text_align, .text_indent, .white_space, .visibility, .text_transform, .direction, .margin_top, .margin_right, .margin_bottom, .margin_left, .break_before, .break_after, .decoration_line, .decoration_style, .decoration_color, .decoration_thickness, .vertical_align, .quotes, .content, .counter_reset, .counter_set, .counter_increment, .page => true,
         .line_height, .letter_spacing, .word_spacing, .font_variant_caps, .font_stretch, .hyphens, .text_align_last, .word_break, .overflow_wrap, .line_break, .writing_mode, .text_orientation, .text_emphasis_style, .text_emphasis_color, .list_style_type, .list_style_position, .widows, .orphans, .tab_size, .border_collapse, .border_spacing, .caption_side => true,
         .padding_top, .padding_right, .padding_bottom, .padding_left, .border_top_width, .border_right_width, .border_bottom_width, .border_left_width, .border_top_style, .border_right_style, .border_bottom_style, .border_left_style, .border_top_color, .border_right_color, .border_bottom_color, .border_left_color, .background_color, .width, .height, .min_width, .min_height, .max_width, .max_height, .box_sizing, .float, .clear, .break_inside, .unicode_bidi => true,
         else => false,
@@ -417,6 +417,7 @@ pub fn valid(property: Property, value: []const css.Value, viewport: ?Viewport, 
             return true;
         },
         .list_style_type => return n == 1 and counterStyleName(v),
+        .page => return n == 1 and ident(v) != null and !isWide(v),
         else => {},
     }
     if (n != 1) return false;
@@ -459,7 +460,7 @@ pub fn valid(property: Property, value: []const css.Value, viewport: ?Viewport, 
         .clear => keywordOf(layout.Clear, v),
         .break_inside => keywordOf(layout.BreakInside, v) or word(v, &.{"avoid-region"}),
         .unicode_bidi => keywordOf(layout.UnicodeBidi, v) or word(v, &.{ "-webkit-isolate", "-moz-isolate", "-webkit-isolate-override", "-webkit-plaintext" }),
-        .display, .font_family, .font_style, .content, .counter_reset, .counter_set, .counter_increment, .quotes, .text_indent, .text_transform, .decoration_line, .text_emphasis_style, .border_spacing, .list_style_type => unreachable,
+        .display, .font_family, .font_style, .content, .counter_reset, .counter_set, .counter_increment, .quotes, .text_indent, .text_transform, .decoration_line, .text_emphasis_style, .border_spacing, .list_style_type, .page => unreachable,
         else => unreachable,
     };
 }

@@ -87,6 +87,8 @@ pub const Computed = struct {
     // Inherited.
     /// As written, for example `"Times New Roman", serif`; "" for the reader's.
     font_family: []const u8 = "",
+    /// The named page the element's box goes on (`page`); "" for `auto`. Not inherited.
+    page: []const u8 = "",
     font_size: f32 = 1,
     /// 100 to 900.
     font_weight: u16 = 400,
@@ -207,6 +209,7 @@ pub const Property = enum {
     text_emphasis_style,
     text_emphasis_color,
     list_style_type,
+    page,
     list_style_position,
     widows,
     orphans,
@@ -429,12 +432,74 @@ pub const Face = struct {
     base: u32,
 };
 
+/// A `@page` rule (CSS Paged Media 3). Margin boxes (`@top-center` and the
+/// others), `marks`, `bleed` and the page-based counters are not read.
+pub const PageRule = struct {
+    /// The name of the page it is for; "" for any.
+    name: []const u8 = "",
+    first: bool = false,
+    blank: bool = false,
+    side: enum { any, left, right } = .any,
+    /// Top, right, bottom and left; null for `auto` or not given.
+    margin: [4]?values.Length = @splat(null),
+    padding: [4]?values.Length = @splat(null),
+    /// Null for not given. A null length is `auto`.
+    size: ?struct { width: ?values.Length, height: ?values.Length, landscape: bool } = null,
+    background_color: ?Color = null,
+};
+
+const max_pages = 256;
 const max_faces = 256;
 const max_counter_styles = 256;
 const max_sources = 8;
 
 /// A family name from the start of `values`, up to a comma: one string, or
 /// identifiers joined by single spaces (§2.1.1). Null if it is neither.
+/// The `size` descriptor: `auto`, a landscape or portrait, a length or two,
+/// or a paper name with an orientation.
+fn pageSize(value: []const css.Value, units: Units) ?@FieldType(PageRule, "size") {
+    var width: ?values.Length = null;
+    var height: ?values.Length = null;
+    var landscape = false;
+    var lengths: usize = 0;
+    var named = false;
+    var any = false;
+    for (value) |v| {
+        if (isSpace(v)) continue;
+        any = true;
+        if (keyword(v)) |k| {
+            if (std.ascii.eqlIgnoreCase(k, "auto")) continue;
+            if (std.ascii.eqlIgnoreCase(k, "landscape")) {
+                landscape = true;
+                continue;
+            }
+            if (std.ascii.eqlIgnoreCase(k, "portrait")) continue;
+            // In millimetres, as the standard gives them.
+            const papers = [_]struct { []const u8, f32, f32 }{
+                .{ "a5", 148, 210 },        .{ "a4", 210, 297 },         .{ "a3", 297, 420 },     .{ "b5", 176, 250 },
+                .{ "b4", 250, 353 },        .{ "jis-b5", 182, 257 },     .{ "jis-b4", 257, 364 }, .{ "letter", 215.9, 279.4 },
+                .{ "legal", 215.9, 355.6 }, .{ "ledger", 279.4, 431.8 },
+            };
+            const found = for (papers) |p| {
+                if (std.ascii.eqlIgnoreCase(k, p[0])) break p;
+            } else return null;
+            if (named or lengths != 0) return null;
+            named = true;
+            const em = 96.0 / 25.4 / 16.0;
+            width = .{ .em = found[1] * em };
+            height = .{ .em = found[2] * em };
+            continue;
+        }
+        const l = values.length(v, units) orelse return null;
+        if (named or lengths == 2 or l == .percent) return null;
+        if (lengths == 0) width = l else height = l;
+        lengths += 1;
+    }
+    if (!any) return null;
+    if (lengths == 1) height = width;
+    return .{ .width = width, .height = height, .landscape = landscape };
+}
+
 fn familyName(a: mem.Allocator, list: []const css.Value) error{OutOfMemory}!?[]const u8 {
     var name: std.ArrayList(u8) = .empty;
     var words: usize = 0;
@@ -547,6 +612,8 @@ pub const Sheets = struct {
     faces: std.ArrayList(Face) = .empty,
     /// What `@counter-style` rules define, the last of a name winning.
     counter_styles: std.ArrayList(counters.Named) = .empty,
+    /// The `@page` rules, in order; later ones are the stronger of equal ones.
+    pages: std.ArrayList(PageRule) = .empty,
     /// Recorded in the faces of the next sheet added.
     base: u32 = 0,
     /// For `@media` conditions on size; set before adding the book's sheets.
@@ -699,6 +766,78 @@ pub const Sheets = struct {
         try s.counter_styles.append(s.a, .{ .name = try s.a.dupe(u8, given), .style = defined });
     }
 
+    fn addPage(s: *Sheets, rule: css.Rule) error{OutOfMemory}!void {
+        if (!rule.block) return;
+        // `@page name:first, :left { ... }`: a rule for each selector.
+        var selectors: std.ArrayList(PageRule) = .empty;
+        var current: PageRule = .{};
+        var started = false;
+        var at: usize = 0;
+        const items = rule.prelude;
+        while (at <= items.len) : (at += 1) {
+            if (at == items.len or (items[at] == .token and items[at].token.type == .comma)) {
+                if (!started and at != items.len) return;
+                if (started or items.len == 0) try selectors.append(s.a, current);
+                current = .{};
+                started = false;
+                continue;
+            }
+            const v = items[at];
+            if (isSpace(v)) continue;
+            started = true;
+            if (v == .token and v.token.type == .ident and current.name.len == 0) {
+                current.name = try s.a.dupe(u8, v.token.value);
+            } else if (v == .token and v.token.type == .colon and at + 1 < items.len and items[at + 1] == .token and items[at + 1].token.type == .ident) {
+                at += 1;
+                const pseudo = items[at].token.value;
+                if (std.ascii.eqlIgnoreCase(pseudo, "first")) {
+                    current.first = true;
+                } else if (std.ascii.eqlIgnoreCase(pseudo, "blank")) {
+                    current.blank = true;
+                } else if (std.ascii.eqlIgnoreCase(pseudo, "left")) {
+                    current.side = .left;
+                } else if (std.ascii.eqlIgnoreCase(pseudo, "right")) {
+                    current.side = .right;
+                } else return;
+            } else return;
+        }
+        if (selectors.items.len == 0) try selectors.append(s.a, .{});
+        // The declarations are the same for each.
+        var declared: PageRule = .{};
+        const units: Units = .{ .viewport = s.viewport };
+        for (rule.declarations) |d| {
+            if (std.ascii.eqlIgnoreCase(d.name, "size")) {
+                declared.size = pageSize(trim(d.value), units) orelse continue;
+                continue;
+            }
+            var list: std.ArrayList(Declaration) = .empty;
+            try expand(s.a, &list, d, s.viewport, false);
+            for (list.items) |x| {
+                if (x.value.len == 0) continue;
+                const margins = [_]Property{ .margin_top, .margin_right, .margin_bottom, .margin_left };
+                const paddings = [_]Property{ .padding_top, .padding_right, .padding_bottom, .padding_left };
+                for (margins, 0..) |p, i| if (x.property == p) {
+                    declared.margin[i] = values.length(trim(x.value)[0], units);
+                };
+                for (paddings, 0..) |p, i| if (x.property == p) {
+                    declared.padding[i] = values.length(trim(x.value)[0], units);
+                };
+                if (x.property == .background_color) declared.background_color = values.color(trim(x.value)[0]);
+            }
+        }
+        // A rule that sets nothing a reader uses is not kept.
+        if (std.meta.eql(declared, PageRule{})) return;
+        for (selectors.items) |sel| {
+            if (s.pages.items.len >= max_pages) return;
+            var out = declared;
+            out.name = sel.name;
+            out.first = sel.first;
+            out.blank = sel.blank;
+            out.side = sel.side;
+            try s.pages.append(s.a, out);
+        }
+    }
+
     fn addFace(s: *Sheets, declarations: []const css.Declaration) error{OutOfMemory}!void {
         if (s.faces.items.len >= max_faces) return;
         var face: Face = .{ .family = "", .weight_min = 400, .weight_max = 400, .slant = .normal, .sources = &.{}, .base = s.base };
@@ -786,6 +925,7 @@ pub const Sheets = struct {
         inside.depth += 1;
         if (std.ascii.eqlIgnoreCase(rule.name, "font-face")) return s.addFace(rule.declarations);
         if (std.ascii.eqlIgnoreCase(rule.name, "counter-style")) return s.addCounterStyle(rule);
+        if (std.ascii.eqlIgnoreCase(rule.name, "page")) return s.addPage(rule);
         if (std.ascii.eqlIgnoreCase(rule.name, "media")) {
             if (!media.matches(rule.prelude, s.viewport)) return;
         } else if (std.ascii.eqlIgnoreCase(rule.name, "supports")) {
@@ -1028,6 +1168,7 @@ pub const Sheets = struct {
         }
         // These may point into a parse that ends with this call.
         if (out.font_family.ptr != parent.font_family.ptr) out.font_family = try s.keep(out.font_family);
+        if (out.page.ptr != parent.page.ptr and out.page.len != 0) out.page = try s.keep(out.page[0..@min(out.page.len, max_family)]);
         const string = &out.typography.list_style_string;
         if (string.ptr != parent.typography.list_style_string.ptr) {
             string.* = try s.keep(string.*[0..@min(string.len, max_family)]);
@@ -1757,7 +1898,7 @@ fn isInherited(property: Property) bool {
     return switch (property) {
         .display, .margin_top, .margin_right, .margin_bottom, .margin_left, .break_before, .break_after => false,
         .decoration_line, .decoration_style, .decoration_color, .decoration_thickness, .vertical_align => false,
-        .content, .counter_reset, .counter_set, .counter_increment => false,
+        .content, .counter_reset, .counter_set, .counter_increment, .page => false,
         inline else => |p| !@hasField(Box, @tagName(p)),
     };
 }
@@ -1812,6 +1953,7 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
     switch (property) {
         .quotes => out.quotes = if (keyword(v) != null and std.ascii.eqlIgnoreCase(keyword(v).?, "auto")) null else value,
         .content => out.content = value,
+        .page => out.page = if (keyword(v)) |k| (if (std.ascii.eqlIgnoreCase(k, "auto")) "" else k) else "",
         .counter_reset => out.counter_reset = value,
         .counter_set => out.counter_set = value,
         .counter_increment => out.counter_increment = value,

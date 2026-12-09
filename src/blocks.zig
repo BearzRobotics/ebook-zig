@@ -189,6 +189,8 @@ pub const Blocks = struct {
     fonts: []const Font = &.{},
     /// Outer ones first.
     containers: []const Container = &.{},
+    /// The `@page` rules of the document's style sheets, in order.
+    pages: []const style.PageRule = &.{},
 
     /// The note a `noteref` link's fragment names.
     pub fn note(b: *const Blocks, id: []const u8) ?Note {
@@ -269,12 +271,17 @@ pub fn build(gpa: mem.Allocator, p: *Publication, resource: u32, diag: ?*Diagnos
     b.sheets.viewport = p.viewport;
     try b.collectSheets(parsed.document.root, 0);
     try b.collectFonts();
+    for (b.sheets.pages.items) |page| {
+        var own = page;
+        own.name = try b.a.dupe(u8, page.name);
+        try b.pages.append(b.a, own);
+    }
     const root: style.selector.Node = .{ .element = parsed.document.root, .parent = null };
     try b.element(&root, .{ .computed = .{} }, 0);
     try b.close();
     try b.placeAnchors();
 
-    return .{ .arena = arena, .text = b.text.items, .blocks = b.blocks.items, .anchors = b.anchors.items, .notes = b.notes.items, .fonts = b.fonts.items, .containers = b.containers.items };
+    return .{ .arena = arena, .text = b.text.items, .blocks = b.blocks.items, .anchors = b.anchors.items, .notes = b.notes.items, .fonts = b.fonts.items, .containers = b.containers.items, .pages = b.pages.items };
 }
 
 /// What the blocks made inside an element are.
@@ -368,6 +375,7 @@ const Builder = struct {
     /// Lists of values that repeat, one copy each, in what is returned.
     lists: std.StringHashMapUnmanaged([]const u8) = .empty,
     fonts: std.ArrayList(Font) = .empty,
+    pages: std.ArrayList(style.PageRule) = .empty,
     /// The case-folded family of each of `fonts`.
     font_keys: std.ArrayList([]const u8) = .empty,
     font_choices: std.AutoHashMapUnmanaged(Wanted, ?u32) = .empty,
@@ -824,6 +832,7 @@ const Builder = struct {
     fn plainStyle(b: *Builder, computed: style.Computed) OOM!style.Computed {
         var out = computed;
         out.font_family = try b.intern(out.font_family);
+        out.page = try b.intern(out.page);
         out.typography.list_style_string = try b.intern(out.typography.list_style_string);
         out.custom = null;
         out.quotes = null;

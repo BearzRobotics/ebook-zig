@@ -959,3 +959,27 @@ test "@counter-style, the standard's other styles and symbols()" {
     // A style that is not valid is no style: its name is written in decimal.
     try testing.expectEqualStrings("1.", b.blocks[6].marker);
 }
+
+test "@page rules and the page property" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<p class='w'>a</p><p>b</p>",
+        \\@page { margin: 1em 2em; size: A4 landscape }
+        \\@page wide:first, :left { margin-top: 5%; size: 10em; background: #eee }
+        \\@page :bogus { margin: 9em }
+        \\@page { size: 1em 2em 3em }
+        \\.w { page: wide }
+    );
+    defer b.deinit();
+    try testing.expectEqual(3, b.pages.len);
+    try testing.expectEqual(1, b.pages[0].margin[0].?.em);
+    try testing.expectEqual(2, b.pages[0].margin[1].?.em);
+    try testing.expect(b.pages[0].size.?.landscape);
+    try testing.expectEqualStrings("wide", b.pages[1].name);
+    try testing.expect(b.pages[1].first);
+    try testing.expectEqual(5, b.pages[1].margin[0].?.percent);
+    try testing.expectEqual(10, b.pages[1].size.?.width.?.em);
+    try testing.expectEqual(10, b.pages[1].size.?.height.?.em);
+    try testing.expect(b.pages[1].background_color != null);
+    try testing.expectEqual(.left, b.pages[2].side);
+    try testing.expectEqualStrings("wide", b.blocks[0].style.page);
+    try testing.expectEqualStrings("", b.blocks[1].style.page);
+}

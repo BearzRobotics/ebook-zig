@@ -53,3 +53,10 @@ by a model, not a person.
   repo, report counts only: `tests/survey.sh DIR [epub|mobi]`.
 - Public test books: `tests/fetch-corpus.sh`; checksums in
   `tests/corpus/SHA256SUMS`.
+
+## CSS: positioning, flex, columns, backgrounds, logical properties (branch `css`, local)
+
+- New: `src/style/{types,grammar,shorthand}.zig`; ~90 properties (positioning, flex, grid placement, columns, shadows, filters, font features, multi-layer backgrounds). Logical properties resolve to physical ones by writing mode and direction. `Box.formatting` comes from `display`. Flex, grid, positioned, floated and sized blocks are now reported as `Container`s.
+- Behaviour changes for consumers: declarations whose value the property does not take are dropped (the earlier valid one wins); one invalid selector voids the whole rule; `Length.mixed`; `selector.matches` takes a step counter; generated runs (`Run.generated`).
+- WPT harness (scratchpad, not in repo): remaining gaps are `color()`, `color-mix()`, relative colours, system colours, `@counter-style`, `@page`, container queries, `font` shorthand details, `font-palette`, `text-autospace`.
+- Not pushed: commits 4d443c7, 9acf3b4, 230de38 are local. Ask the user before pushing.

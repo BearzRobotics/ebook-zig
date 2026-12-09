@@ -921,3 +921,18 @@ test "of two rules for the same face the later one is used" {
     defer b.deinit();
     try testing.expectEqual(1, b.fonts[b.blocks[0].runs[0].font.?].resource);
 }
+
+test "shorthands for flex, columns, overflow and logical properties" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<div class='a'><p>x</p></div><div class='b'><p>y</p></div>",
+        \\.a { display: flex; flex: 2 3 10px; overflow: hidden auto; columns: 3; gap: 4px 8px; margin-inline-start: 5px }
+        \\.b { writing-mode: vertical-rl; margin-block-start: 7px; flex: 1 2 3 4 }
+    );
+    defer b.deinit();
+    const a = b.containers[0].box;
+    try testing.expectEqual(.flex, a.formatting);
+    try testing.expectEqual(2, a.flex_grow);
+    try testing.expectEqual(.hidden, a.overflow_x);
+    try testing.expectEqual(.auto, a.overflow_y);
+    try testing.expectEqual(3, a.column_count.?);
+    try testing.expect(a.row_gap != null and a.column_gap != null);
+}

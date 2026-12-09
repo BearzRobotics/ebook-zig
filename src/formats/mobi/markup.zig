@@ -321,6 +321,49 @@ const Converter = struct {
         try c.out.print(c.a, "<a id=\"filepos-{d}\"/>", .{n});
     }
 
+    /// Elements that a start tag ends when one is the open element nearest to
+    /// it (HTML Standard §13.2.6.4.7 "in body", for the elements old MOBI text
+    /// leaves open: paragraphs, list items, definitions, headings, table parts
+    /// and options). An open `<p>` under inline elements such as `<b>` is left
+    /// open; a browser would close it and reopen them.
+    fn impliedEnds(c: *Converter, name: []const u8) mem.Allocator.Error!void {
+        const ends_p = [_][]const u8{
+            "address", "article", "aside",   "blockquote", "center", "details", "dialog", "dir",    "div",     "dl",  "fieldset", "figcaption", "figure", "footer",
+            "form",    "h1",      "h2",      "h3",         "h4",     "h5",      "h6",     "header", "hgroup",  "hr",  "main",     "menu",       "nav",    "ol",
+            "p",       "pre",     "section", "summary",    "ul",     "li",      "dd",     "dt",     "listing", "xmp",
+        };
+        var closes: []const []const u8 = &.{};
+        const heading = name.len == 2 and name[0] == 'h' and name[1] >= '1' and name[1] <= '6';
+        if (mem.eql(u8, name, "li")) {
+            closes = &.{ "p", "li" };
+        } else if (mem.eql(u8, name, "dt") or mem.eql(u8, name, "dd")) {
+            closes = &.{ "p", "dt", "dd" };
+        } else if (mem.eql(u8, name, "tr")) {
+            closes = &.{ "td", "th", "tr" };
+        } else if (mem.eql(u8, name, "td") or mem.eql(u8, name, "th")) {
+            closes = &.{ "td", "th" };
+        } else if (mem.eql(u8, name, "thead") or mem.eql(u8, name, "tbody") or mem.eql(u8, name, "tfoot")) {
+            closes = &.{ "td", "th", "tr", "thead", "tbody", "tfoot" };
+        } else if (mem.eql(u8, name, "option")) {
+            closes = &.{"option"};
+        } else if (heading) {
+            closes = &.{ "p", "h1", "h2", "h3", "h4", "h5", "h6" };
+        } else for (ends_p) |b| if (mem.eql(u8, b, name)) {
+            closes = &.{"p"};
+            break;
+        };
+        while (c.stack.items.len != 0) {
+            const top = c.stack.items[c.stack.items.len - 1];
+            const open = c.names.items[top.start..][0..top.len];
+            const found = for (closes) |x| {
+                if (mem.eql(u8, x, open)) break true;
+            } else false;
+            if (!found) return;
+            c.stats.auto_closed += 1;
+            try c.closeTop();
+        }
+    }
+
     fn startTag(c: *Converter, raw_name: []const u8, self_closing: bool, attrs: []const Attr) Error!void {
         var lower_buf: [max_name]u8 = undefined;
         if (raw_name.len > max_name) return;
@@ -333,6 +376,7 @@ const Converter = struct {
         if (mem.eql(u8, name, "guide")) return;
         if (mem.eql(u8, name, "reference")) return c.guideRef(attrs);
         if (c.in_head) return; // title, meta, link and the like
+        try c.impliedEnds(name);
 
         var emit_name: []const u8 = name;
         var class_buf: [max_name + 8]u8 = undefined;
@@ -824,4 +868,15 @@ test "fuzz: output is always well-formed XML" {
             d.deinit();
         }
     }
+}
+
+test "a start tag ends the paragraph, item or cell left open before it" {
+    var x = try convertTest("<p>a<p>b<div>c</div><ul><li>d<li>e</ul><table><tr><td>f<td>g<tr><td>h</table><h1>t<h2>u", .utf8);
+    defer x.deinit();
+    try testing.expectEqualStrings("<p>a</p><p>b</p><div>c</div><ul><li>d</li><li>e</li></ul><table><tr><td>f</td><td>g</td></tr><tr><td>h</td></tr></table><h1>t</h1><h2>u</h2>", body(&x));
+    try testing.expectEqual(@as(u32, 0), x.stats.unmatched_end_tags);
+    // A paragraph under a `<b>` is left as it was.
+    var y = try convertTest("<p><b>a<p>b</b>", .utf8);
+    defer y.deinit();
+    try testing.expectEqualStrings("<p><b>a<p>b</p></b></p>", body(&y));
 }

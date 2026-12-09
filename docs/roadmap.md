@@ -67,7 +67,7 @@ Proposed order; nothing is scheduled.
    layout, positioning, flex, grid, columns and background properties and
    their shorthands, logical properties, nesting, layers, `@supports`,
    pseudo-elements, counters, `@counter-style`, `@page`. Every counter
-   style of Counter Styles 3 is read. Left: `@page` margin boxes, `@container`, transforms and animations, `unicode-range`,
+   style of Counter Styles 3 is read. Transforms, filters, transitions, animations and containment are read (checked, not run). Left: `@page` margin boxes, `@container` rules, `unicode-range`,
    `local()` fonts, and a comparison with a browser. LibCSS (decision 0007) is
    not needed.
 4. MOBI markup repair: done 2026-12-09. A start tag now ends an open `<p>`, `<li>`,

@@ -12,6 +12,7 @@ const values = @import("values.zig");
 pub const types = @import("types.zig");
 pub const grammar = @import("grammar.zig");
 const counters = @import("counters.zig");
+const effects = @import("effects.zig");
 const Length = values.Length;
 const Color = values.Color;
 const Units = values.Units;
@@ -123,6 +124,11 @@ pub const Typography = struct {
     text_combine_upright: types.CombineUpright = .none,
     text_spacing_trim: types.SpacingTrim = .normal,
     list_style_image: types.Image = .{ .kind = .none, .text = "" },
+    /// As above; these are inherited.
+    font_palette: []const u8 = "",
+    font_variant_alternates: []const u8 = "",
+    cursor: []const u8 = "",
+    pointer_events: []const u8 = "",
 };
 
 pub const BorderStyle = enum { none, hidden, dotted, dashed, solid, double, groove, ridge, inset, outset };
@@ -240,6 +246,44 @@ pub const Box = struct {
     box_decoration_break: types.BoxDecorationBreak = .slice,
     container_type: types.ContainerType = .normal,
     interpolate_size: types.InterpolateSize = .numeric_only,
+    /// The text of a value of one of the properties of `effects.zig`; "" is the
+    /// initial value.
+    transform: []const u8 = "",
+    transform_origin: []const u8 = "",
+    transform_box: []const u8 = "",
+    transform_style: []const u8 = "",
+    translate: []const u8 = "",
+    rotate: []const u8 = "",
+    scale: []const u8 = "",
+    perspective: []const u8 = "",
+    perspective_origin: []const u8 = "",
+    backface_visibility: []const u8 = "",
+    filter: []const u8 = "",
+    backdrop_filter: []const u8 = "",
+    clip_path: []const u8 = "",
+    will_change: []const u8 = "",
+    contain: []const u8 = "",
+    content_visibility: []const u8 = "",
+    margin_trim: []const u8 = "",
+    container_name: []const u8 = "",
+    mix_blend_mode: []const u8 = "",
+    isolation: []const u8 = "",
+    transition_property: []const u8 = "",
+    transition_duration: []const u8 = "",
+    transition_delay: []const u8 = "",
+    transition_timing_function: []const u8 = "",
+    transition_behavior: []const u8 = "",
+    animation_name: []const u8 = "",
+    animation_duration: []const u8 = "",
+    animation_delay: []const u8 = "",
+    animation_timing_function: []const u8 = "",
+    animation_iteration_count: []const u8 = "",
+    animation_direction: []const u8 = "",
+    animation_fill_mode: []const u8 = "",
+    animation_play_state: []const u8 = "",
+    animation_composition: []const u8 = "",
+    animation_timeline: []const u8 = "",
+    user_select: []const u8 = "",
 
     /// Whether the layout needs to know about the box: it draws something,
     /// takes part in flex, grid, column or positioned layout, has a size or
@@ -469,6 +513,10 @@ pub fn set(comptime name: []const u8, out: anytype, list: []const css.Value, uni
         return true;
     } else if (comptime eql(u8, name, "aspect_ratio")) {
         field.* = grammar.aspectRatio(parts orelse return false) orelse return false;
+        return true;
+    } else if (comptime effects.handles(name)) {
+        if (!effects.valid(name, list, units)) return false;
+        field.* = try grammar.text(sink, list);
         return true;
     } else if (comptime std.mem.startsWith(u8, name, "grid_")) {
         const p = parts orelse return false;

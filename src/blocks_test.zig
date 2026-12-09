@@ -1021,3 +1021,39 @@ test "baselines, container-type, box-decoration-break and text-autospace" {
     try testing.expectEqual(.no_autospace, s.typography.text_autospace);
     try testing.expectEqual(.allow_keywords, s.box.interpolate_size);
 }
+
+test "transforms, filters, transitions, animations and containment are read" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<p>a</p><p>b</p><p>c</p>",
+        \\p:nth-child(1) { transform: translate(10px, 20px) rotate(45deg); transform: wobble(1); filter: blur(2px); will-change: transform, opacity; contain: layout paint; cursor: url(a.cur) 1 2, pointer; font-palette: --brand }
+        \\p:nth-child(2) { transition: opacity 1s ease-in 0.5s, transform 2s; animation: spin 3s linear infinite alternate; container: sidebar / inline-size; margin-trim: block-start }
+        \\p:nth-child(3) { transition: 1s 2s 3s; animation: bogus bogus2 1s; container: a b / size; rotate: x 45deg; scale: 2 }
+    );
+    defer b.deinit();
+    const one = b.blocks[0].style;
+    // The invalid declaration is dropped, so the earlier one stands.
+    try testing.expectEqualStrings("translate(10px, 20px) rotate(45deg)", one.box.transform);
+    try testing.expectEqualStrings("blur(2px)", one.box.filter);
+    try testing.expectEqualStrings("transform, opacity", one.box.will_change);
+    try testing.expectEqualStrings("layout paint", one.box.contain);
+    try testing.expectEqualStrings("url(a.cur) 1 2, pointer", one.typography.cursor);
+    try testing.expectEqualStrings("--brand", one.typography.font_palette);
+    const two = b.blocks[1].style;
+    try testing.expectEqualStrings("opacity,transform", two.box.transition_property);
+    try testing.expectEqualStrings("1s,2s", two.box.transition_duration);
+    try testing.expectEqualStrings("ease-in,ease", two.box.transition_timing_function);
+    try testing.expectEqualStrings("0.5s,0s", two.box.transition_delay);
+    try testing.expectEqualStrings("spin", two.box.animation_name);
+    try testing.expectEqualStrings("infinite", two.box.animation_iteration_count);
+    try testing.expectEqualStrings("alternate", two.box.animation_direction);
+    try testing.expectEqualStrings("sidebar", two.box.container_name);
+    try testing.expectEqual(.inline_size, two.box.container_type);
+    try testing.expectEqualStrings("block-start", two.box.margin_trim);
+    const three = b.blocks[2].style;
+    // Three times, or two names, are more than a layer holds.
+    try testing.expectEqualStrings("", three.box.transition_property);
+    try testing.expectEqualStrings("", three.box.animation_name);
+    try testing.expectEqualStrings("a b", three.box.container_name);
+    try testing.expectEqual(.size, three.box.container_type);
+    try testing.expectEqualStrings("x 45deg", three.box.rotate);
+    try testing.expectEqualStrings("2", three.box.scale);
+}

@@ -113,6 +113,9 @@ pub fn tags(name: []const u8) ?[]const Property {
     for (triples) |t| if (std.ascii.eqlIgnoreCase(name, t[0])) return t[1];
     for (others) |o| if (std.ascii.eqlIgnoreCase(name, o[0])) return o[1];
     if (std.ascii.eqlIgnoreCase(name, "white-space")) return &.{ .white_space, .white_space_collapse, .text_wrap_mode };
+    if (std.ascii.eqlIgnoreCase(name, "transition")) return &transition_longhands;
+    if (std.ascii.eqlIgnoreCase(name, "animation")) return &animation_longhands;
+    if (std.ascii.eqlIgnoreCase(name, "container")) return &.{ .container_name, .container_type };
     return null;
 }
 
@@ -234,6 +237,149 @@ pub fn logicalOf(p: Property) ?Logical {
     return null;
 }
 
+// ------------------------------------------------- transitions, animations
+
+const transition_longhands = [_]Property{ .transition_property, .transition_duration, .transition_timing_function, .transition_delay, .transition_behavior };
+const animation_longhands = [_]Property{
+    .animation_duration,  .animation_timing_function, .animation_delay, .animation_iteration_count, .animation_direction,
+    .animation_fill_mode, .animation_play_state,      .animation_name,  .animation_composition,     .animation_timeline,
+};
+
+const LayerKind = enum { transition, animation };
+
+const time_zero: css.Value = .{ .token = .{ .type = .dimension, .start = 0, .end = 0, .value = "s", .number = 0, .repr = "0" } };
+
+fn isTime(v: css.Value) bool {
+    if (v != .token or v.token.type != .dimension) return false;
+    return std.ascii.eqlIgnoreCase(v.token.value, "s") or std.ascii.eqlIgnoreCase(v.token.value, "ms");
+}
+
+fn isEasing(v: css.Value) bool {
+    if (word(v, &.{ "ease", "ease-in", "ease-out", "ease-in-out", "linear", "step-start", "step-end" })) return true;
+    if (v != .group or v.group.open != .function) return false;
+    return grammar.word(identValue(v.group.name), &.{ "cubic-bezier", "steps", "linear" });
+}
+
+/// `transition` and `animation` (Transitions 1 §2.3, Animations 1 §3.9): comma
+/// separated layers, each a few parts in any order. Each longhand gets one list
+/// with an item for every layer; a part a layer does not give is the
+/// longhand's initial value. One layer that does not fit and nothing is set.
+fn layered(a: mem.Allocator, list: *List, longhands: []const Property, kind: LayerKind, value: []const css.Value, parts: []const usize, important: bool) Error!void {
+    if (parts.len == 0) return;
+    if (wide(value, parts)) |w| {
+        for (longhands) |p| try append(a, list, p, w, important);
+        return;
+    }
+    const n = longhands.len;
+    var out: [10]std.ArrayList(css.Value) = @splat(.empty);
+    var at: usize = 0;
+    var layers: usize = 0;
+    while (at <= parts.len) {
+        var end = at;
+        while (end < parts.len and !grammar.isComma(value[parts[end]])) end += 1;
+        if (end == at) return;
+        layers += 1;
+        if (layers > 32) return;
+        // What this layer says, by slot.
+        var given: [10]?css.Value = @splat(null);
+        var times: usize = 0;
+        for (parts[at..end]) |i| {
+            const v = value[i];
+            const slot: usize = switch (kind) {
+                .transition => blk: {
+                    if (isTime(v)) {
+                        times += 1;
+                        if (times > 2) return;
+                        break :blk if (times == 1) 1 else 3;
+                    }
+                    if (isEasing(v)) break :blk 2;
+                    if (word(v, &.{ "normal", "allow-discrete" })) break :blk 4;
+                    if (grammar.ident(v) != null) break :blk 0;
+                    return;
+                },
+                .animation => blk: {
+                    if (isTime(v)) {
+                        times += 1;
+                        if (times > 2) return;
+                        break :blk if (times == 1) 0 else 2;
+                    }
+                    if (isEasing(v)) break :blk 1;
+                    if (word(v, &.{"infinite"}) or (v == .token and v.token.type == .number)) break :blk 3;
+                    if (word(v, &.{ "normal", "reverse", "alternate", "alternate-reverse" })) break :blk 4;
+                    if (word(v, &.{ "forwards", "backwards", "both" })) break :blk 5;
+                    if (word(v, &.{ "running", "paused" })) break :blk 6;
+                    if (word(v, &.{"none"}) or grammar.ident(v) != null or (v == .token and v.token.type == .string)) break :blk 7;
+                    return;
+                },
+            };
+            if (given[slot] != null) return;
+            given[slot] = v;
+        }
+        for (0..n) |slot| {
+            const default: css.Value = switch (kind) {
+                .transition => switch (slot) {
+                    0 => identValue("all"),
+                    1, 3 => time_zero,
+                    2 => identValue("ease"),
+                    else => identValue("normal"),
+                },
+                .animation => switch (slot) {
+                    0 => identValue("auto"),
+                    1 => identValue("ease"),
+                    2 => time_zero,
+                    3 => numberValue(1),
+                    4 => identValue("normal"),
+                    5 => identValue("none"),
+                    6 => identValue("running"),
+                    7 => identValue("none"),
+                    8 => identValue("replace"),
+                    else => identValue("auto"),
+                },
+            };
+            if (layers > 1) try out[slot].append(a, comma);
+            try out[slot].append(a, given[slot] orelse default);
+        }
+        at = end + 1;
+        if (end == parts.len) break;
+    }
+    for (longhands, 0..) |p, slot| try append(a, list, p, out[slot].items, important);
+}
+
+const normal_value = [_]css.Value{identValue("normal")};
+
+/// `container: <name> [ / <type> ]?`.
+fn container(a: mem.Allocator, list: *List, value: []const css.Value, parts: []const usize, important: bool) Error!void {
+    if (parts.len == 0) return;
+    if (wide(value, parts)) |w| {
+        try append(a, list, .container_name, w, important);
+        try append(a, list, .container_type, w, important);
+        return;
+    }
+    var slash: ?usize = null;
+    for (parts, 0..) |at, i| {
+        const v = value[at];
+        if (v == .token and v.token.type == .delim and v.token.value.len == 1 and v.token.value[0] == '/') {
+            if (slash != null) return;
+            slash = i;
+        }
+    }
+    const names = parts[0 .. slash orelse parts.len];
+    if (names.len == 0) return;
+    var name: std.ArrayList(css.Value) = .empty;
+    for (names, 0..) |at, i| {
+        if (i != 0) try name.append(a, .{ .token = .{ .type = .whitespace, .start = 0, .end = 0 } });
+        try name.append(a, value[at]);
+    }
+    try append(a, list, .container_name, name.items, important);
+    if (slash) |s| {
+        const type_parts = parts[s + 1 ..];
+        if (type_parts.len == 0) return;
+        var kind: std.ArrayList(css.Value) = .empty;
+        for (type_parts) |at| try kind.append(a, value[at]);
+        try append(a, list, .container_type, kind.items, important);
+    } else try append(a, list, .container_type, &normal_value, important);
+}
+
 // ---------------------------------------------------------------- split
 
 fn append(a: mem.Allocator, list: *List, property: Property, value: []const css.Value, important: bool) Error!void {
@@ -253,6 +399,18 @@ fn joined(a: mem.Allocator, lists: []const []const css.Value) Error![]const css.
 /// Sets what the shorthand `name` sets; false if it is not one of these.
 pub fn split(a: mem.Allocator, list: *List, name: []const u8, value: []const css.Value, parts: []const usize, important: bool) Error!bool {
     const eql = std.ascii.eqlIgnoreCase;
+    if (eql(name, "transition")) {
+        try layered(a, list, &transition_longhands, .transition, value, parts, important);
+        return true;
+    }
+    if (eql(name, "animation")) {
+        try layered(a, list, &animation_longhands, .animation, value, parts, important);
+        return true;
+    }
+    if (eql(name, "container")) {
+        try container(a, list, value, parts, important);
+        return true;
+    }
     if (eql(name, "all")) {
         if (parts.len == 1 and isWide(value[parts[0]])) {
             for (std.enums.values(Property)) |p| {

@@ -82,10 +82,32 @@ pub const Font = struct {
     weight_min: u16,
     weight_max: u16,
     slant: style.Slant,
+    /// The widths it is for, as percentages of the normal width.
+    stretch_min: f32 = 100,
+    stretch_max: f32 = 100,
+    /// The code points it is for, as pairs from and to, both included; none
+    /// for all of them.
+    unicode_ranges: []const [2]u32 = &.{},
+    /// The installed fonts the rule offers (`local()`), which a reader may use
+    /// instead of loading the file.
+    locals: []const []const u8 = &.{},
     /// Entries with the same number come from one rule: other files for the
     /// same face, best first, for a reader that cannot load the first.
     face: u32,
+
+    /// Whether the font is for the code point (`unicode-range`).
+    pub fn covers(f: Font, cp: u21) bool {
+        if (f.unicode_ranges.len == 0) return true;
+        for (f.unicode_ranges) |r| if (cp >= r[0] and cp <= r[1]) return true;
+        return false;
+    }
 };
+
+fn dupeStrings(a: mem.Allocator, list: []const []const u8) mem.Allocator.Error![]const []const u8 {
+    const out = try a.alloc([]const u8, list.len);
+    for (list, out) |from, *to| to.* = try a.dupe(u8, from);
+    return out;
+}
 
 /// A cell of a table row. In `text` cells are separated by tabs.
 pub const Cell = struct {
@@ -191,6 +213,25 @@ pub const Blocks = struct {
     containers: []const Container = &.{},
     /// The `@page` rules of the document's style sheets, in order.
     pages: []const style.PageRule = &.{},
+
+    /// The font to draw `cp` with where a run was given `font` (an index into
+    /// `fonts`): that one if its `unicode-range` has the code point, else one
+    /// of the same family, slant, weight and width that has it. Null if none
+    /// of them do, and the reader's own fonts are for it.
+    pub fn fontCovering(b: *const Blocks, font: u32, cp: u21) ?u32 {
+        const chosen = b.fonts[font];
+        if (chosen.covers(cp)) return font;
+        var i = b.fonts.len;
+        while (i != 0) {
+            i -= 1;
+            const f = b.fonts[i];
+            if (f.slant != chosen.slant or f.weight_min != chosen.weight_min or f.weight_max != chosen.weight_max) continue;
+            if (f.stretch_min != chosen.stretch_min or f.stretch_max != chosen.stretch_max) continue;
+            if (!std.ascii.eqlIgnoreCase(f.family, chosen.family)) continue;
+            if (f.covers(cp)) return @intCast(i);
+        }
+        return null;
+    }
 
     /// The note a `noteref` link's fragment names.
     pub fn note(b: *const Blocks, id: []const u8) ?Note {
@@ -396,6 +437,10 @@ const Builder = struct {
                     .weight_min = face.weight_min,
                     .weight_max = face.weight_max,
                     .slant = face.slant,
+                    .stretch_min = face.stretch_min,
+                    .stretch_max = face.stretch_max,
+                    .unicode_ranges = try b.a.dupe([2]u32, face.unicode_ranges),
+                    .locals = try dupeStrings(b.a, face.locals),
                     .face = @intCast(number),
                 });
             }

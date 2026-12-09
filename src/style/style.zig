@@ -466,13 +466,22 @@ const max_rule_nesting = 8;
 pub const Slant = enum { normal, italic, oblique };
 
 /// An `@font-face` rule (CSS Fonts 4 §4), as far as it is read: the family,
-/// where the font is, and the weights and slant it is for. `unicode-range`,
-/// `font-stretch` and `local()` sources are not read.
+/// where the font is, the weights, widths and slant it is for, the characters
+/// it is for, and the installed fonts (`local()`) it names. Descriptors that
+/// are not valid are ignored, as the rest of the rule stands.
 pub const Face = struct {
     family: []const u8,
     weight_min: u16,
     weight_max: u16,
     slant: Slant,
+    /// The widths it is for, as percentages of the normal width.
+    stretch_min: f32 = 100,
+    stretch_max: f32 = 100,
+    /// The code points it is for, as pairs from and to, both included; none
+    /// for all of them (`U+0-10FFFF`).
+    unicode_ranges: []const [2]u32 = &.{},
+    /// The names of the installed fonts the rule offers, as written.
+    locals: []const []const u8 = &.{},
     /// The `url()` sources, best first, as written.
     sources: []const []const u8,
     /// What the URLs are relative to: `Sheets.base` when the sheet was added.
@@ -497,6 +506,7 @@ pub const PageRule = struct {
 
 const max_pages = 256;
 const max_faces = 256;
+const max_unicode_ranges = 256;
 const max_counter_styles = 256;
 const max_sources = 8;
 
@@ -584,6 +594,19 @@ fn usableFormat(v: css.Value) bool {
         return eqlAny(name, &.{ "opentype", "truetype", "woff", "woff2", "collection" });
     }
     return false;
+}
+
+/// The name in `local("name")` or `local(name words)`.
+fn localName(v: css.Value) ?[]const u8 {
+    if (v != .group or v.group.open != .function or !std.ascii.eqlIgnoreCase(v.group.name, "local")) return null;
+    // A name of several unquoted words is not kept: it would need joining.
+    var found: ?[]const u8 = null;
+    for (v.group.values) |inner| {
+        if (isSpace(inner)) continue;
+        if (found != null) return null;
+        if (inner == .token and (inner.token.type == .string or inner.token.type == .ident)) found = inner.token.value else return null;
+    }
+    return found;
 }
 
 fn sourceUrl(v: css.Value) ?[]const u8 {
@@ -911,13 +934,41 @@ pub const Sheets = struct {
                     face.weight_min = @min(weights[0], weights[n - 1]);
                     face.weight_max = @max(weights[0], weights[n - 1]);
                 }
+            } else if (std.ascii.eqlIgnoreCase(d.name, "font-stretch")) {
+                var widths: [2]f32 = undefined;
+                var n: usize = 0;
+                for (value) |v| {
+                    if (isSpace(v)) continue;
+                    if (n == 2) break;
+                    widths[n] = layout.stretch(v) orelse break;
+                    n += 1;
+                } else if (n != 0) {
+                    face.stretch_min = @min(widths[0], widths[n - 1]);
+                    face.stretch_max = @max(widths[0], widths[n - 1]);
+                }
+            } else if (std.ascii.eqlIgnoreCase(d.name, "unicode-range")) {
+                var ranges: std.ArrayList([2]u32) = .empty;
+                var ok = true;
+                for (value) |v| {
+                    if (isSpace(v) or (v == .token and v.token.type == .comma)) continue;
+                    if (v != .token or v.token.type != .unicode_range or v.token.range_start > v.token.range_end or v.token.range_end > 0x10FFFF or ranges.items.len >= max_unicode_ranges) {
+                        ok = false;
+                        break;
+                    }
+                    try ranges.append(s.a, .{ v.token.range_start, v.token.range_end });
+                }
+                if (ok and ranges.items.len != 0) face.unicode_ranges = ranges.items;
             } else if (std.ascii.eqlIgnoreCase(d.name, "src")) {
                 var sources: std.ArrayList([]const u8) = .empty;
+                var locals: std.ArrayList([]const u8) = .empty;
                 var url: ?[]const u8 = null;
                 var usable = true;
                 for (value, 0..) |v, i| {
                     const comma = v == .token and v.token.type == .comma;
                     if (!comma) {
+                        if (localName(v)) |found| {
+                            if (locals.items.len < max_sources) try locals.append(s.a, found);
+                        }
                         if (sourceUrl(v)) |found| url = found;
                         if (!usableFormat(v)) usable = false;
                     }
@@ -928,6 +979,7 @@ pub const Sheets = struct {
                     }
                 }
                 face.sources = sources.items;
+                face.locals = locals.items;
             }
         }
         if (face.family.len != 0 and face.sources.len != 0) try s.faces.append(s.a, face);

@@ -1057,3 +1057,27 @@ test "transforms, filters, transitions, animations and containment are read" {
     try testing.expectEqualStrings("x 45deg", three.box.rotate);
     try testing.expectEqualStrings("2", three.box.scale);
 }
+
+test "font-face unicode-range, font-stretch and local()" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<p>a</p>",
+        \\@font-face { font-family: F; unicode-range: U+0-7F, U+4E00-9FFF, U+3??; font-stretch: 75% 125%; src: local(Helvetica), local("Fira Sans"), url(i.png) }
+        \\@font-face { font-family: F; unicode-range: U+80-FF; src: url(t.css) }
+        \\@font-face { font-family: G; unicode-range: bogus; font-stretch: wide; src: url(i.png) }
+        \\p { font-family: F }
+    );
+    defer b.deinit();
+    try testing.expectEqual(3, b.fonts.len);
+    const f = b.fonts[0];
+    try testing.expectEqual(3, f.unicode_ranges.len);
+    try testing.expectEqual(@as(u32, 0x4E00), f.unicode_ranges[1][0]);
+    try testing.expectEqual(@as(u32, 0x3FF), f.unicode_ranges[2][1]);
+    try testing.expectEqual(75, f.stretch_min);
+    try testing.expectEqual(125, f.stretch_max);
+    try testing.expectEqual(2, f.locals.len);
+    try testing.expectEqualStrings("Fira Sans", f.locals[1]);
+    try testing.expect(f.covers('a'));
+    try testing.expect(!f.covers(0xE9));
+    // A range or width that is not valid is ignored.
+    try testing.expectEqual(0, b.fonts[2].unicode_ranges.len);
+    try testing.expectEqual(100, b.fonts[2].stretch_min);
+}

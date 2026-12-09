@@ -369,7 +369,7 @@ fn lineHeight(v: css.Value, units: Units) ?LineHeight {
     };
 }
 
-fn stretch(v: css.Value) ?f32 {
+pub fn stretch(v: css.Value) ?f32 {
     const keywords = [_]struct { []const u8, f32 }{
         .{ "ultra-condensed", 50 }, .{ "extra-condensed", 62.5 }, .{ "condensed", 75 }, .{ "semi-condensed", 87.5 },
         .{ "normal", 100 },         .{ "semi-expanded", 112.5 },  .{ "expanded", 125 }, .{ "extra-expanded", 150 },

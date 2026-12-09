@@ -138,6 +138,17 @@ pub const NavList = struct {
     targets: []const Node,
 };
 
+/// An EPUB `collection` (EPUB 3.3 §5.7): a role such as `index` or
+/// `dictionary`, and the resources and collections in it.
+pub const Collection = struct {
+    role: []const u8,
+    title: []const u8,
+    /// The links that lead to a resource of the publication, with their
+    /// fragments.
+    targets: []const Target,
+    children: []const Collection,
+};
+
 pub const Publication = struct {
     arena: std.heap.ArenaAllocator,
     format: Format,
@@ -152,6 +163,8 @@ pub const Publication = struct {
     /// The lists of targets of one kind that an NCX holds besides its contents
     /// and page list (`navList`); empty for other navigation.
     nav_lists: []const NavList = &.{},
+    /// An EPUB's `collection`s, outermost first; empty for other formats.
+    collections: []const Collection = &.{},
     /// The cover picture, if the book says which it is.
     cover: ?u32 = null,
     /// The size books are laid out into, for style sheets that ask (`@media
@@ -325,6 +338,7 @@ pub const Publication = struct {
         p.page_list = try scrub(clean_arena, p.page_list);
         p.landmarks = try scrub(clean_arena, p.landmarks);
         p.nav_lists = try scrub(clean_arena, p.nav_lists);
+        p.collections = try scrub(clean_arena, p.collections);
         p.arena = arena;
         p.source = source;
         return p;
@@ -703,6 +717,25 @@ const Builder = struct {
             b.p.nav_lists = try b.navLists(n.nav_lists);
         }
         if (b.p.landmarks.len == 0) try b.guide(pkg);
+        b.p.collections = try b.collections(pkg, pkg.collections);
+    }
+
+    fn collections(b: *Builder, pkg: *const package.Package, from: []const package.Collection) OOM![]const Collection {
+        const base = if (mem.lastIndexOfScalar(u8, pkg.path, '/')) |i| pkg.path[0..i] else "";
+        const out = try b.a.alloc(Collection, from.len);
+        for (from, out) |c, *o| {
+            var targets: std.ArrayList(Target) = .empty;
+            for (c.links) |href| {
+                const path: ?[]const u8 = switch (try package.resolveHref(b.a, base, href)) {
+                    .archive => |p| p,
+                    .remote, .invalid => null,
+                };
+                const hash = mem.indexOfScalar(u8, href, '#');
+                if (try b.target(path, if (hash) |h| href[h + 1 ..] else "")) |t| try targets.append(b.a, t);
+            }
+            o.* = .{ .role = try b.dupe(c.role), .title = try b.dupe(c.title), .targets = targets.items, .children = try b.collections(pkg, c.children) };
+        }
+        return out;
     }
 
     fn indexOf(pkg: *const package.Package, item: *const package.Item) u32 {

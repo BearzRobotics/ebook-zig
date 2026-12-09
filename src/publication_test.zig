@@ -22,7 +22,8 @@ const opf =
     \\ <item id="o" href="a.smil" media-type="application/smil+xml"/>
     \\ <item id="r" href="http://example.com/x.mp3" media-type="audio/mpeg"/>
     \\</manifest><spine><itemref idref="a"/><itemref idref="missing" linear="no"/></spine>
-    \\<guide><reference type="text" title="Start" href="a.xhtml#s"/></guide></package>
+    \\<guide><reference type="text" title="Start" href="a.xhtml#s"/></guide>
+    \\<collection role="index"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Idx</dc:title></metadata><link href="a.xhtml#x"/><link href="gone.xhtml"/></collection></package>
 ;
 const nav_doc =
     \\<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
@@ -47,6 +48,12 @@ test "EPUB" {
     var p = try Publication.open(testing.allocator, file, .{}, null);
     defer p.deinit();
     try testing.expectEqual(.epub, p.format);
+    try testing.expectEqual(1, p.collections.len);
+    try testing.expectEqualStrings("index", p.collections[0].role);
+    try testing.expectEqualStrings("Idx", p.collections[0].title);
+    // The link that leads out of the book is left out.
+    try testing.expectEqual(1, p.collections[0].targets.len);
+    try testing.expectEqualStrings("x", p.collections[0].targets[0].fragment);
     try testing.expectEqualStrings("T", p.metadata.titles[0]);
     try testing.expectEqualStrings("urn:x", p.metadata.identifier);
     try testing.expectEqualStrings("aut", p.metadata.contributors[0].role);

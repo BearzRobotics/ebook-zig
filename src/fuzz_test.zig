@@ -87,6 +87,10 @@ const declarations = [_][]const u8{
     "--a:var(--b)",                "--b:var(--a) var(--a)",             "--c:var(--c, red)",                  "--b:",                                            "--a:inherit",
     "margin:var(--a)",             "color:var(--c,var(--d,blue))",      "font:var(--b) serif",                "text-decoration:var(--a)",                        "margin-left:calc(var(--a)*9e99)",
     "color:hsl(1turn 200% -1%/9)", "color:oklch(9e99 9e99 9e99)",       "margin-top:min(1%,calc(1em + 1%))",  "width:var(",                                      "color:var(1,2)",
+    "padding:1em -1em 2%",         "border:thick solid red",            "border-width:9e99em",                "border-top:bogus",                                "background:url(x) #abc fixed",
+    "background-color:red",        "list-style:none inside",            "list-style-type:'>>'",               "line-height:1.5",                                 "line-height:-1",
+    "font:1em/calc(2*3) a",        "letter-spacing:-1e99em",            "text-emphasis:open dot red",         "font-variant:small-caps lining-nums",             "width:calc(100% - 1em)",
+    "float:left",                  "white-space:pre-line",              "widows:1e9",                         "tab-size:0",
 };
 
 /// Choices from the fuzzer or from a seeded generator.

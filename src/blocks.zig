@@ -63,6 +63,12 @@ pub const Run = struct {
     /// Superscripts around the run less subscripts: 2 for a superscript of a
     /// superscript.
     script_level: i8 = 0,
+    /// Spacing, small capitals, line height and the like.
+    typography: style.Typography = .{},
+    /// Behind the run's text, from the elements within the block.
+    background: ?style.Color = null,
+    no_wrap: bool = false,
+    bidi: style.layout.UnicodeBidi = .normal,
 };
 
 /// A font the book brings, from `@font-face`: `Publication.read` of
@@ -87,6 +93,19 @@ pub const Cell = struct {
     /// 0 for all the rows left.
     rows: u16,
     vertical_align: style.VerticalAlign = .middle,
+    box: style.Box = .{},
+};
+
+/// A block element with a background, border or padding, and the blocks it
+/// holds. Draw boxes from this list: `Block.style.box` is only that of the
+/// innermost element.
+pub const Container = struct {
+    /// Its blocks are `blocks[first..end]`.
+    first: u32,
+    end: u32,
+    box: style.Box,
+    /// The element's text colour, which borders without a colour use.
+    color: ?style.Color,
 };
 
 pub const NoteKind = enum { footnote, endnote };
@@ -111,6 +130,8 @@ pub const Image = struct {
     /// Pixels, where the markup says.
     width: ?u32,
     height: ?u32,
+    /// What the style sheets say of the picture itself: sizes, float, border.
+    box: style.Box = .{},
 };
 
 pub const Block = struct {
@@ -150,6 +171,8 @@ pub const Blocks = struct {
     notes: []const Note,
     /// The fonts the document's style sheets declare and the book holds.
     fonts: []const Font = &.{},
+    /// Outer ones first.
+    containers: []const Container = &.{},
 
     /// The note a `noteref` link's fragment names.
     pub fn note(b: *const Blocks, id: []const u8) ?Note {
@@ -232,7 +255,7 @@ pub fn build(gpa: mem.Allocator, p: *Publication, resource: u32, diag: ?*Diagnos
     try b.close();
     try b.placeAnchors();
 
-    return .{ .arena = arena, .text = b.text.items, .blocks = b.blocks.items, .anchors = b.anchors.items, .notes = b.notes.items, .fonts = b.fonts.items };
+    return .{ .arena = arena, .text = b.text.items, .blocks = b.blocks.items, .anchors = b.anchors.items, .notes = b.notes.items, .fonts = b.fonts.items, .containers = b.containers.items };
 }
 
 /// What the blocks made inside an element are.
@@ -269,6 +292,8 @@ const Context = struct {
     decoration: style.Decorations = .{},
     vertical_align: style.VerticalAlign = .baseline,
     script_level: i8 = 0,
+    background: ?style.Color = null,
+    bidi: style.layout.UnicodeBidi = .normal,
     in_row: bool = false,
     in_cell: bool = false,
     lang: []const u8 = "",
@@ -307,6 +332,7 @@ const Builder = struct {
     page_break: bool = false,
     cells: std.ArrayList(Cell) = .empty,
     notes: std.ArrayList(Note) = .empty,
+    containers: std.ArrayList(Container) = .empty,
     families: std.StringHashMapUnmanaged([]const u8) = .empty,
     fonts: std.ArrayList(Font) = .empty,
     /// The case-folded family of each of `fonts`.
@@ -497,6 +523,16 @@ const Builder = struct {
         if (el.attr("valign")) |v| for ([_][]const u8{ "top", "middle", "bottom", "baseline" }) |known| {
             if (std.ascii.eqlIgnoreCase(v, known)) try out.print(b.temp, "vertical-align:{s};", .{known});
         };
+        if (el.attr("bgcolor")) |v| if (plain(v, "#")) try out.print(b.temp, "background-color:{s};", .{v});
+        if (mem.eql(u8, name, "ol") or mem.eql(u8, name, "ul") or mem.eql(u8, name, "li")) {
+            if (el.attr("type")) |v| {
+                const kinds = [_][2][]const u8{
+                    .{ "1", "decimal" },     .{ "a", "lower-alpha" }, .{ "A", "upper-alpha" }, .{ "i", "lower-roman" },
+                    .{ "I", "upper-roman" }, .{ "disc", "disc" },     .{ "circle", "circle" }, .{ "square", "square" },
+                };
+                for (kinds) |kind| if (mem.eql(u8, v, kind[0])) try out.print(b.temp, "list-style-type:{s};", .{kind[1]});
+            }
+        }
         // MOBI's meaning for these on a paragraph (MobileRead wiki).
         if (b.mobi and (mem.eql(u8, name, "p") or mem.eql(u8, name, "div"))) {
             if (el.attr("width")) |v| if (plain(v, ".%-")) try out.print(b.temp, "text-indent:{s};", .{v});
@@ -657,6 +693,20 @@ const Builder = struct {
         }
         if (mem.eql(u8, name, "hr")) return b.rule(in);
 
+        // The index of the box this element is.
+        var boxed: ?usize = null;
+        if (block and computed.box.visible()) {
+            boxed = b.containers.items.len;
+            try b.containers.append(b.a, .{ .first = @intCast(b.blocks.items.len), .end = 0, .box = computed.box, .color = computed.color });
+        }
+        // On a block these paint the box; within one they paint the text.
+        if (block or is_cell) {
+            in.background = null;
+        } else if (computed.box.background_color) |c| {
+            in.background = c;
+        }
+        in.bidi = if (block) .normal else computed.box.unicode_bidi;
+
         // The index of the note this element is.
         var noted: ?usize = null;
         if (note) |kind| if (block) {
@@ -688,6 +738,7 @@ const Builder = struct {
             if (computed.break_after == .page) b.page_break = true;
         }
         if (noted) |i| b.notes.items[i].end = @intCast(b.blocks.items.len);
+        if (boxed) |i| b.containers.items[i].end = @intCast(b.blocks.items.len);
     }
 
     /// Ids inside what is not shown still lead to the place, and notes there
@@ -823,6 +874,7 @@ const Builder = struct {
         if (shape.style.break_after == .page) out.style.break_after = .auto;
         out.style.font_family = try b.intern(out.style.font_family);
         out.style.custom = null;
+        out.style.typography.list_style_string = try b.intern(out.style.typography.list_style_string);
         b.page_break = false;
         if (shape.interrupted) |i| i.* = false;
         return out;
@@ -886,6 +938,12 @@ const Builder = struct {
         while (i < raw.len) {
             const cp = shown.decode(raw, &i);
             const white = cp == ' ' or cp == '\t' or cp == '\n' or cp == '\r';
+            if (cp == '\n' and !keep and in.computed.keep_lines) {
+                try b.lineBreak();
+                // The next line starts a run of its own if the look differs.
+                styled = false;
+                continue;
+            }
             if (white and !keep) {
                 b.space = true;
                 continue;
@@ -952,6 +1010,14 @@ const Builder = struct {
             .decoration = in.decoration,
             .vertical_align = in.vertical_align,
             .script_level = in.script_level,
+            .typography = blk: {
+                var typography = c.typography;
+                typography.list_style_string = try b.intern(typography.list_style_string);
+                break :blk typography;
+            },
+            .background = in.background,
+            .no_wrap = c.no_wrap,
+            .bidi = in.bidi,
         };
         if (b.runs.items.len != 0) {
             const last = b.runs.items[b.runs.items.len - 1];
@@ -959,7 +1025,8 @@ const Builder = struct {
                 last.font_family.ptr == run.font_family.ptr and last.font == run.font and std.meta.eql(last.color, run.color) and sameLink(last.link, run.link) and
                 last.transform == run.transform and last.direction == run.direction and last.lang.ptr == run.lang.ptr and last.noteref == run.noteref and
                 last.script_level == run.script_level and std.meta.eql(last.vertical_align, run.vertical_align) and
-                std.meta.eql(last.decoration, run.decoration)) return;
+                std.meta.eql(last.decoration, run.decoration) and std.meta.eql(last.typography, run.typography) and
+                std.meta.eql(last.background, run.background) and last.no_wrap == run.no_wrap and last.bidi == run.bidi) return;
         }
         try b.runs.append(b.temp, run);
     }
@@ -1000,6 +1067,7 @@ const Builder = struct {
             .columns = std.math.clamp(columns, 1, 1000),
             .rows = std.fmt.parseInt(u16, el.attr("rowspan") orelse "1", 10) catch 1,
             .vertical_align = in.computed.vertical_align,
+            .box = in.computed.box,
         });
         return b.cells.items.len - 1;
     }
@@ -1024,6 +1092,7 @@ const Builder = struct {
             .alt = b.text.items[block.start..block.end],
             .width = pixels(el.attr("width")),
             .height = pixels(el.attr("height")),
+            .box = in.computed.box,
         };
         // `alt` must not move when the text grows.
         block.image.?.alt = try b.a.dupe(u8, block.image.?.alt);

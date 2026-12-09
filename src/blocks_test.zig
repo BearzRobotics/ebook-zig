@@ -346,6 +346,95 @@ test "selectors" {
     }
 }
 
+test "typography" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<div class='t'><p>a<span class='s'>b</span></p></div><p class='l'>c\n d</p><p class='f'>e</p>",
+        \\.t { line-height: 150%; letter-spacing: 2px; -epub-hyphens: auto; widows: 3; writing-mode: vertical-rl }
+        \\.s { font-variant: small-caps; font-size: 2em; letter-spacing: normal; background: url(x.png) #010203; white-space: nowrap }
+        \\.l { white-space: pre-line; -webkit-text-emphasis: open sesame #040506; word-wrap: break-word; line-height: 2 }
+        \\.f { font: 2em/1.25 serif; font-stretch: condensed; widows: 0; orphans: 1.5 }
+    );
+    defer b.deinit();
+    const first = b.blocks[0].runs;
+    try testing.expectEqual(1.5, first[0].typography.line_height.em);
+    try testing.expectEqual(0.125, first[0].typography.letter_spacing.em);
+    try testing.expectEqual(.auto, first[0].typography.hyphens);
+    try testing.expectEqual(3, first[0].typography.widows);
+    try testing.expectEqual(.vertical_rl, first[0].typography.writing_mode);
+    try testing.expectEqual(null, first[0].background);
+    try testing.expect(!first[0].no_wrap);
+    try testing.expectEqual(.small_caps, first[1].typography.font_variant_caps);
+    // A percentage was fixed where it was written.
+    try testing.expectEqual(1.5, first[1].typography.line_height.em);
+    try testing.expectEqual(0, first[1].typography.letter_spacing.em);
+    try testing.expectEqual(blocks.style.Color{ .r = 1, .g = 2, .b = 3 }, first[1].background.?);
+    try testing.expect(first[1].no_wrap);
+    try testing.expectEqualStrings("c\nd", textOf(&b, 1));
+    const lined = b.blocks[1].runs[0].typography;
+    try testing.expect(lined.text_emphasis_style.mark == .sesame and lined.text_emphasis_style.open);
+    try testing.expectEqual(blocks.style.Color{ .r = 4, .g = 5, .b = 6 }, lined.text_emphasis_color.?);
+    try testing.expectEqual(.break_word, lined.overflow_wrap);
+    try testing.expectEqual(2, lined.line_height.number);
+    const last = b.blocks[2].runs[0].typography;
+    try testing.expectEqual(1.25, last.line_height.number);
+    try testing.expectEqual(75, last.font_stretch);
+    try testing.expectEqual(2, last.widows);
+    try testing.expectEqual(2, last.orphans);
+}
+
+test "boxes" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<div class='d'><p>a</p><p class='p'>b</p></div><p>c<img src='i.png' alt='' class='i'/></p>" ++
+        "<table border='1'><tr><td bgcolor='#070809'>d</td></tr></table>",
+        \\.d { border: 2px dashed red; padding: 1em 2em; background: #eee; --w: 4px }
+        \\.d { border-left: var(--w) double }
+        \\.p { margin: 0; page-break-inside: avoid; width: 50%; max-width: calc(10em + 10%); height: auto; float: right }
+        \\.i { width: 3em; float: left; border-style: solid none }
+    );
+    defer b.deinit();
+    try testing.expectEqual(1, b.containers.len);
+    const box = b.containers[0];
+    try testing.expectEqual(0, box.first);
+    try testing.expectEqual(2, box.end);
+    try testing.expectEqual(.dashed, box.box.border_top_style);
+    try testing.expectEqual(0.125, box.box.border_top_width.em);
+    try testing.expectEqual(blocks.style.Color{ .r = 255, .g = 0, .b = 0 }, box.box.border_top_color.?);
+    try testing.expectEqual(.double, box.box.border_left_style);
+    try testing.expectEqual(0.25, box.box.border_left_width.em);
+    // The shorthand put the colour back.
+    try testing.expectEqual(null, box.box.border_left_color);
+    try testing.expectEqual(1, box.box.padding_top.em);
+    try testing.expectEqual(2, box.box.padding_left.em);
+    const p = b.blocks[1].style.box;
+    try testing.expectEqual(.avoid, p.break_inside);
+    try testing.expectEqual(50, p.width.?.percent);
+    try testing.expectEqualDeep(blocks.style.Length{ .mixed = .{ .percent = 10, .em = 10 } }, p.max_width.?);
+    try testing.expectEqual(null, p.height);
+    try testing.expectEqual(.right, p.float);
+    // Nothing of the parent's box is inherited.
+    try testing.expectEqual(null, p.background_color);
+    const picture = b.blocks[3].image.?.box;
+    try testing.expectEqual(3, picture.width.?.em);
+    try testing.expectEqual(.left, picture.float);
+    try testing.expectEqual(.solid, picture.border_top_style);
+    try testing.expectEqual(.none, picture.border_left_style);
+    try testing.expectEqual(blocks.style.Color{ .r = 7, .g = 8, .b = 9 }, b.blocks[4].cells[0].box.background_color.?);
+}
+
+test "list styles" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<ol><li>a</li></ol><ul><li>b<ul><li>c</li></ul></li></ul><ol type='i'><li>d</li></ol>" ++
+        "<ul class='s'><li>e</li></ul><ul class='n'><li>f</li></ul>",
+        \\.s { list-style: '– ' inside }
+        \\.n { list-style: none }
+    );
+    defer b.deinit();
+    const kinds = [_]blocks.style.layout.ListType{ .decimal, .disc, .circle, .lower_roman, .string, .none };
+    for (kinds, b.blocks) |kind, block| try testing.expectEqual(kind, block.style.typography.list_style_type);
+    try testing.expectEqualStrings("– ", b.blocks[4].style.typography.list_style_string);
+    try testing.expectEqual(.inside, b.blocks[4].style.typography.list_style_position);
+    var buffer: [32]u8 = undefined;
+    const fourth = b.blocks[3];
+    try testing.expectEqualStrings("i.", blocks.style.marker(&buffer, fourth.style.typography.list_style_type, "", fourth.ordinal));
+}
+
 fn buildOnce(gpa: std.mem.Allocator, p: *Publication) !void {
     var b = try p.blocks(gpa, 0, null);
     b.deinit();

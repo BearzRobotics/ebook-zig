@@ -74,7 +74,8 @@ Proposed order; nothing is scheduled.
 4. MOBI markup repair: done 2026-12-09. A start tag now ends an open `<p>`, `<li>`,
    `<dt>`/`<dd>`, heading, `<td>`/`<th>`/`<tr>`, table section or `<option>` as in
    HTML; a `<p>` under an open `<b>` or similar is left as it was.
-5. **DAISY (S).** NCX `navList`, distribution information, SMIL timing.
+5. **DAISY (S).** NCX `navList`: done 2026-12-09 (`Publication.nav_lists`). Left:
+   distribution information, SMIL timing.
 6. **EPUB (M).** `bindings`, `collection`, and validation of the extension
    specifications.
 7. **Samples.** Still none with HUFF/CDIC; one DAISY 3 book.

@@ -5,14 +5,14 @@
 //! - EPUB 3.3 §7 "Navigation document": §7.3 `toc`, `page-list`, `landmarks`
 //!   `nav` elements, ordered lists of `a` / `span` items.
 //! - OPF 2.0.1 §2.4.1 "NCX" and ANSI/NISO Z39.86-2005 §8 (NCX): `navMap`,
-//!   `navPoint`, `pageList`, `pageTarget`. (EPUB 2 uses the same NCX as DAISY 3.)
+//!   `navPoint`, `pageList`, `pageTarget`, `navList`, `navTarget`. (EPUB 2 uses the same NCX as DAISY 3.)
 //!
 //! Both produce the same tree of `Node`s, so a reader needs one navigation
 //! code path. Hrefs are kept as written and also resolved against the
 //! navigation document's own location. Nothing is validated beyond what is
 //! needed to build the tree: an item that points nowhere keeps `path == null`.
 //!
-//! Not parsed: NCX `navList` and `docAuthor`, NCX `smilCustomTest`, nav
+//! Not parsed: NCX `docAuthor`, NCX `smilCustomTest`, nav
 //! documents' `hidden` state and any `nav` types other than the three above
 //! (counted in `ignored_navs`).
 //!
@@ -55,6 +55,16 @@ pub const Node = struct {
     children: []const Node,
 };
 
+/// An NCX `navList`: a list of targets of one kind, such as the illustrations
+/// or the tables of a book (Z39.86 §8.1.2.5).
+pub const NavList = struct {
+    /// `class`, as written; "" if none.
+    kind: []const u8,
+    /// Its `navLabel`.
+    label: []const u8,
+    targets: []const Node,
+};
+
 pub const Navigation = struct {
     arena: std.heap.ArenaAllocator,
     source: Source,
@@ -63,6 +73,8 @@ pub const Navigation = struct {
     toc: []const Node,
     page_list: []const Node,
     landmarks: []const Node,
+    /// NCX `navList`s; none for a navigation document.
+    nav_lists: []const NavList = &.{},
     /// `nav` elements (or NCX lists) found but not interpreted.
     ignored_navs: u32,
 
@@ -202,9 +214,10 @@ pub fn parseNcx(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits:
     const nav_map = root.childNs(ncx_ns, "navMap") orelse return ncxInvalid(diag, path, "no navMap element");
     try checkEntries(root, "navPoint", path, limits, diag);
     try checkEntries(root, "pageTarget", path, limits, diag);
+    try checkEntries(root, "navTarget", path, limits, diag);
     const toc = try parseNavPoints(a, base, nav_map);
     var page_list: []const Node = &.{};
-    var ignored: u32 = 0;
+    var lists: std.ArrayList(NavList) = .empty;
     var it = root.elements();
     while (it.next()) |el| {
         if (el.name.is(ncx_ns, "pageList")) {
@@ -214,10 +227,21 @@ pub fn parseNcx(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits:
                 if (t.name.is(ncx_ns, "pageTarget")) try targets.append(a, try ncxNode(a, base, t, &.{}));
             }
             page_list = targets.items;
-        } else if (el.name.is(ncx_ns, "navList")) ignored += 1;
+        } else if (el.name.is(ncx_ns, "navList")) {
+            var targets: std.ArrayList(Node) = .empty;
+            var ts = el.elements();
+            while (ts.next()) |t| {
+                if (t.name.is(ncx_ns, "navTarget")) try targets.append(a, try ncxNode(a, base, t, &.{}));
+            }
+            try lists.append(a, .{
+                .kind = try a.dupe(u8, el.attr("class") orelse ""),
+                .label = if (el.childNs(ncx_ns, "navLabel")) |l| try ncxText(a, l) else "",
+                .targets = targets.items,
+            });
+        }
     }
     const title = if (root.childNs(ncx_ns, "docTitle")) |t| try ncxText(a, t) else "";
-    return .{ .arena = arena, .source = .ncx, .title = title, .toc = toc, .page_list = page_list, .landmarks = &.{}, .ignored_navs = ignored };
+    return .{ .arena = arena, .source = .ncx, .title = title, .toc = toc, .page_list = page_list, .landmarks = &.{}, .nav_lists = lists.items, .ignored_navs = 0 };
 }
 
 fn ncxInvalid(diag: ?*Diagnostic, path: []const u8, why: []const u8) Error {
@@ -372,7 +396,10 @@ const ncx2 =
     \\    <navPoint id="c" playOrder="x"><navLabel><text>Bad order</text></navLabel><content src="/abs"/></navPoint>
     \\  </navMap>
     \\  <pageList><pageTarget id="pt" type="normal" value="1" playOrder="9"><navLabel><text>1</text></navLabel><content src="p1.html#pg1"/></pageTarget></pageList>
-    \\  <navList><navLabel><text>Illustrations</text></navLabel></navList>
+    \\  <navList class="illustrations"><navLabel><text>Illustrations</text></navLabel>
+    \\    <navTarget id="i1" value="1" playOrder="12"><navLabel><text>Fig. 1</text></navLabel><content src="p1.html#f1"/></navTarget>
+    \\    <navTarget id="i2"><navLabel><text>Fig. 2</text></navLabel><content src="http://x/y"/></navTarget>
+    \\  </navList>
     \\</ncx>
 ;
 
@@ -389,7 +416,14 @@ test "EPUB 2 NCX" {
     try testing.expectEqual(@as(?u32, null), n.toc[1].play_order);
     try testing.expect(n.toc[1].path == null);
     try testing.expectEqualStrings("normal", n.page_list[0].kind);
-    try testing.expectEqual(@as(u32, 1), n.ignored_navs);
+    try testing.expectEqual(@as(u32, 0), n.ignored_navs);
+    try testing.expectEqual(@as(usize, 1), n.nav_lists.len);
+    try testing.expectEqualStrings("illustrations", n.nav_lists[0].kind);
+    try testing.expectEqualStrings("Illustrations", n.nav_lists[0].label);
+    try testing.expectEqual(@as(usize, 2), n.nav_lists[0].targets.len);
+    try testing.expectEqualStrings("OEBPS/p1.html", n.nav_lists[0].targets[0].path.?);
+    try testing.expectEqualStrings("f1", n.nav_lists[0].targets[0].fragment);
+    try testing.expect(n.nav_lists[0].targets[1].path == null);
 }
 
 test "invalid navigation documents" {

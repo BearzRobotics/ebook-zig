@@ -4,7 +4,7 @@
 //! files (§7) and DTBook text (§4).
 //!
 //! The resource file (§10) is read with `resourceFile`, and exported bookmarks
-//! (§9) with `bookmarks.zig`. Not read: distribution information (§11).
+//! (§9) with `bookmarks.zig`. Not read: distribution information (§11). The NCX's `navList`s are read (`nav.zig`).
 
 const std = @import("std");
 const mem = std.mem;

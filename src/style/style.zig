@@ -488,9 +488,38 @@ pub const Face = struct {
     base: u32,
 };
 
-/// A `@page` rule (CSS Paged Media 3). Margin boxes (`@top-center` and the
-/// others), `marks`, `bleed` and the page-based counters are not read.
+/// The sixteen margin boxes of a page (Paged Media 3 §4.1), by the name of
+/// their at-rules.
+pub const MarginKind = enum {
+    top_left_corner,
+    top_left,
+    top_center,
+    top_right,
+    top_right_corner,
+    left_top,
+    left_middle,
+    left_bottom,
+    right_top,
+    right_middle,
+    right_bottom,
+    bottom_left_corner,
+    bottom_left,
+    bottom_center,
+    bottom_right,
+    bottom_right_corner,
+};
+
+/// What a margin box's rule says: its declarations, for `Sheets.marginBox`.
+pub const MarginBox = struct {
+    kind: MarginKind,
+    declarations: []const Declaration,
+};
+
+/// A `@page` rule (CSS Paged Media 3). `marks`, `bleed` and the page-based
+/// counters are not read; the margin boxes are kept, and their `content` is
+/// left for the reader to write, which knows the page.
 pub const PageRule = struct {
+    margin_boxes: []const MarginBox = &.{},
     /// The name of the page it is for; "" for any.
     name: []const u8 = "",
     first: bool = false,
@@ -895,6 +924,20 @@ pub const Sheets = struct {
                 if (x.property == .background_color) declared.background_color = values.color(trim(x.value)[0]);
             }
         }
+        // The margin boxes: `@top-center { content: counter(page) }` and the like.
+        var boxes: std.ArrayList(MarginBox) = .empty;
+        for (rule.rules) |inner| {
+            if (inner.kind != .at or !inner.block) continue;
+            const kind = std.meta.stringToEnum(MarginKind, try lowerDashes(s.a, inner.name)) orelse continue;
+            var declarations: std.ArrayList(Declaration) = .empty;
+            for (inner.declarations) |d| {
+                if (isCustom(d.name)) continue;
+                try expand(s.a, &declarations, d, s.viewport, false);
+            }
+            if (declarations.items.len == 0 or boxes.items.len >= 16) continue;
+            try boxes.append(s.a, .{ .kind = kind, .declarations = declarations.items });
+        }
+        declared.margin_boxes = boxes.items;
         // A rule that sets nothing a reader uses is not kept.
         if (std.meta.eql(declared, PageRule{})) return;
         for (selectors.items) |sel| {
@@ -1197,6 +1240,24 @@ pub const Sheets = struct {
         defer if (styled) |*parsed| parsed.deinit();
 
         return s.finish(temp, &cascade, parent, root_size);
+    }
+
+    /// The style and the `content` of a margin box, as the book's rules make
+    /// them. `content` is the value as text (`"Page " counter(page)`), for the
+    /// one who lays out pages to write; "" for none.
+    pub fn marginBox(s: *Sheets, gpa: mem.Allocator, box: MarginBox, root_size: f32) error{OutOfMemory}!struct { style: Computed, content: []const u8 } {
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const temp = scratch.allocator();
+        var cascade: Cascade = .{};
+        for (box.declarations, 0..) |d, i| {
+            take(&cascade.winners[@backingInt(d.property)], weight(d.important, 1, 0, 0, @intCast(i)), d);
+        }
+        var out = try s.finish(temp, &cascade, .{}, root_size);
+        var content: []const u8 = "";
+        if (out.content) |list| content = try layout.grammar.text(.{ .a = temp, .ctx = s, .keep_fn = keepBytes }, list);
+        out.content = null;
+        return .{ .style = out, .content = content };
     }
 
     /// The style of `::before` and the like of `node`, whose own style is
@@ -1565,6 +1626,12 @@ fn count(list: []const css.Value) usize {
 }
 
 /// Values that outlive the parse they came from.
+fn lowerDashes(a: mem.Allocator, name: []const u8) error{OutOfMemory}![]const u8 {
+    const out = try a.alloc(u8, name.len);
+    for (name, out) |c, *to| to.* = if (c == '-') '_' else std.ascii.toLower(c);
+    return out;
+}
+
 fn copy(a: mem.Allocator, list: []const css.Value) error{OutOfMemory}![]const css.Value {
     const out = try a.alloc(css.Value, list.len);
     for (list, out) |v, *to| switch (v) {

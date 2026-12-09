@@ -1081,3 +1081,23 @@ test "font-face unicode-range, font-stretch and local()" {
     try testing.expectEqual(0, b.fonts[2].unicode_ranges.len);
     try testing.expectEqual(100, b.fonts[2].stretch_min);
 }
+
+test "@page margin boxes" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<p>a</p>",
+        \\@page { margin: 2cm; @top-center { content: "Title"; color: red; font-size: 9pt }
+        \\  @bottom-right { content: "Page " counter(page) " of " counter(pages); text-align: right }
+        \\  @bottom-left-corner { background: #eee } @sideways { content: "no" } @top-left { } }
+        \\@page :first { @top-center { content: none } }
+    );
+    defer b.deinit();
+    try testing.expectEqual(2, b.pages.len);
+    try testing.expectEqual(4, b.page_boxes.len);
+    try testing.expectEqual(.top_center, b.page_boxes[0].kind);
+    try testing.expectEqualStrings("\"Title\"", b.page_boxes[0].content);
+    try testing.expect(b.page_boxes[0].style.color.?.r == 255);
+    try testing.expectEqual(.bottom_right, b.page_boxes[1].kind);
+    try testing.expectEqualStrings("\"Page \" counter(page) \" of \" counter(pages)", b.page_boxes[1].content);
+    try testing.expectEqual(.bottom_left_corner, b.page_boxes[2].kind);
+    try testing.expect(b.page_boxes[2].style.box.background_color != null);
+    try testing.expectEqual(1, b.page_boxes[3].page);
+}

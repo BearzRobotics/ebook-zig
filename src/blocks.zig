@@ -109,6 +109,17 @@ fn dupeStrings(a: mem.Allocator, list: []const []const u8) mem.Allocator.Error![
     return out;
 }
 
+/// A margin box of one of `Blocks.pages` (`@top-center { ... }` in an `@page`
+/// rule): its style as the book's rules make it, and its `content` as text,
+/// where `counter(page)` and the like are for the one who lays out pages.
+pub const PageBox = struct {
+    /// An index into `Blocks.pages`.
+    page: u32,
+    kind: style.MarginKind,
+    style: *const style.Computed,
+    content: []const u8,
+};
+
 /// A cell of a table row. In `text` cells are separated by tabs.
 pub const Cell = struct {
     start: u32,
@@ -213,6 +224,8 @@ pub const Blocks = struct {
     containers: []const Container = &.{},
     /// The `@page` rules of the document's style sheets, in order.
     pages: []const style.PageRule = &.{},
+    /// The margin boxes of those pages, in order.
+    page_boxes: []const PageBox = &.{},
 
     /// The font to draw `cp` with where a run was given `font` (an index into
     /// `fonts`): that one if its `unicode-range` has the code point, else one
@@ -315,14 +328,20 @@ pub fn build(gpa: mem.Allocator, p: *Publication, resource: u32, diag: ?*Diagnos
     for (b.sheets.pages.items) |page| {
         var own = page;
         own.name = try b.a.dupe(u8, page.name);
+        // These live in the sheets; `page_boxes` has them.
+        own.margin_boxes = &.{};
         try b.pages.append(b.a, own);
+        for (page.margin_boxes) |box| {
+            const made = try b.sheets.marginBox(b.gpa, box, 1);
+            try b.page_boxes.append(b.a, .{ .page = @intCast(b.pages.items.len - 1), .kind = box.kind, .style = try b.publish(made.style), .content = try b.a.dupe(u8, made.content) });
+        }
     }
     const root: style.selector.Node = .{ .element = parsed.document.root, .parent = null };
     try b.element(&root, .{ .computed = .{} }, 0);
     try b.close();
     try b.placeAnchors();
 
-    return .{ .arena = arena, .text = b.text.items, .blocks = b.blocks.items, .anchors = b.anchors.items, .notes = b.notes.items, .fonts = b.fonts.items, .containers = b.containers.items, .pages = b.pages.items };
+    return .{ .arena = arena, .text = b.text.items, .blocks = b.blocks.items, .anchors = b.anchors.items, .notes = b.notes.items, .fonts = b.fonts.items, .containers = b.containers.items, .pages = b.pages.items, .page_boxes = b.page_boxes.items };
 }
 
 /// What the blocks made inside an element are.
@@ -417,6 +436,7 @@ const Builder = struct {
     lists: std.StringHashMapUnmanaged([]const u8) = .empty,
     fonts: std.ArrayList(Font) = .empty,
     pages: std.ArrayList(style.PageRule) = .empty,
+    page_boxes: std.ArrayList(PageBox) = .empty,
     /// The case-folded family of each of `fonts`.
     font_keys: std.ArrayList([]const u8) = .empty,
     font_choices: std.AutoHashMapUnmanaged(Wanted, ?u32) = .empty,

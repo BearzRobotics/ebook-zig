@@ -44,17 +44,28 @@ Publication.blocks(gpa, resource, diag) -> Blocks
 ### Styling
 Selectors, cascade and inheritance for a subset; no layout.
 
-- Selectors: type, universal, class, id, attribute (presence, `=` and `~=`),
-  descendant, child and sibling combinators, `:first-child`. A selector using
-  anything else matches nothing.
+- Selectors: Selectors Level 4 with namespaces, except `:has()`,
+  pseudo-elements and the states of a page in use (`docs/standards.md`). A
+  selector using anything else matches nothing.
 - Cascade: a built-in default sheet, then the document's sheets in order
   (linked, imported, `style` elements), then `style` attributes; specificity
-  and `!important`. `@media` applies only for `all` and `screen` without
-  conditions.
+  and `!important`. `@media` conditions on size hold only when the caller
+  gives a viewport (`Publication.viewport`); the reader counts as `screen`, so
+  Amazon's `amzn-kf8` and `amzn-mobi` do not match.
 - Properties: `display`, `margin`, `text-indent`, `text-align`, `font-family`,
   `font-size`, `font-weight`, `font-style`, `color`, `white-space`, `visibility`,
-  `page-break-*` and `break-*`.
-- Lengths are in ems of the reader's base size, or percentages.
+  `page-break-*` and `break-*`, `text-decoration*` and `vertical-align`.
+- Runs say what lines to draw (`decoration`, gathered from the element and
+  those around it) and where the text sits (`vertical_align`, `script_level`).
+- Layout properties are reported for the reader to use: `typography` on runs
+  and block styles, and `box` on cells and pictures. `Blocks.containers` gives
+  the block elements that have a background, border or padding, and their
+  blocks. `style.marker` writes a list item's marker.
+- Generated content is part of `text`, in runs marked `generated`; saved
+  positions skip it. Markers are not in `text` (`Block.marker`).
+- Nested rules, cascade layers and `@supports` are followed.
+- Lengths are in ems of the reader's base size, percentages, or (from
+  `calc()`) both.
 - `display: none` and `visibility: hidden` content is left out of `text`.
 - Matching has a work limit, so a hostile sheet cannot make it quadratic
   without bound. Sheet sizes and parser memory are bounded too
@@ -96,6 +107,7 @@ Requested by util-terminal and accepted by the maintainer (2026-12-07).
 ## Not included
 Layout, pagination, fonts, shaping, floats, positioning, generated content,
 tables beyond rows of text, SVG documents as blocks. Percent margins of outer
-elements are not added up. `font-family` keeps only the first name. Of the old
+elements are not added up. `font-family` keeps only the first name
+(embedded fonts were added on 2026-12-08: `Blocks.fonts` and `Run.font`). Of the old
 HTML presentation attributes only `align`, `<font>` and MOBI's paragraph
 `width` and `height` are read.

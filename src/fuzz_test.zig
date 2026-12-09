@@ -66,18 +66,40 @@ const texts = [_][]const u8{
 };
 
 const selectors = [_][]const u8{
-    "p",       "*",      ".c",    "#a",         "td",            "p > span", "div p",
-    "li + li", "h1 ~ p", "[id]",  "[class~=d]", "p:first-child", "aside",    "tr",
-    "svg",     "body",   "a, em", "p::before",  "> p",           "",
+    "p",                                "*",                     ".c",                      "#a",                               "td",                         "p > span",       "div p",
+    "li + li",                          "h1 ~ p",                "[id]",                    "[class~=d]",                       "p:first-child",              "aside",          "tr",
+    "svg",                              "body",                  "a, em",                   "p::before",                        "> p",                        "",               "a:link",
+    ":root p",                          "p:first-of-type",       "p:not(.c, [id])",         ":not(:not(p))",                    "[class^=c]",                 "[id|=a]",        "[class*='']",
+    ":not()",                           "div:not(p > a)",        "p:nth-child(2n+1 of .c)", ":nth-last-of-type(-n+9999999999)", ":is(:is(:is(:is(:is(p)))))", ":where()",       ":not(div p, li + li)",
+    "p:lang(en, '*')",                  ":dir(ltr) :empty",      "x|p",                     "[*|id i]",                         "|*",                         "p:only-child",   "p::before",
+    "div::after",                       "::marker",              "p:first-letter",          "li::first-line",                   "::before::after",            "p::before span", ":has(> p)",
+    "p:has(+ p ~ a)",                   "div:has(div:has(div))", ":has(:has(a))",           "div:has(*)",                       "p:hover",                    "p::part(x)",     "p::-webkit-x:hover",
+    ":checked, :disabled, :read-write", "a:has(~ b c)",          ":not(:has(a, b > c))",
 };
 
 const declarations = [_][]const u8{
-    "display:none",          "display:block",             "display:inline",     "display:table-row", "display:table-cell",
-    "display:list-item",     "visibility:hidden",         "visibility:visible", "white-space:pre",   "white-space:normal",
-    "font-size:0",           "font-size:1e40em",          "font-size:-1%",      "font-weight:900",   "margin:1em -2em",
-    "margin-left:9e99%",     "text-indent:1e308px",       "text-align:justify", "color:#abc",        "color:rgb(999,-1,50%)",
-    "font-family:'a',b",     "text-transform:capitalize", "direction:rtl",      "break-before:page", "page-break-after:always !important",
-    "font:bold 2em/3 serif", "font-style:oblique",        "color:inherit",      "display:",
+    "display:none",                                               "display:block",                     "display:inline",                            "display:table-row",                                                                                                      "display:table-cell",
+    "display:list-item",                                          "visibility:hidden",                 "visibility:visible",                        "white-space:pre",                                                                                                        "white-space:normal",
+    "font-size:0",                                                "font-size:1e40em",                  "font-size:-1%",                             "font-weight:900",                                                                                                        "margin:1em -2em",
+    "margin-left:9e99%",                                          "text-indent:1e308px",               "text-align:justify",                        "color:#abc",                                                                                                             "color:rgb(999,-1,50%)",
+    "font-family:'a',b",                                          "text-transform:capitalize",         "direction:rtl",                             "break-before:page",                                                                                                      "page-break-after:always !important",
+    "font:bold 2em/3 serif",                                      "font-style:oblique",                "color:inherit",                             "display:",                                                                                                               "font-family:A",
+    "font-family:b  c d",                                         "font:1em b c d",                    "font-family:b , c",                         "text-decoration:underline overline red wavy 2px",                                                                        "text-decoration:none",
+    "text-decoration:bogus",                                      "text-decoration-line:line-through", "text-decoration-color:currentcolor",        "text-decoration-thickness:9e99em",                                                                                       "vertical-align:super",
+    "vertical-align:sub",                                         "vertical-align:-1e40%",             "display:inline-block",                      "vertical-align:inherit",                                                                                                 "--a:1em",
+    "--a:var(--b)",                                               "--b:var(--a) var(--a)",             "--c:var(--c, red)",                         "--b:",                                                                                                                   "--a:inherit",
+    "margin:var(--a)",                                            "color:var(--c,var(--d,blue))",      "font:var(--b) serif",                       "text-decoration:var(--a)",                                                                                               "margin-left:calc(var(--a)*9e99)",
+    "color:hsl(1turn 200% -1%/9)",                                "color:oklch(9e99 9e99 9e99)",       "list-style:symbols(cyclic 'a' 'b') inside", "list-style-type:symbols(numeric 'x' 'y')",                                                                               "font:italic small-caps 700 condensed 9e9px/9e9 'a',b,c",
+    "font:normal normal normal normal normal 1px a",              "page:a",                            "size:1em 2em",                              "color:color-mix(in hsl longer hue, color-mix(in oklch, red 9e99%, rgb(from red r g b)), color(display-p3 9e9 -1 none))", "color:rgb(from rgb(from rgb(from red r g b) r g b) calc(r*r*r) g b/alpha)",
+    "color:alpha(from contrast-color(canvas) / calc(alpha*9e9))", "margin-top:min(1%,calc(1em + 1%))", "width:var(",                                "color:var(1,2)",                                                                                                         "padding:1em -1em 2%",
+    "border:thick solid red",                                     "border-width:9e99em",               "border-top:bogus",                          "background:url(x) #abc fixed",                                                                                           "background-color:red",
+    "list-style:none inside",                                     "list-style-type:'>>'",              "line-height:1.5",                           "line-height:-1",                                                                                                         "font:1em/calc(2*3) a",
+    "letter-spacing:-1e99em",                                     "text-emphasis:open dot red",        "font-variant:small-caps lining-nums",       "width:calc(100% - 1em)",                                                                                                 "float:left",
+    "white-space:pre-line",                                       "widows:1e9",                        "tab-size:0",                                "content:'x'",                                                                                                            "content:counter(a,lower-roman) counters(b,'.')",
+    "content:attr(id) open-quote",                                "content:close-quote close-quote",   "content:var(--a)",                          "content:none",                                                                                                           "counter-reset:a -9 b",
+    "counter-increment:a 999999999",                              "counter-set:b 1e30",                "quotes:'<' '>' '['",                        "quotes:none",                                                                                                            "text-emphasis:red",
+    "text-emphasis:",                                             "font:12px",                         "border:red red",                            "text-decoration:underline red red",                                                                                      "display:flow list-item",
+    "display:block ruby",                                         "color:revert",                      "width:revert-layer",                        "margin:1px 2px 3px 4px 5px",                                                                                             "font-family:'a' b",
 };
 
 /// Choices from the fuzzer or from a seeded generator.
@@ -150,12 +172,53 @@ fn document(gpa: mem.Allocator, s: Source, out: *std.ArrayList(u8)) !void {
     try out.appendSlice(gpa, "</body></html>");
 }
 
+const descriptors = [_][]const u8{
+    "font-family:a",    "font-family:'A'",      "font-family:b c d",                      "font-family:1",
+    "src:url(s.css)",   "src:url('a.xhtml')",   "src:url(gone),url(s.css) format(woff2)", "src:local(a),",
+    "src:format(",      "src:url(#),,url()",    "font-weight:bold",                       "font-weight:900 1",
+    "font-weight:0",    "font-weight:1e99",     "font-style:italic",                      "font-style:oblique 9deg",
+    "src:url(data:,x)", "unicode-range:U+0-FF",
+};
+
+const queries = [_][]const u8{
+    "screen",                               "print",      "not amzn-kf8", "(min-width:1px)", "screen and (max-width: 9em)", "not (width)", "((", "a,,b", "",
+    "(orientation:portrait) or (height:0)", "screen and",
+};
+
+/// Rules that hold rules.
+const wrappers = [_][]const u8{
+    "@layer a",                                      "@layer a.b",            "@layer", "@layer a, b; @layer b", "@supports (color: red)",
+    "@supports not ((display:grid) or selector(p))", "@supports ((",          "p",      "div, .c",               "& > p",
+    "> a, + em",                                     "@namespace x 'y'; x|p",
+};
+
+const counter_names = [_][]const u8{ "x", "decimal", "none", "y z", "lower-roman", "" };
+const counter_descriptors = [_][]const u8{
+    "system: cyclic",     "system: numeric",                       "system: additive",           "system: fixed 9e99", "system: extends x", "system: extends decimal",                                                                  "symbols: 'a' 'b'",
+    "symbols: a",         "additive-symbols: 9 'i', 5 'v', 1 'x'", "additive-symbols: 1 a, 9 b", "negative: '(' ')'",  "prefix: '<'",       "suffix: ')'",                                                                              "range: 1 infinite",
+    "range: infinite -3", "pad: 4 '0'",                            "pad: -1 x",                  "fallback: x",        "fallback: decimal", "symbols: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+};
+const page_selectors = [_][]const u8{ "", ":first", "a:left, :right", ":blank", "x:y", ",", "a b" };
+const page_descriptors = [_][]const u8{ "margin: 1em 2em", "size: A4 landscape", "size: 9e99px", "size: auto", "size: 1 2 3", "margin-top: 50%", "background: #fff", "padding: 1px" };
+
 fn stylesheet(gpa: mem.Allocator, s: Source, out: *std.ArrayList(u8)) !void {
     for (0..s.below(12)) |_| {
+        if (s.below(8) == 0) try out.print(gpa, "@media {s}{{", .{s.one(&queries)});
+        if (s.below(6) == 0) try out.print(gpa, "{s}{{", .{s.one(&wrappers)});
+        if (s.below(16) == 0) try out.print(gpa, "@import 's.css' {s};", .{s.one(&queries)});
         try out.print(gpa, "{s} {{", .{s.one(&selectors)});
         for (0..s.below(4)) |_| try out.print(gpa, "{s};", .{s.one(&declarations)});
         // Now and then a rule is left open.
         if (s.below(16) != 0) try out.append(gpa, '}');
+        if (s.below(4) == 0) {
+            try out.print(gpa, "@counter-style {s}{{{s};{s};{s}}}", .{ s.one(&counter_names), s.one(&counter_descriptors), s.one(&counter_descriptors), s.one(&counter_descriptors) });
+            try out.print(gpa, "@page {s}{{{s};{s}}}", .{ s.one(&page_selectors), s.one(&page_descriptors), s.one(&page_descriptors) });
+        }
+        if (s.below(4) == 0) {
+            try out.appendSlice(gpa, "@font-face{");
+            for (0..s.below(5)) |_| try out.print(gpa, "{s};", .{s.one(&descriptors)});
+            if (s.below(16) != 0) try out.append(gpa, '}');
+        }
     }
 }
 
@@ -179,6 +242,7 @@ fn check(b: *const Blocks) !void {
             cell_at = c.end;
         }
         if (block.note) |n| try testing.expect(n < b.notes.len);
+        for (block.runs) |r| if (r.font) |f| try testing.expect(f < b.fonts.len);
     }
     for (b.notes) |n| try testing.expect(n.first <= n.end and n.end <= b.blocks.len);
     for (b.anchors) |a| try testing.expect(a.offset <= b.text.len);

@@ -15,6 +15,7 @@ const Error = diagnostics.Error;
 const Limits = @import("limits.zig").Limits;
 const xmldoc = @import("xmldoc.zig");
 const shown = @import("text.zig");
+const fold = @import("unicode/fold.zig");
 const content = @import("formats/epub/content.zig");
 const css = @import("css/parser.zig");
 const css_references = @import("css/references.zig");
@@ -51,6 +52,39 @@ pub const Run = struct {
     link: ?Link,
     /// The link calls for a note: see `Blocks.notes` of its target.
     noteref: bool = false,
+    /// The book's own font for this run, as an index into `Blocks.fonts`;
+    /// null to use the reader's.
+    font: ?u32 = null,
+    /// Underlines and other lines to draw. A link has an underline unless the
+    /// book takes it away.
+    decoration: style.Decorations = .{},
+    /// Superscript, subscript or another shift from the baseline of the block.
+    vertical_align: style.VerticalAlign = .baseline,
+    /// Superscripts around the run less subscripts: 2 for a superscript of a
+    /// superscript.
+    script_level: i8 = 0,
+    /// Spacing, small capitals, line height and the like.
+    typography: style.Typography = .{},
+    /// Behind the run's text, from the elements within the block.
+    background: ?style.Color = null,
+    no_wrap: bool = false,
+    bidi: style.layout.UnicodeBidi = .normal,
+    /// From a style sheet (`::before`, `::after` or `<q>`'s quotation marks),
+    /// not from the book's own words.
+    generated: bool = false,
+};
+
+/// A font the book brings, from `@font-face`: `Publication.read` of
+/// `resource` gives the file (TrueType, OpenType, WOFF or WOFF2).
+pub const Font = struct {
+    family: []const u8,
+    resource: u32,
+    weight_min: u16,
+    weight_max: u16,
+    slant: style.Slant,
+    /// Entries with the same number come from one rule: other files for the
+    /// same face, best first, for a reader that cannot load the first.
+    face: u32,
 };
 
 /// A cell of a table row. In `text` cells are separated by tabs.
@@ -61,6 +95,20 @@ pub const Cell = struct {
     columns: u16,
     /// 0 for all the rows left.
     rows: u16,
+    vertical_align: style.VerticalAlign = .middle,
+    box: style.Box = .{},
+};
+
+/// A block element with a background, border or padding, or that takes part
+/// in flex, grid, column or positioned layout, and the blocks it holds. Draw boxes from this list: `Block.style.box` is only that of the
+/// innermost element.
+pub const Container = struct {
+    /// Its blocks are `blocks[first..end]`.
+    first: u32,
+    end: u32,
+    box: style.Box,
+    /// The element's text colour, which borders without a colour use.
+    color: ?style.Color,
 };
 
 pub const NoteKind = enum { footnote, endnote };
@@ -85,6 +133,8 @@ pub const Image = struct {
     /// Pixels, where the markup says.
     width: ?u32,
     height: ?u32,
+    /// What the style sheets say of the picture itself: sizes, float, border.
+    box: style.Box = .{},
 };
 
 pub const Block = struct {
@@ -111,7 +161,20 @@ pub const Block = struct {
     lang: []const u8 = "",
     /// The note this block is part of, as an index into `Blocks.notes`.
     note: ?u32 = null,
+    /// What to put before a list item: a bullet or number, or what
+    /// `::marker` says. Not part of `text`.
+    marker: []const u8 = "",
+    /// The `::marker` style, where the book gives one.
+    marker_style: ?*const style.Computed = null,
+    /// The `::first-line` style: what fits on the first line is only known
+    /// once the text is laid out.
+    first_line: ?*const style.Computed = null,
+    /// A `::first-letter`: the runs before `end` already look it, and its box
+    /// says whether it is floated, as a drop capital is.
+    first_letter: ?FirstLetter = null,
 };
+
+pub const FirstLetter = struct { end: u32, box: style.Box };
 
 pub const Anchor = struct { id: []const u8, offset: u32 };
 
@@ -122,6 +185,12 @@ pub const Blocks = struct {
     /// Every id of the document, in order.
     anchors: []const Anchor,
     notes: []const Note,
+    /// The fonts the document's style sheets declare and the book holds.
+    fonts: []const Font = &.{},
+    /// Outer ones first.
+    containers: []const Container = &.{},
+    /// The `@page` rules of the document's style sheets, in order.
+    pages: []const style.PageRule = &.{},
 
     /// The note a `noteref` link's fragment names.
     pub fn note(b: *const Blocks, id: []const u8) ?Note {
@@ -158,11 +227,15 @@ const ops_ns = "http://www.idpf.org/2007/ops";
 /// Elements nested deeper are left out; only a raised XML limit reaches it.
 const max_depth = 512;
 const max_sheets = 64;
+const max_media_bytes = 1024;
 const max_sheet_bytes = 2 << 20;
 /// Bytes of linked sheets read, used or not, after which no more are.
 const max_sheet_read = 8 << 20;
 /// Linked sheets that fail to read; each may cost what it claims to hold.
 const max_sheet_failures = 4;
+/// Text the style sheets of one document may add.
+const max_generated = 1 << 18;
+const max_counters = 256;
 const OOM = mem.Allocator.Error;
 
 pub fn build(gpa: mem.Allocator, p: *Publication, resource: u32, diag: ?*Diagnostic) Error!Blocks {
@@ -195,13 +268,20 @@ pub fn build(gpa: mem.Allocator, p: *Publication, resource: u32, diag: ?*Diagnos
         .sheets = try style.Sheets.init(scratch.allocator(), limits),
         .mobi = p.source == .mobi,
     };
+    b.sheets.viewport = p.viewport;
     try b.collectSheets(parsed.document.root, 0);
-    const root: style.selector.Node = .{ .element = parsed.document.root, .parent = null, .before = &.{} };
+    try b.collectFonts();
+    for (b.sheets.pages.items) |page| {
+        var own = page;
+        own.name = try b.a.dupe(u8, page.name);
+        try b.pages.append(b.a, own);
+    }
+    const root: style.selector.Node = .{ .element = parsed.document.root, .parent = null };
     try b.element(&root, .{ .computed = .{} }, 0);
     try b.close();
     try b.placeAnchors();
 
-    return .{ .arena = arena, .text = b.text.items, .blocks = b.blocks.items, .anchors = b.anchors.items, .notes = b.notes.items };
+    return .{ .arena = arena, .text = b.text.items, .blocks = b.blocks.items, .anchors = b.anchors.items, .notes = b.notes.items, .fonts = b.fonts.items, .containers = b.containers.items, .pages = b.pages.items };
 }
 
 /// What the blocks made inside an element are.
@@ -214,6 +294,8 @@ const Shape = struct {
     made: ?*bool = null,
     interrupted: ?*bool = null,
     lang: []const u8 = "",
+    marker: []const u8 = "",
+    marker_style: ?*const style.Computed = null,
 };
 
 const Counter = struct {
@@ -221,6 +303,9 @@ const Counter = struct {
     /// `<ol reversed>`.
     down: bool = false,
 };
+
+/// A CSS counter, and how deep the element that made it is.
+const Instance = struct { name: []const u8, value: i64, depth: u32 };
 
 /// What an element hands to its children.
 const Context = struct {
@@ -235,6 +320,11 @@ const Context = struct {
     margin_right: f32 = 0,
     link: ?Link = null,
     code: bool = false,
+    decoration: style.Decorations = .{},
+    vertical_align: style.VerticalAlign = .baseline,
+    script_level: i8 = 0,
+    background: ?style.Color = null,
+    bidi: style.layout.UnicodeBidi = .normal,
     in_row: bool = false,
     in_cell: bool = false,
     lang: []const u8 = "",
@@ -273,7 +363,86 @@ const Builder = struct {
     page_break: bool = false,
     cells: std.ArrayList(Cell) = .empty,
     notes: std.ArrayList(Note) = .empty,
+    containers: std.ArrayList(Container) = .empty,
+    counters: std.ArrayList(Instance) = .empty,
+    quote_level: u32 = 0,
+    generated_bytes: usize = 0,
+    generating: bool = false,
+    /// `::first-letter` and `::first-line` waiting for text.
+    pending_letter: ?*const style.Computed = null,
+    pending_line: ?*const style.Computed = null,
     families: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Lists of values that repeat, one copy each, in what is returned.
+    lists: std.StringHashMapUnmanaged([]const u8) = .empty,
+    fonts: std.ArrayList(Font) = .empty,
+    pages: std.ArrayList(style.PageRule) = .empty,
+    /// The case-folded family of each of `fonts`.
+    font_keys: std.ArrayList([]const u8) = .empty,
+    font_choices: std.AutoHashMapUnmanaged(Wanted, ?u32) = .empty,
+
+    /// What a run asks of a font; the family is an interned string.
+    const Wanted = struct { family: usize, weight: u16, italic: bool };
+
+    // -------------------------------------------------------- fonts
+
+    fn collectFonts(b: *Builder) OOM!void {
+        for (b.sheets.faces.items, 0..) |face, number| {
+            for (face.sources) |url| {
+                const target = b.p.resolve(face.base, url) orelse continue;
+                try b.font_keys.append(b.temp, try fold.key(b.temp, face.family));
+                try b.fonts.append(b.a, .{
+                    .family = try b.a.dupe(u8, face.family),
+                    .resource = target.resource,
+                    .weight_min = face.weight_min,
+                    .weight_max = face.weight_max,
+                    .slant = face.slant,
+                    .face = @intCast(number),
+                });
+            }
+        }
+    }
+
+    /// The best of the book's fonts for a run, after CSS Fonts 4 §5.2: names
+    /// match without regard to case, then the slant is chosen, then the
+    /// weight. Of two rules that are equally good, the later one.
+    fn chooseFont(b: *Builder, family: []const u8, weight: u16, italic: bool) OOM!?u32 {
+        if (b.fonts.items.len == 0 or family.len == 0) return null;
+        const slot = try b.font_choices.getOrPut(b.temp, .{ .family = @intFromPtr(family.ptr), .weight = weight, .italic = italic });
+        if (slot.found_existing) return slot.value_ptr.*;
+        slot.value_ptr.* = null;
+        const key = try fold.key(b.temp, family);
+        var best: ?u32 = null;
+        var best_rank: u32 = std.math.maxInt(u32);
+        var best_face: u32 = 0;
+        for (b.fonts.items, b.font_keys.items, 0..) |f, other, i| {
+            if (!mem.eql(u8, key, other)) continue;
+            const slant: u32 = switch (f.slant) {
+                .normal => if (italic) 2 else 0,
+                .italic => if (italic) 0 else 2,
+                .oblique => 1,
+            };
+            const rank = slant * 4000 + weightRank(weight, std.math.clamp(weight, f.weight_min, f.weight_max));
+            if (rank < best_rank or (rank == best_rank and f.face != best_face)) {
+                best = @intCast(i);
+                best_rank = rank;
+                best_face = f.face;
+            }
+        }
+        slot.value_ptr.* = best;
+        return best;
+    }
+
+    /// Lower is tried first.
+    fn weightRank(wanted: u16, have: u16) u32 {
+        const w: u32 = wanted;
+        const h: u32 = have;
+        if (w >= 400 and w <= 500) {
+            if (h >= w and h <= 500) return h - w;
+            return if (h < w) 1000 + w - h else 2000 + h - 500;
+        }
+        if (w < 400) return if (h <= w) w - h else 1000 + h - w;
+        return if (h >= w) h - w else 1000 + w - h;
+    }
 
     // -------------------------------------------------------- sheets
 
@@ -287,26 +456,31 @@ const Builder = struct {
                 if (std.ascii.eqlIgnoreCase(word, "stylesheet")) sheet = true;
                 if (std.ascii.eqlIgnoreCase(word, "alternate")) return;
             }
-            if (sheet and forScreen(el.attr("media"))) {
+            if (sheet and try b.mediaMatches(el.attr("media"))) {
                 if (el.attr("href")) |href| try b.load(b.resource, href, 0);
             }
         } else if (mem.eql(u8, name, "style")) {
             // Elements inside one are not more sheets.
-            if (forScreen(el.attr("media"))) try b.addSheet(try xmldoc.ownText(b.temp, el), b.resource, 0);
+            if (try b.mediaMatches(el.attr("media"))) try b.addSheet(try xmldoc.ownText(b.temp, el), b.resource, 0);
             return;
         }
         var it = el.elements();
         while (it.next()) |child| try b.collectSheets(child, depth + 1);
     }
 
-    fn forScreen(media: ?[]const u8) bool {
-        var it = mem.tokenizeAny(u8, media orelse return true, " ,\t\r\n");
-        var empty = true;
-        while (it.next()) |word| {
-            empty = false;
-            if (std.ascii.eqlIgnoreCase(word, "all") or std.ascii.eqlIgnoreCase(word, "screen")) return true;
-        }
-        return empty;
+    /// Whether a `media` attribute applies.
+    fn mediaMatches(b: *Builder, attribute: ?[]const u8) OOM!bool {
+        const text = attribute orelse return true;
+        // Nothing that could end the rule it is parsed as the prelude of.
+        if (text.len > max_media_bytes or mem.findAny(u8, text, "{};") != null) return false;
+        const wrapped = try std.fmt.allocPrint(b.temp, "@media {s}{{}}", .{text});
+        var sheet = css.parse(.stylesheet, b.gpa, wrapped, "", b.sheets.limits, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        defer sheet.deinit();
+        if (sheet.value.len != 1) return false;
+        return style.media.matches(sheet.value[0].prelude, b.p.viewport);
     }
 
     fn load(b: *Builder, from: u32, href: []const u8, depth: u32) OOM!void {
@@ -327,20 +501,61 @@ const Builder = struct {
         try b.addSheet(try b.temp.dupe(u8, bytes), target.resource, depth);
     }
 
+    const Import = struct {
+        /// The media query list.
+        media: []const css.Value = &.{},
+        /// The name in `layer(name)`, empty for a bare `layer`.
+        layer: ?[]const css.Value = null,
+    };
+
+    /// What follows the URL of an `@import`. `supports()` is not looked into.
+    fn importParts(prelude: []const css.Value) Import {
+        var out: Import = .{};
+        var url = false;
+        for (prelude, 0..) |v, i| {
+            if (v == .token and v.token.type == .whitespace) continue;
+            if (!url) {
+                url = true;
+                continue;
+            }
+            const word = if (v == .token) (if (v.token.type == .ident) v.token.value else "") else v.group.name;
+            if (std.ascii.eqlIgnoreCase(word, "layer")) {
+                out.layer = if (v == .group) v.group.values else &.{};
+                continue;
+            }
+            if (std.ascii.eqlIgnoreCase(word, "supports")) continue;
+            out.media = prelude[i..];
+            break;
+        }
+        return out;
+    }
+
     /// Imports first, then the sheet itself.
     fn addSheet(b: *Builder, bytes: []const u8, resource: u32, depth: u32) OOM!void {
         if (b.sheet_count >= max_sheets or bytes.len > max_sheet_bytes - b.sheet_bytes) return;
         b.sheet_count += 1;
         b.sheet_bytes += bytes.len;
+        const layer = b.sheets.outer;
         if (depth < 8 and std.ascii.findIgnoreCase(bytes, "@import") != null) {
             if (css.parse(.stylesheet, b.gpa, bytes, "", b.sheets.limits, null)) |parsed| {
                 var sheet = parsed;
                 defer sheet.deinit();
-                var urls: css_references.List = .empty;
-                try css_references.fromRules(b.temp, &urls, sheet.value);
-                for (urls.items) |url| if (url.kind == .import) try b.load(resource, url.text, depth + 1);
+                for (sheet.value) |at| {
+                    if (at.kind != .at) continue;
+                    // Layers named before an import keep their place.
+                    if (!at.block and std.ascii.eqlIgnoreCase(at.name, "layer")) try b.sheets.declareLayers(layer, at.prelude);
+                    if (!std.ascii.eqlIgnoreCase(at.name, "import")) continue;
+                    const import = importParts(at.prelude);
+                    if (!style.media.matches(import.media, b.p.viewport)) continue;
+                    var urls: css_references.List = .empty;
+                    try css_references.fromRules(b.temp, &urls, &.{at});
+                    b.sheets.outer = if (import.layer) |name| try b.sheets.importLayer(layer, name) else layer;
+                    defer b.sheets.outer = layer;
+                    for (urls.items) |url| try b.load(resource, url.text, depth + 1);
+                }
             } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
         }
+        b.sheets.base = resource;
         try b.sheets.addAuthor(bytes);
     }
 
@@ -365,6 +580,19 @@ const Builder = struct {
                 try out.print(b.temp, "font-size:{s};", .{sizes[@intCast(std.math.clamp(n, 1, 7) - 1)]});
             }
         }
+        if (el.attr("valign")) |v| for ([_][]const u8{ "top", "middle", "bottom", "baseline" }) |known| {
+            if (std.ascii.eqlIgnoreCase(v, known)) try out.print(b.temp, "vertical-align:{s};", .{known});
+        };
+        if (el.attr("bgcolor")) |v| if (plain(v, "#")) try out.print(b.temp, "background-color:{s};", .{v});
+        if (mem.eql(u8, name, "ol") or mem.eql(u8, name, "ul") or mem.eql(u8, name, "li")) {
+            if (el.attr("type")) |v| {
+                const kinds = [_][2][]const u8{
+                    .{ "1", "decimal" },     .{ "a", "lower-alpha" }, .{ "A", "upper-alpha" }, .{ "i", "lower-roman" },
+                    .{ "I", "upper-roman" }, .{ "disc", "disc" },     .{ "circle", "circle" }, .{ "square", "square" },
+                };
+                for (kinds) |kind| if (mem.eql(u8, v, kind[0])) try out.print(b.temp, "list-style-type:{s};", .{kind[1]});
+            }
+        }
         // MOBI's meaning for these on a paragraph (MobileRead wiki).
         if (b.mobi and (mem.eql(u8, name, "p") or mem.eql(u8, name, "div"))) {
             if (el.attr("width")) |v| if (plain(v, ".%-")) try out.print(b.temp, "text-indent:{s};", .{v});
@@ -386,6 +614,7 @@ const Builder = struct {
         const el = node.element;
         const name = el.name.local;
         var computed = try b.sheets.compute(b.gpa, node, outer.computed, outer.root_size, try b.hints(el));
+        try b.lasting(&computed);
         const dtbook = mem.eql(u8, el.name.uri, content.dtbook_ns);
         if (dtbook and computed.display == .@"inline" and isDtbookBlock(name)) computed.display = if (mem.eql(u8, name, "li")) .list_item else .block;
 
@@ -410,6 +639,21 @@ const Builder = struct {
         }
         in.computed = computed;
         if (depth == 0) in.root_size = computed.font_size;
+        // What the children make is gone when this element ends.
+        defer b.leaveCounters(depth);
+        try b.count(computed, depth);
+        if (computed.atomic) in.decoration = .{};
+        in.decoration = in.decoration.with(computed);
+        // On a cell it places the cell's content, not a run within the line.
+        const is_cell = in.in_row and (mem.eql(u8, name, "td") or mem.eql(u8, name, "th"));
+        if (computed.display != .@"inline" or is_cell) {
+            in.vertical_align = .baseline;
+            in.script_level = 0;
+        } else if (computed.vertical_align != .baseline) {
+            in.vertical_align = computed.vertical_align;
+            if (computed.vertical_align == .super) in.script_level +|= 1;
+            if (computed.vertical_align == .sub) in.script_level -|= 1;
+        }
 
         if (el.name.is(content.svg_ns, "svg")) return b.svg(el, in, 0);
         if (el.name.is(mathml_ns, "math")) {
@@ -473,11 +717,11 @@ const Builder = struct {
             if (computed.break_before == .page) b.page_break = true;
             in.margin_left += switch (computed.margin_left) {
                 .em => |e| e,
-                .percent => 0,
+                .percent, .mixed => 0,
             };
             in.margin_right += switch (computed.margin_right) {
                 .em => |e| e,
-                .percent => 0,
+                .percent, .mixed => 0,
             };
             var shape: Shape = .{ .style = computed, .interrupted = &interrupted, .level = in.list_depth, .lang = in.lang };
             if (computed.margin_left == .em) shape.style.margin_left = .{ .em = in.margin_left };
@@ -498,11 +742,15 @@ const Builder = struct {
                     shape.ordinal = n.next;
                     n.next = if (n.down) n.next -| 1 else n.next +| 1;
                 }
+                if (shape.ordinal) |n| try b.setCounter("list-item", n, depth);
+                try b.listMarker(node, &shape, computed, in.root_size, depth);
             } else if (outer.shape.kind == .list_item) {
                 // The item's first block is the item.
                 shape.kind = .list_item;
                 shape.ordinal = outer.shape.ordinal;
                 shape.made = outer.shape.made;
+                shape.marker = outer.shape.marker;
+                shape.marker_style = outer.shape.marker_style;
             }
             if (mem.eql(u8, name, "tr")) {
                 shape.kind = .table_row;
@@ -512,6 +760,22 @@ const Builder = struct {
             in.shape = shape;
         }
         if (mem.eql(u8, name, "hr")) return b.rule(in);
+
+        // The index of the box this element is.
+        var boxed: ?usize = null;
+        // A child of a flex or grid container takes part in its layout.
+        const item = outer.computed.box.formatting == .flex or outer.computed.box.formatting == .grid;
+        if (block and (computed.box.significant() or item)) {
+            boxed = b.containers.items.len;
+            try b.containers.append(b.a, .{ .first = @intCast(b.blocks.items.len), .end = 0, .box = computed.box, .color = computed.color });
+        }
+        // On a block these paint the box; within one they paint the text.
+        if (block or is_cell) {
+            in.background = null;
+        } else if (computed.box.background_color) |c| {
+            in.background = c;
+        }
+        in.bidi = if (block) .normal else computed.box.unicode_bidi;
 
         // The index of the note this element is.
         var noted: ?usize = null;
@@ -527,40 +791,406 @@ const Builder = struct {
             in.note = @intCast(noted.?);
         };
 
-        var before: std.ArrayList(*const xmldoc.Element) = .empty;
+        // The element's own first letter and line, and what they stand in for.
+        var letter: ?*const style.Computed = null;
+        var line: ?*const style.Computed = null;
+        const letter_before = b.pending_letter;
+        const line_before = b.pending_line;
+        if (block) {
+            if (try b.sheets.computePseudo(b.gpa, node, .first_letter, computed, in.root_size)) |c| letter = try b.publish(c);
+            if (try b.sheets.computePseudo(b.gpa, node, .first_line, computed, in.root_size)) |c| line = try b.publish(c);
+            if (letter != null) b.pending_letter = letter;
+            if (line != null) b.pending_line = line;
+        }
+        try b.generate(node, .before, in, depth);
+        const siblings = try b.elementsOf(el);
+        var index: usize = 0;
         for (el.children) |child| switch (child) {
             .text, .cdata => |t| try b.add(t, in),
             .element => |e| {
-                const next: style.selector.Node = .{ .element = e, .parent = node, .before = before.items };
+                const next: style.selector.Node = .{ .element = e, .parent = node, .siblings = siblings, .index = index };
                 try b.element(&next, in, depth + 1);
-                try before.append(b.temp, e);
+                index += 1;
             },
             else => {},
         };
+        try b.generate(node, .after, in, depth);
         if (cell) |i| b.cells.items[i].end = @intCast(b.text.items.len);
+        if (block) {
+            try b.close();
+            // With no text here, an outer one still waits; once text has
+            // taken this one, that was the outer one's first too.
+            if (letter != null) b.pending_letter = if (b.pending_letter == letter) letter_before else null;
+            if (line != null) b.pending_line = if (b.pending_line == line) line_before else null;
+            if (computed.break_after == .page) b.page_break = true;
+        }
+        if (noted) |i| b.notes.items[i].end = @intCast(b.blocks.items.len);
+        if (boxed) |i| b.containers.items[i].end = @intCast(b.blocks.items.len);
+    }
+
+    /// A computed style as it may be handed out.
+    fn plainStyle(b: *Builder, computed: style.Computed) OOM!style.Computed {
+        var out = computed;
+        out.font_family = try b.intern(out.font_family);
+        out.page = try b.intern(out.page);
+        out.typography.list_style_string = try b.intern(out.typography.list_style_string);
+        out.custom = null;
+        out.quotes = null;
+        out.content = null;
+        out.counter_reset = null;
+        out.counter_set = null;
+        out.counter_increment = null;
+        return out;
+    }
+
+    fn publish(b: *Builder, computed: style.Computed) OOM!*const style.Computed {
+        const out = try b.a.create(style.Computed);
+        out.* = try b.plainStyle(computed);
+        return out;
+    }
+
+    // ------------------------------------------------------- counters
+
+    /// The counter of this name that is in force, if there is one.
+    fn counterNamed(b: *Builder, name: []const u8) ?*Instance {
+        var i = b.counters.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (mem.eql(u8, b.counters.items[i].name, name)) return &b.counters.items[i];
+        }
+        return null;
+    }
+
+    /// `counter-reset`: a new counter for the element, its descendants and the
+    /// siblings after it. One a sibling made is taken over.
+    fn resetCounter(b: *Builder, name: []const u8, value: i64, depth: u32) OOM!void {
+        if (b.counterNamed(name)) |found| if (found.depth == depth) {
+            found.value = value;
+            return;
+        };
+        if (b.counters.items.len >= max_counters) return;
+        try b.counters.append(b.temp, .{ .name = try b.temp.dupe(u8, name[0..@min(name.len, 64)]), .value = value, .depth = depth });
+    }
+
+    fn setCounter(b: *Builder, name: []const u8, value: i64, depth: u32) OOM!void {
+        if (b.counterNamed(name)) |found| found.value = value else try b.resetCounter(name, value, depth);
+    }
+
+    /// The names and numbers of a counter property; a name without one has
+    /// `otherwise`.
+    fn counterList(b: *Builder, value: ?[]const css.Value, otherwise: i64, comptime kind: enum { reset, set, increment }, depth: u32) OOM!void {
+        const list = value orelse return;
+        var name: ?[]const u8 = null;
+        for (0..list.len + 1) |i| {
+            const v: ?css.Value = if (i < list.len) list[i] else null;
+            if (v != null and v.? == .token and v.?.token.type == .whitespace) continue;
+            const number: ?i64 = if (v != null and v.? == .token and v.?.token.type == .number and v.?.token.integer) @intFromFloat(std.math.clamp(v.?.token.number, -1e9, 1e9)) else null;
+            if (name) |n| {
+                const amount = number orelse otherwise;
+                switch (kind) {
+                    .reset => try b.resetCounter(n, amount, depth),
+                    .set => try b.setCounter(n, amount, depth),
+                    .increment => {
+                        if (b.counterNamed(n) == null) try b.resetCounter(n, 0, depth);
+                        if (b.counterNamed(n)) |found| found.value +|= amount;
+                    },
+                }
+                name = null;
+                if (number != null) continue;
+            }
+            const word = v orelse break;
+            if (word != .token or word.token.type != .ident or std.ascii.eqlIgnoreCase(word.token.value, "none")) break;
+            name = word.token.value;
+        }
+    }
+
+    fn count(b: *Builder, computed: style.Computed, depth: u32) OOM!void {
+        try b.counterList(computed.counter_reset, 0, .reset, depth);
+        try b.counterList(computed.counter_increment, 1, .increment, depth);
+        try b.counterList(computed.counter_set, 0, .set, depth);
+    }
+
+    fn leaveCounters(b: *Builder, depth: u32) void {
+        while (b.counters.items.len != 0 and b.counters.items[b.counters.items.len - 1].depth > depth) _ = b.counters.pop();
+    }
+
+    // ------------------------------------------------ generated content
+
+    /// The quotation mark of a depth: from `quotes`, or the English pair.
+    fn quote(computed: style.Computed, level: u32, closing: bool) []const u8 {
+        const written = computed.quotes orelse {
+            if (level == 0) return if (closing) "\u{201D}" else "\u{201C}";
+            return if (closing) "\u{2019}" else "\u{2018}";
+        };
+        var pairs: usize = 0;
+        for (written) |v| {
+            if (v == .token and v.token.type == .string) pairs += 1;
+        }
+        pairs /= 2;
+        if (pairs == 0) return "";
+        var wanted = @min(level, pairs - 1) * 2 + @intFromBool(closing);
+        for (written) |v| {
+            if (v != .token or v.token.type != .string) continue;
+            if (wanted == 0) return v.token.value;
+            wanted -= 1;
+        }
+        return "";
+    }
+
+    /// The text `content` asks for; null for `none`, `normal` or nothing
+    /// that can be read.
+    fn contentText(b: *Builder, el: *const xmldoc.Element, computed: style.Computed) OOM!?[]const u8 {
+        const list = computed.content orelse return null;
+        var out: std.ArrayList(u8) = .empty;
+        var any = false;
+        for (list) |v| {
+            if (out.items.len >= max_generated) break;
+            switch (v) {
+                .token => |t| switch (t.type) {
+                    .string => {
+                        any = true;
+                        try out.appendSlice(b.temp, t.value[0..@min(t.value.len, max_generated)]);
+                    },
+                    .ident => {
+                        const open = std.ascii.eqlIgnoreCase(t.value, "open-quote");
+                        const close_ = std.ascii.eqlIgnoreCase(t.value, "close-quote");
+                        const silent_open = std.ascii.eqlIgnoreCase(t.value, "no-open-quote");
+                        const silent_close = std.ascii.eqlIgnoreCase(t.value, "no-close-quote");
+                        if (close_ or silent_close) b.quote_level -|= 1;
+                        if (open) try out.appendSlice(b.temp, quote(computed, b.quote_level, false));
+                        if (close_) try out.appendSlice(b.temp, quote(computed, b.quote_level, true));
+                        if (open or silent_open) b.quote_level +|= 1;
+                        if (open or close_ or silent_open or silent_close) any = true;
+                    },
+                    // What follows is a description for speech.
+                    .delim => if (mem.eql(u8, t.value, "/")) break,
+                    else => {},
+                },
+                .group => |g| {
+                    if (g.open != .function) continue;
+                    var parts: [3]css.Value = undefined;
+                    var n: usize = 0;
+                    for (g.values) |inner| {
+                        if (inner == .token and (inner.token.type == .whitespace or inner.token.type == .comma)) continue;
+                        if (n == parts.len) break;
+                        parts[n] = inner;
+                        n += 1;
+                    }
+                    if (n == 0 or parts[0] != .token) continue;
+                    const name = parts[0].token.value;
+                    if (std.ascii.eqlIgnoreCase(g.name, "attr")) {
+                        const value = el.attr(name) orelse "";
+                        any = true;
+                        try out.appendSlice(b.temp, value[0..@min(value.len, max_generated)]);
+                        continue;
+                    }
+                    const all = std.ascii.eqlIgnoreCase(g.name, "counters");
+                    if (!all and !std.ascii.eqlIgnoreCase(g.name, "counter")) continue;
+                    any = true;
+                    const style_at: usize = if (all) 2 else 1;
+                    const kind_value: ?css.Value = if (n > style_at) parts[style_at] else null;
+                    const between_ = if (all and n > 1 and parts[1] == .token) parts[1].token.value else "";
+                    var written = false;
+                    if (all) {
+                        for (b.counters.items) |c| {
+                            if (!mem.eql(u8, c.name, name) or out.items.len >= max_generated) continue;
+                            if (written) try out.appendSlice(b.temp, between_[0..@min(between_.len, 64)]);
+                            try b.counterText(&out, kind_value, c.value);
+                            written = true;
+                        }
+                    }
+                    // A counter that was never made counts from zero.
+                    if (!written) try b.counterText(&out, kind_value, if (b.counterNamed(name)) |c| c.value else 0);
+                },
+            }
+        }
+        return if (any) out.items else null;
+    }
+
+    /// The text of `::before` or `::after`.
+    fn generate(b: *Builder, node: *const style.selector.Node, pseudo: style.selector.Pseudo, outer: Context, depth: u32) OOM!void {
+        var computed = try b.sheets.computePseudo(b.gpa, node, pseudo, outer.computed, outer.root_size) orelse return;
+        try b.lasting(&computed);
+        if (computed.display == .none) return;
+        // It counts as a child of the element.
+        defer b.leaveCounters(depth + 1);
+        try b.count(computed, depth + 1);
+        const whole = try b.contentText(node.element, computed) orelse return;
+        const text = whole[0..@min(whole.len, max_generated - b.generated_bytes)];
+        b.generated_bytes += text.len;
+        if (text.len == 0) return;
+
+        var in = outer;
+        in.computed = computed;
+        if (computed.atomic) in.decoration = .{};
+        in.decoration = in.decoration.with(computed);
+        const block = computed.display != .@"inline" and !in.in_row;
+        if (block) {
+            try b.close();
+            if (computed.break_before == .page) b.page_break = true;
+            in.shape = .{ .style = computed, .level = in.list_depth, .lang = in.lang };
+            in.vertical_align = .baseline;
+            in.script_level = 0;
+            in.background = null;
+        } else {
+            if (computed.vertical_align != .baseline) in.vertical_align = computed.vertical_align;
+            if (computed.box.background_color) |c| in.background = c;
+        }
+        b.generating = true;
+        defer b.generating = false;
+        try b.add(text, in);
         if (block) {
             try b.close();
             if (computed.break_after == .page) b.page_break = true;
         }
-        if (noted) |i| b.notes.items[i].end = @intCast(b.blocks.items.len);
+    }
+
+    /// The style a name stands for when it is one a sheet defines or one the
+    /// standard has that `ListType` has not; null for the others.
+    fn counterStyle(b: *Builder, name: []const u8) ?style.counters.Style {
+        if (style.counters.find(b.sheets.counter_styles.items, name)) |found| {
+            // The sheets' own are always used; of the standard's, those that
+            // `ListType` has are written by `style.marker`.
+            for (b.sheets.counter_styles.items) |own| if (mem.eql(u8, own.name, name)) return found;
+            if (style.layout.enumValue(style.layout.ListType, .{ .token = .{ .type = .ident, .start = 0, .end = 0, .value = name } }) != null) return null;
+            return found;
+        }
+        return null;
+    }
+
+    /// `n` as a counter written in the style that `value` names.
+    fn counterText(b: *Builder, out: *std.ArrayList(u8), value: ?css.Value, n: i64) OOM!void {
+        if (value) |v| {
+            if (v == .group and v.group.open == .function and std.ascii.eqlIgnoreCase(v.group.name, "symbols")) {
+                if (try style.counters.fromSymbols(b.temp, v.group)) |anonymous| {
+                    return style.counters.write(b.temp, out, b.sheets.counter_styles.items, anonymous, n, 0);
+                }
+            } else if (v == .token and v.token.type == .ident) {
+                if (b.counterStyle(v.token.value)) |found| return style.counters.write(b.temp, out, b.sheets.counter_styles.items, found, n, 0);
+            }
+        }
+        var buffer: [32]u8 = undefined;
+        const kind: style.layout.ListType = if (value) |v| style.layout.enumValue(style.layout.ListType, v) orelse .decimal else .decimal;
+        try out.appendSlice(b.temp, style.layout.counter(&buffer, if (kind == .named) .decimal else kind, n));
+    }
+
+    /// The marker of a list item whose style is one that `ListType` names, a
+    /// style a sheet defines or `symbols()`.
+    fn markerText(b: *Builder, typography: style.layout.Typography, ordinal: ?u32) OOM!?[]const u8 {
+        const kind = typography.list_style_type;
+        var found: ?style.counters.Style = null;
+        if (kind == .named) {
+            const written = typography.list_style_string;
+            found = if (mem.startsWith(u8, written, style.counters.separator)) try style.counters.decodeSymbols(b.temp, written) else b.counterStyle(written) orelse style.counters.builtin(written);
+            // A name that no style defines is written in decimal.
+            if (found == null) found = style.counters.builtin("decimal");
+        } else if (kind != .string and kind != .none) {
+            var name: [24]u8 = undefined;
+            const tag = @tagName(kind);
+            if (tag.len > name.len) return null;
+            for (tag, name[0..tag.len]) |c, *o| o.* = if (c == '_') '-' else c;
+            for (b.sheets.counter_styles.items) |own| {
+                if (mem.eql(u8, own.name, name[0..tag.len])) found = own.style;
+            }
+        }
+        const chosen = found orelse return null;
+        var out: std.ArrayList(u8) = .empty;
+        try style.counters.marker(b.temp, &out, b.sheets.counter_styles.items, chosen, ordinal orelse 1);
+        return out.items;
+    }
+
+    fn listMarker(b: *Builder, node: *const style.selector.Node, shape: *Shape, computed: style.Computed, root_size: f32, depth: u32) OOM!void {
+        var own = try b.sheets.computePseudo(b.gpa, node, .marker, computed, root_size);
+        if (own) |*c| try b.lasting(c);
+        var buffer: [32]u8 = undefined;
+        const typography = if (own) |c| c.typography else computed.typography;
+        var text: []const u8 = try b.markerText(typography, shape.ordinal) orelse style.marker(&buffer, typography.list_style_type, typography.list_style_string, shape.ordinal);
+        if (own) |c| {
+            shape.marker_style = try b.publish(c);
+            defer b.leaveCounters(depth + 1);
+            try b.count(c, depth + 1);
+            if (c.content != null) text = try b.contentText(node.element, c) orelse "";
+        }
+        shape.marker = try b.intern(text[0..@min(text.len, 256)]);
+    }
+
+    /// Styles the first letter of the block about to be closed, with the
+    /// punctuation around it, by splitting its runs.
+    fn firstLetter(b: *Builder, block: *Block, computed: *const style.Computed) OOM!void {
+        const text = b.text.items[block.start..block.end];
+        var i: usize = 0;
+        var letter = false;
+        var end: usize = 0;
+        while (i < text.len) {
+            const from = i;
+            const cp = shown.decode(text, &i);
+            const punctuation = isPunctuation(cp);
+            const mark = cp >= 0x300 and cp <= 0x36f;
+            if (!letter) {
+                if (cp == ' ' or cp == '\n' or cp == '\t') {
+                    if (from == 0) continue;
+                    break;
+                }
+                if (!punctuation) letter = true;
+            } else if (!punctuation and !mark) break;
+            end = i;
+        }
+        if (!letter) return;
+        const split: u32 = block.start + @as(u32, @intCast(end));
+        block.first_letter = .{ .end = split, .box = computed.box };
+        var n: usize = 0;
+        while (n < b.runs.items.len and b.runs.items[n].start < split) : (n += 1) {}
+        if (n == 0) return;
+        if (b.runs.items[n - 1].end > split) {
+            var rest = b.runs.items[n - 1];
+            rest.start = split;
+            b.runs.items[n - 1].end = split;
+            try b.runs.insert(b.temp, n, rest);
+        }
+        const family = try b.intern(computed.font_family);
+        for (b.runs.items[0..n]) |*run| {
+            run.bold = computed.font_weight >= 600;
+            run.italic = computed.italic;
+            run.font_size = computed.font_size;
+            run.font_family = family;
+            run.font = try b.chooseFont(family, computed.font_weight, computed.italic);
+            run.color = computed.color;
+            run.transform = computed.text_transform;
+            run.typography = (try b.plainStyle(computed.*)).typography;
+            run.decoration = run.decoration.with(computed.*);
+            if (computed.box.background_color) |c| run.background = c;
+        }
+    }
+
+    fn isPunctuation(cp: u21) bool {
+        return switch (cp) {
+            '!'...'/', ':'...'@', '['...'`', '{'...'~' => true,
+            0xa1, 0xa7, 0xab, 0xb6, 0xb7, 0xbb, 0xbf, 0x2010...0x2027, 0x2030...0x205e, 0x3001...0x3003, 0x3008...0x3011 => true,
+            else => false,
+        };
     }
 
     /// Ids inside what is not shown still lead to the place, and notes there
     /// still come out.
     fn hidden(b: *Builder, node: *const style.selector.Node, in: Context, depth: u32) OOM!void {
         if (depth > max_depth) return;
-        var before: std.ArrayList(*const xmldoc.Element) = .empty;
-        var it = node.element.elements();
-        while (it.next()) |child| {
-            const next: style.selector.Node = .{ .element = child, .parent = node, .before = before.items };
+        const siblings = try b.elementsOf(node.element);
+        for (siblings, 0..) |child, index| {
+            const next: style.selector.Node = .{ .element = child, .parent = node, .siblings = siblings, .index = index };
             if (noteKind(child, mem.eql(u8, child.name.uri, content.dtbook_ns)) != null) {
                 try b.element(&next, in, depth + 1);
             } else {
                 if (child.attr("id")) |id| try b.addAnchor(id);
                 try b.hidden(&next, in, depth + 1);
             }
-            try before.append(b.temp, child);
         }
+    }
+
+    fn elementsOf(b: *Builder, el: *const xmldoc.Element) OOM![]const *const xmldoc.Element {
+        var list: std.ArrayList(*const xmldoc.Element) = .empty;
+        var it = el.elements();
+        while (it.next()) |child| try list.append(b.temp, child);
+        return list.items;
     }
 
     fn hasWord(list: ?[]const u8, word: []const u8) bool {
@@ -661,20 +1291,66 @@ const Builder = struct {
             .runs = &.{},
             .lang = shape.lang,
             .note = in.note,
+            .marker = shape.marker,
+            .marker_style = shape.marker_style,
         };
         if (kind == .list_item) if (shape.made) |made| {
             if (made.*) {
                 out.kind = .paragraph;
                 out.ordinal = null;
+                out.marker = "";
+                out.marker_style = null;
             }
             made.* = true;
         };
         out.style.break_before = if (b.page_break) .page else if (shape.style.break_before == .page) .auto else shape.style.break_before;
         if (shape.style.break_after == .page) out.style.break_after = .auto;
-        out.style.font_family = try b.intern(out.style.font_family);
+        out.style = try b.plainStyle(out.style);
         b.page_break = false;
         if (shape.interrupted) |i| i.* = false;
         return out;
+    }
+
+    /// `items` in what is returned, once for equal lists.
+    fn lastingList(b: *Builder, comptime T: type, items: []const T) OOM![]const T {
+        if (items.len == 0) return &.{};
+        const key = mem.sliceAsBytes(items);
+        const slot = try b.lists.getOrPut(b.temp, key);
+        if (!slot.found_existing) {
+            const copy_ = try b.a.alignedAlloc(u8, .@"8", key.len);
+            @memcpy(copy_, key);
+            slot.key_ptr.* = copy_;
+            slot.value_ptr.* = copy_;
+        }
+        const pointer: [*]const T = @ptrCast(@alignCast(slot.value_ptr.*.ptr));
+        return pointer[0..items.len];
+    }
+
+    /// Makes what the lists and texts of a struct point to last as long as
+    /// what is returned.
+    fn lastingFields(b: *Builder, ptr: anytype) OOM!void {
+        const info = @typeInfo(@TypeOf(ptr.*)).@"struct";
+        inline for (info.field_names, info.field_types) |name, F| {
+            const field = &@field(ptr.*, name);
+            if (F == []const u8) {
+                field.* = try b.intern(field.*);
+            } else if (F == style.layout.types.Image) {
+                field.text = try b.intern(field.text);
+            } else if (@typeInfo(F) == .pointer and @typeInfo(F).pointer.size == .slice) {
+                const E = @typeInfo(F).pointer.child;
+                if (E == style.layout.types.Image) {
+                    const copy_ = try b.temp.alloc(E, field.len);
+                    for (field.*, copy_) |one, *out| out.* = .{ .kind = one.kind, .text = try b.intern(one.text) };
+                    field.* = try b.lastingList(E, copy_);
+                } else field.* = try b.lastingList(E, field.*);
+            }
+        }
+    }
+
+    /// Makes what a style points to last as long as what is returned.
+    fn lasting(b: *Builder, computed: *style.Computed) OOM!void {
+        try b.lastingFields(&computed.typography);
+        try b.lastingFields(&computed.box);
     }
 
     /// One copy, in what is returned, of a string that repeats.
@@ -706,6 +1382,14 @@ const Builder = struct {
         }
         while (b.runs.items.len != 0 and b.runs.items[b.runs.items.len - 1].start >= block.end) _ = b.runs.pop();
         if (b.runs.items.len != 0) b.runs.items[b.runs.items.len - 1].end = block.end;
+        if (b.pending_line) |line| {
+            block.first_line = line;
+            b.pending_line = null;
+        }
+        if (b.pending_letter) |letter| {
+            try b.firstLetter(&block, letter);
+            b.pending_letter = null;
+        }
         for (b.cells.items) |*c| {
             c.start = @min(c.start, block.end);
             c.end = @min(c.end, block.end);
@@ -735,6 +1419,12 @@ const Builder = struct {
         while (i < raw.len) {
             const cp = shown.decode(raw, &i);
             const white = cp == ' ' or cp == '\t' or cp == '\n' or cp == '\r';
+            if (cp == '\n' and !keep and in.computed.keep_lines) {
+                try b.lineBreak();
+                // The next line starts a run of its own if the look differs.
+                styled = false;
+                continue;
+            }
             if (white and !keep) {
                 b.space = true;
                 continue;
@@ -753,7 +1443,8 @@ const Builder = struct {
                 if (last != '\n' and last != '\t' and last != ' ') {
                     // The space belongs to the run before it, unless that
                     // would stretch a link.
-                    if (b.runs.items[b.runs.items.len - 1].link != null) try b.style_(in);
+                    const previous = b.runs.items[b.runs.items.len - 1];
+                    if (previous.link != null or previous.generated != b.generating) try b.style_(in);
                     try b.text.append(b.a, ' ');
                     b.runs.items[b.runs.items.len - 1].end = @intCast(b.text.items.len);
                 }
@@ -782,6 +1473,7 @@ const Builder = struct {
     /// Starts a run where the look or the link changes.
     fn style_(b: *Builder, in: Context) OOM!void {
         const c = in.computed;
+        const family = try b.intern(c.font_family);
         const run: Run = .{
             .start = @intCast(b.text.items.len),
             .end = @intCast(b.text.items.len),
@@ -789,19 +1481,36 @@ const Builder = struct {
             .italic = c.italic,
             .code = in.code or std.ascii.findIgnoreCase(c.font_family, "mono") != null,
             .font_size = c.font_size,
-            .font_family = try b.intern(c.font_family),
+            .font_family = family,
+            .font = try b.chooseFont(family, c.font_weight, c.italic),
             .color = c.color,
             .transform = c.text_transform,
             .direction = c.direction,
             .lang = in.lang,
             .link = in.link,
             .noteref = in.noteref,
+            .decoration = in.decoration,
+            .vertical_align = in.vertical_align,
+            .script_level = in.script_level,
+            .typography = blk: {
+                var typography = c.typography;
+                typography.list_style_string = try b.intern(typography.list_style_string);
+                break :blk typography;
+            },
+            .background = in.background,
+            .no_wrap = c.no_wrap,
+            .bidi = in.bidi,
+            .generated = b.generating,
         };
         if (b.runs.items.len != 0) {
             const last = b.runs.items[b.runs.items.len - 1];
             if (last.bold == run.bold and last.italic == run.italic and last.code == run.code and last.font_size == run.font_size and
-                last.font_family.ptr == run.font_family.ptr and std.meta.eql(last.color, run.color) and sameLink(last.link, run.link) and
-                last.transform == run.transform and last.direction == run.direction and last.lang.ptr == run.lang.ptr and last.noteref == run.noteref) return;
+                last.font_family.ptr == run.font_family.ptr and last.font == run.font and std.meta.eql(last.color, run.color) and sameLink(last.link, run.link) and
+                last.transform == run.transform and last.direction == run.direction and last.lang.ptr == run.lang.ptr and last.noteref == run.noteref and
+                last.script_level == run.script_level and std.meta.eql(last.vertical_align, run.vertical_align) and
+                std.meta.eql(last.decoration, run.decoration) and std.meta.eql(last.typography, run.typography) and
+                std.meta.eql(last.background, run.background) and last.no_wrap == run.no_wrap and last.bidi == run.bidi and
+                last.generated == run.generated) return;
         }
         try b.runs.append(b.temp, run);
     }
@@ -841,6 +1550,8 @@ const Builder = struct {
             .header = mem.eql(u8, el.name.local, "th"),
             .columns = std.math.clamp(columns, 1, 1000),
             .rows = std.fmt.parseInt(u16, el.attr("rowspan") orelse "1", 10) catch 1,
+            .vertical_align = in.computed.vertical_align,
+            .box = in.computed.box,
         });
         return b.cells.items.len - 1;
     }
@@ -865,11 +1576,12 @@ const Builder = struct {
             .alt = b.text.items[block.start..block.end],
             .width = pixels(el.attr("width")),
             .height = pixels(el.attr("height")),
+            .box = in.computed.box,
         };
         // `alt` must not move when the text grows.
         block.image.?.alt = try b.a.dupe(u8, block.image.?.alt);
         if (in.link) |l| {
-            block.runs = try b.a.dupe(Run, &.{.{ .start = block.start, .end = block.end, .bold = false, .italic = false, .code = false, .font_size = in.computed.font_size, .font_family = "", .color = null, .lang = in.lang, .link = l, .noteref = in.noteref }});
+            block.runs = try b.a.dupe(Run, &.{.{ .start = block.start, .end = block.end, .bold = false, .italic = false, .code = false, .font_size = in.computed.font_size, .font_family = "", .color = null, .lang = in.lang, .link = l, .noteref = in.noteref, .decoration = in.decoration, .vertical_align = in.vertical_align, .script_level = in.script_level }});
         }
         try b.blocks.append(b.a, block);
         if (interrupted) if (in.shape.interrupted) |i| {

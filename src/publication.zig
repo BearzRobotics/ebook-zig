@@ -129,6 +129,15 @@ pub const Node = struct {
     children: []const Node = &.{},
 };
 
+/// An NCX `navList`: a list of targets of one kind, such as a book's
+/// illustrations.
+pub const NavList = struct {
+    /// Its `class`, as written; "" if none.
+    kind: []const u8,
+    label: []const u8,
+    targets: []const Node,
+};
+
 pub const Publication = struct {
     arena: std.heap.ArenaAllocator,
     format: Format,
@@ -140,8 +149,15 @@ pub const Publication = struct {
     toc: []const Node,
     page_list: []const Node,
     landmarks: []const Node,
+    /// The lists of targets of one kind that an NCX holds besides its contents
+    /// and page list (`navList`); empty for other navigation.
+    nav_lists: []const NavList = &.{},
     /// The cover picture, if the book says which it is.
     cover: ?u32 = null,
+    /// The size books are laid out into, for style sheets that ask (`@media
+    /// (min-width: ...)`); with null, no size condition holds. It affects
+    /// `blocks`, so change it only while no call to that is running.
+    viewport: ?block_list.style.Viewport = null,
     /// A MOBI book's text, converted and cut up at `open`; its parts are the
     /// first resources. Empty if it could not be converted.
     mobi_parts: []const []const u8 = &.{},
@@ -308,6 +324,7 @@ pub const Publication = struct {
         p.toc = try scrub(clean_arena, p.toc);
         p.page_list = try scrub(clean_arena, p.page_list);
         p.landmarks = try scrub(clean_arena, p.landmarks);
+        p.nav_lists = try scrub(clean_arena, p.nav_lists);
         p.arena = arena;
         p.source = source;
         return p;
@@ -683,12 +700,19 @@ const Builder = struct {
             b.p.toc = try b.navNodes(n.toc);
             b.p.page_list = try b.navNodes(n.page_list);
             b.p.landmarks = try b.navNodes(n.landmarks);
+            b.p.nav_lists = try b.navLists(n.nav_lists);
         }
         if (b.p.landmarks.len == 0) try b.guide(pkg);
     }
 
     fn indexOf(pkg: *const package.Package, item: *const package.Item) u32 {
         return @intCast(item - pkg.items.ptr);
+    }
+
+    fn navLists(b: *Builder, from: []const nav.NavList) OOM![]const NavList {
+        const out = try b.a.alloc(NavList, from.len);
+        for (from, out) |l, *o| o.* = .{ .kind = try b.dupe(l.kind), .label = try b.dupe(l.label), .targets = try b.navNodes(l.targets) };
+        return out;
     }
 
     fn navNodes(b: *Builder, from: []const nav.Node) OOM![]const Node {
@@ -947,6 +971,7 @@ const Builder = struct {
             defer n.deinit();
             b.p.toc = try b.navNodes(n.toc);
             b.p.page_list = try b.navNodes(n.page_list);
+            b.p.nav_lists = try b.navLists(n.nav_lists);
         }
     }
 

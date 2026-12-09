@@ -18,7 +18,7 @@ tested.
 | Content | any text document as a flat list of blocks: headings, paragraphs, lists, tables, notes, pictures, links, anchors; language and direction |
 | Saved places | reading positions and highlights that survive a new version of the library |
 | Audio books | media overlays and DAISY timing as a timeline and a player state machine; you supply the audio output |
-| Styles | CSS syntax; computed styles for a small set of properties (`docs/decisions/0007-blocks-and-styling.md`) |
+| Styles | CSS syntax; computed styles for a small set of properties (`docs/decisions/0007-blocks-and-styling.md`); the book's embedded fonts |
 | Check | a subset of EPUB's rules; basic checks for the other formats |
 | From C | an optional, unstable interface (`include/ebook.h`) |
 
@@ -57,6 +57,18 @@ for (book.sections) |section| {
   `book.cover` is the cover picture's index, if the book names one.
 - `doc.text` keeps the book's soft hyphens (U+00AD): skip them when searching,
   and show them only where a line breaks.
+- `run.font` is the book's own font for a run, if it has one: an index into
+  `doc.fonts`, whose `resource` you `read` to get the file.
+- `run.decoration` holds the lines to draw (links are underlined unless the
+  book says otherwise); `run.vertical_align` marks super- and subscripts.
+- `run.typography` and `block.style` carry spacing, line height, small
+  capitals, list markers (`ebook.style.marker`) and so on; draw backgrounds and
+  borders from `doc.containers`.
+- Text a style sheet adds is in `doc.text` in runs marked `generated`.
+  `block.marker` is a list item's bullet or number; `first_letter` and
+  `first_line` carry drop capitals and first-line styles.
+- Set `book.viewport` (CSS pixels) to your page size, so that style sheets
+  with size conditions (`@media (max-width: ...)`) apply.
 - A run with `noteref` links to a footnote or endnote: `note(fragment)` on the
   target's blocks gives its range. Do not show a note's blocks in place when it
   is `hidden`.

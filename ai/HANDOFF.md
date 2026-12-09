@@ -20,7 +20,12 @@ handle the new `Format` cases (`fb2`, `cbz`, `cbr`) and `Source` cases (`fb2`,
 `comic`). CBR brings in C code and libc by default on Linux (`-Dcbr`, decision
 0009).
 
-Next: CSS that books use, `@font-face` first (`docs/roadmap.md`).
+Branch `css` (local, not pushed or released) adds embedded fonts and much more
+CSS (`docs/roadmap.md`, item 3; the maintainer asked on 2026-12-08 for support
+well beyond what their own books use). Consumers must note for the next
+release: `Length` has a new `mixed` case; runs and blocks have new fields
+(`generated` text, markers, decorations, typography); `Publication.viewport` is
+new.
 
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.
@@ -48,3 +53,11 @@ by a model, not a person.
   repo, report counts only: `tests/survey.sh DIR [epub|mobi]`.
 - Public test books: `tests/fetch-corpus.sh`; checksums in
   `tests/corpus/SHA256SUMS`.
+
+## CSS: positioning, flex, columns, backgrounds, logical properties (branch `css`, local)
+
+- New: `src/style/{types,grammar,shorthand}.zig`; ~90 properties (positioning, flex, grid placement, columns, shadows, filters, font features, multi-layer backgrounds). Logical properties resolve to physical ones by writing mode and direction. `Box.formatting` comes from `display`. Flex, grid, positioned, floated and sized blocks are now reported as `Container`s.
+- Behaviour changes for consumers: declarations whose value the property does not take are dropped (the earlier valid one wins); one invalid selector voids the whole rule; `Length.mixed`; `selector.matches` takes a step counter; generated runs (`Run.generated`).
+- Done since: colour functions (`color()`, `color-mix()`, relative colours, `alpha()`, `contrast-color()`, `light-dark()`, system colours), `@counter-style` and `symbols()` (`src/style/counters.zig`), `@page` and `page`, the full `font` shorthand, baselines, `container-type`. WPT parsing harness (scratchpad, not in repo): 4,605 of 6,562 pass. Remaining: container queries/names, `font-palette`, `font-variant-alternates`, transforms, animations, `@page` margin boxes, Armenian/Georgian/Hebrew/Ethiopic/CJK counter styles.
+- Compared on 268 real books (counts only): no crash, no shorter text, all 3,930 positions still right; 7 books have longer text (generated content).
+- Not pushed: commits 4d443c7, 9acf3b4, 230de38 are local. Ask the user before pushing.

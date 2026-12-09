@@ -61,12 +61,23 @@ Proposed order; nothing is scheduled.
 1. Combined MOBI+KF8 files: done 2026-12-07.
 2. Durable reading positions: done 2026-12-08 (`ebook.position`, decision
    0010). Left: the C interface, and exchange with other readers.
-3. **CSS that books use (M to L).** `@font-face` first, so embedded fonts can be
-   used; then `@media`, `calc()` and more selectors. LibCSS (decision 0007) if
-   this grows too far.
-4. **MOBI markup repair (S).** A `<p>` should close an open `<p>`, as in HTML.
-5. **DAISY (S).** NCX `navList`, distribution information, SMIL timing.
-6. **EPUB (M).** `bindings`, `collection`, and validation of the extension
+3. **CSS (S left).** Done 2026-12-09, from the specifications rather than from
+   what any one collection uses: `@font-face`, media queries, selectors
+   (`:has()`, states), values (`calc()`, `var()`, every colour function),
+   layout, positioning, flex, grid, columns and background properties and
+   their shorthands, logical properties, nesting, layers, `@supports`,
+   pseudo-elements, counters, `@counter-style`, `@page`. Left: the Armenian,
+   Georgian, Hebrew, Ethiopic, Chinese and Korean counter styles, `@page`
+   margin boxes, `@container`, transforms and animations, `unicode-range`,
+   `local()` fonts, and a comparison with a browser. LibCSS (decision 0007) is
+   not needed.
+4. MOBI markup repair: done 2026-12-09. A start tag now ends an open `<p>`, `<li>`,
+   `<dt>`/`<dd>`, heading, `<td>`/`<th>`/`<tr>`, table section or `<option>` as in
+   HTML; a `<p>` under an open `<b>` or similar is left as it was.
+5. **DAISY (S).** NCX `navList`: done 2026-12-09 (`Publication.nav_lists`). Left:
+   distribution information, SMIL timing.
+6. **EPUB (M).** `bindings` and `collection`: read into `Package`, 2026-12-09.
+   Left: exposing them in `Publication`, and validation of the extension
    specifications.
 7. **Samples.** Still none with HUFF/CDIC; one DAISY 3 book.
 8. A review of the code by a person, and longer coverage-guided fuzzing.

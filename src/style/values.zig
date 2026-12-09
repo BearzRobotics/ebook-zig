@@ -68,14 +68,16 @@ fn ems(unit: []const u8, units: Units) ?f64 {
 /// What a math expression comes to: a plain number, or ems and a percentage.
 const Quantity = struct {
     number: ?f64 = null,
+    /// `number` is degrees.
+    angle: bool = false,
     em: f64 = 0,
     percent: f64 = 0,
     has_em: bool = false,
     has_percent: bool = false,
 
     fn add(a: Quantity, b: Quantity, sign: f64) ?Quantity {
-        if ((a.number == null) != (b.number == null)) return null;
-        if (a.number) |n| return .{ .number = n + sign * b.number.? };
+        if ((a.number == null) != (b.number == null) or a.angle != b.angle) return null;
+        if (a.number) |n| return .{ .number = n + sign * b.number.?, .angle = a.angle };
         return .{
             .em = a.em + sign * b.em,
             .percent = a.percent + sign * b.percent,
@@ -101,8 +103,15 @@ const Quantity = struct {
         return if (a.has_percent) a.percent else a.em;
     }
 
+    /// `a` with its one measure `v`.
+    fn with(a: Quantity, v: f64) Quantity {
+        var out = a;
+        if (out.number != null) out.number = v else if (out.has_percent) out.percent = v else out.em = v;
+        return out;
+    }
+
     fn comparable(a: Quantity, b: Quantity) bool {
-        return (a.number == null) == (b.number == null) and a.has_em == b.has_em and a.has_percent == b.has_percent and a.single() != null;
+        return (a.number == null) == (b.number == null) and a.angle == b.angle and a.has_em == b.has_em and a.has_percent == b.has_percent and a.single() != null;
     }
 };
 
@@ -145,12 +154,17 @@ const Math = struct {
             const next = m.term() orelse return null;
             if (c == '/') {
                 const by = next.number orelse return null;
-                if (by == 0) return null;
+                if (next.angle) return null;
                 total = total.scale(1 / by);
             } else if (next.number) |by| {
+                // Only a plain number scales an angle.
+                if (next.angle and (total.number == null or total.angle)) return null;
                 total = total.scale(by);
+                total.angle = total.angle or next.angle;
             } else {
-                total = next.scale(total.number orelse return null);
+                const by = total.number orelse return null;
+                if (total.angle) return null;
+                total = next.scale(by);
             }
         }
         return total;
@@ -176,12 +190,19 @@ fn quantity(v: css.Value, units: Units, depth: u32) ?Quantity {
             .number => return .{ .number = t.number },
             .percentage => return .{ .percent = t.number, .has_percent = true },
             .dimension => {
+                const turns = [_]struct { []const u8, f64 }{ .{ "deg", 1 }, .{ "grad", 0.9 }, .{ "rad", 180.0 / std.math.pi }, .{ "turn", 360 } };
+                for (turns) |u| {
+                    if (std.ascii.eqlIgnoreCase(t.value, u[0])) return .{ .number = t.number * u[1], .angle = true };
+                }
                 const each = ems(t.value, units) orelse return null;
                 return .{ .em = t.number * each, .has_em = true };
             },
             .ident => {
                 if (std.ascii.eqlIgnoreCase(t.value, "pi")) return .{ .number = std.math.pi };
                 if (std.ascii.eqlIgnoreCase(t.value, "e")) return .{ .number = std.math.e };
+                if (std.ascii.eqlIgnoreCase(t.value, "nan")) return .{ .number = std.math.nan(f64) };
+                if (std.ascii.eqlIgnoreCase(t.value, "infinity")) return .{ .number = std.math.inf(f64) };
+                if (std.ascii.eqlIgnoreCase(t.value, "-infinity")) return .{ .number = -std.math.inf(f64) };
                 return null;
             },
             else => return null,
@@ -194,42 +215,146 @@ fn quantity(v: css.Value, units: Units, depth: u32) ?Quantity {
     }
 }
 
+const max_arguments = 8;
+
+fn rounded(strategy: []const u8, a: f64, b: f64) f64 {
+    if (b == 0 or std.math.isNan(a) or std.math.isNan(b) or std.math.isInf(a)) return std.math.nan(f64);
+    if (std.math.isInf(b)) {
+        // Which side of zero it falls on.
+        if (std.ascii.eqlIgnoreCase(strategy, "up")) return if (a > 0) std.math.inf(f64) else if (a == 0) a else 0;
+        if (std.ascii.eqlIgnoreCase(strategy, "down")) return if (a < 0) -std.math.inf(f64) else if (a == 0) a else 0;
+        return 0;
+    }
+    const q = a / @abs(b);
+    const n: f64 = if (std.ascii.eqlIgnoreCase(strategy, "up")) @ceil(q) else if (std.ascii.eqlIgnoreCase(strategy, "down")) @floor(q) else if (std.ascii.eqlIgnoreCase(strategy, "to-zero")) @trunc(q) else @floor(q + 0.5);
+    return n * @abs(b);
+}
+
 fn function(g: *const css.Group, units: Units, depth: u32) ?Quantity {
     if (g.open != .function) return null;
-    const Kind = enum { min, max, clamp, abs };
-    const kind: Kind = for (std.enums.values(Kind)) |k| {
-        if (std.ascii.eqlIgnoreCase(g.name, @tagName(k))) break k;
+    const names = [_][]const u8{ "min", "max", "clamp", "abs", "sign", "round", "mod", "rem", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow", "sqrt", "hypot", "log", "exp" };
+    const which = for (names, 0..) |n, i| {
+        if (std.ascii.eqlIgnoreCase(g.name, n)) break i;
     } else return null;
-    var first: [3]Quantity = undefined;
-    var best: Quantity = .{};
+    const name = names[which];
+    const is = struct {
+        fn f(a: []const u8, b: []const u8) bool {
+            return std.mem.eql(u8, a, b);
+        }
+    }.f;
+
+    var strategy: []const u8 = "nearest";
+    var strategy_set = false;
+    var args: [max_arguments]Quantity = undefined;
     var count: usize = 0;
     var start: usize = 0;
     var i: usize = 0;
     while (i <= g.values.len) : (i += 1) {
         if (i < g.values.len and !(g.values[i] == .token and g.values[i].token.type == .comma)) continue;
-        const argument = Math.whole(g.values[start..i], units, depth) orelse return null;
+        const slice = g.values[start..i];
         start = i + 1;
-        if (count < first.len) first[count] = argument;
-        // Only like can be compared: not a percentage with a length.
-        if (count == 0) best = argument else if (!first[0].comparable(argument)) return null;
-        if (kind == .min and argument.single() != null and argument.single().? < best.single().?) best = argument;
-        if (kind == .max and argument.single() != null and argument.single().? > best.single().?) best = argument;
+        // `round()` may begin with how to round.
+        if (is(name, "round") and count == 0 and !strategy_set) {
+            var only: ?css.Value = null;
+            var several = false;
+            for (slice) |v| if (!(v == .token and v.token.type == .whitespace)) {
+                several = several or only != null;
+                only = v;
+            };
+            if (!several) if (only) |v| if (v == .token and v.token.type == .ident) {
+                const options = [_][]const u8{ "nearest", "up", "down", "to-zero" };
+                for (options) |o| if (std.ascii.eqlIgnoreCase(v.token.value, o)) {
+                    strategy = o;
+                    strategy_set = true;
+                };
+                if (strategy_set) continue;
+            };
+        }
+        if (count == max_arguments) return null;
+        args[count] = Math.whole(slice, units, depth) orelse return null;
         count += 1;
     }
-    switch (kind) {
-        .min, .max => return best,
-        .abs => {
-            if (count != 1) return null;
-            return if ((best.single() orelse return null) < 0) best.scale(-1) else best;
-        },
-        // `max(low, min(value, high))`.
-        .clamp => {
-            if (count != 3) return null;
-            const low, const value, const high = first;
-            const capped = if (high.single().? < value.single().?) high else value;
-            return if (low.single().? > capped.single().?) low else capped;
-        },
+    const a = args[0..count];
+    if (count == 0) return null;
+    const plain = struct {
+        fn f(q: Quantity) ?f64 {
+            return if (q.number != null and !q.angle) q.number else null;
+        }
+    }.f;
+    // A number, or an angle taken as the radians it is.
+    const radians = struct {
+        fn f(q: Quantity) ?f64 {
+            const n = q.number orelse return null;
+            return if (q.angle) n * std.math.pi / 180.0 else n;
+        }
+    }.f;
+    const plain_number: Quantity = .{ .number = 0 };
+
+    if (is(name, "min") or is(name, "max") or is(name, "hypot")) {
+        var best = a[0];
+        var sum: f64 = 0;
+        for (a) |q| {
+            if (!a[0].comparable(q)) return null;
+            const v = q.single().?;
+            sum += v * v;
+            if (is(name, "min") and v < best.single().?) best = q;
+            if (is(name, "max") and v > best.single().?) best = q;
+        }
+        return if (is(name, "hypot")) a[0].with(@sqrt(sum)) else best;
     }
+    if (is(name, "clamp")) {
+        if (count != 3 or !a[0].comparable(a[1]) or !a[0].comparable(a[2])) return null;
+        const capped = if (a[2].single().? < a[1].single().?) a[2] else a[1];
+        return if (a[0].single().? > capped.single().?) a[0] else capped;
+    }
+    if (is(name, "abs") or is(name, "sign")) {
+        if (count != 1) return null;
+        const v = a[0].single() orelse return null;
+        if (is(name, "abs")) return if (v < 0) a[0].scale(-1) else a[0];
+        return .{ .number = if (std.math.isNan(v)) v else if (v > 0) 1 else if (v < 0) -1 else v };
+    }
+    if (is(name, "round") or is(name, "mod") or is(name, "rem")) {
+        // `round(1.5)` rounds to a whole number; the others need two.
+        if (count == 1 and is(name, "round") and plain(a[0]) != null) return plain_number.with(rounded(strategy, a[0].number.?, 1));
+        if (count != 2 or !a[0].comparable(a[1])) return null;
+        const x = a[0].single().?;
+        const y = a[1].single().?;
+        if (is(name, "round")) return a[0].with(rounded(strategy, x, y));
+        if (y == 0 or std.math.isInf(x)) return a[0].with(std.math.nan(f64));
+        if (std.math.isInf(y)) return a[0].with(if ((x < 0) == (y < 0) or is(name, "rem")) x else y);
+        return a[0].with(if (is(name, "mod")) x - y * @floor(x / y) else x - y * @trunc(x / y));
+    }
+    if (is(name, "sin") or is(name, "cos") or is(name, "tan")) {
+        if (count != 1) return null;
+        const r = radians(a[0]) orelse return null;
+        return .{ .number = if (is(name, "sin")) @sin(r) else if (is(name, "cos")) @cos(r) else @tan(r) };
+    }
+    if (is(name, "asin") or is(name, "acos") or is(name, "atan")) {
+        if (count != 1) return null;
+        const v = plain(a[0]) orelse return null;
+        const r = if (is(name, "asin")) std.math.asin(v) else if (is(name, "acos")) std.math.acos(v) else std.math.atan(v);
+        return .{ .number = r * 180.0 / std.math.pi, .angle = true };
+    }
+    if (is(name, "atan2")) {
+        if (count != 2 or !a[0].comparable(a[1])) return null;
+        return .{ .number = std.math.atan2(a[0].single().?, a[1].single().?) * 180.0 / std.math.pi, .angle = true };
+    }
+    // The rest take plain numbers.
+    for (a) |q| if (plain(q) == null) return null;
+    const x = a[0].number.?;
+    if (is(name, "sqrt") or is(name, "exp")) {
+        if (count != 1) return null;
+        return .{ .number = if (is(name, "sqrt")) @sqrt(x) else @exp(x) };
+    }
+    if (is(name, "pow")) {
+        if (count != 2) return null;
+        return .{ .number = std.math.pow(f64, x, a[1].number.?) };
+    }
+    if (is(name, "log")) {
+        if (count > 2) return null;
+        return .{ .number = if (count == 2) @log(x) / @log(a[1].number.?) else @log(x) };
+    }
+    return null;
 }
 
 pub fn clamp(v: f64) f32 {
@@ -242,7 +367,7 @@ pub fn length(v: css.Value, units: Units) ?Length {
     const q = quantity(v, units, 0) orelse return null;
     if (q.number) |n| {
         // Only zero needs no unit, and only when written plainly.
-        return if (n == 0 and v == .token) .{ .em = 0 } else null;
+        return if (n == 0 and v == .token and !q.angle) .{ .em = 0 } else null;
     }
     if (q.has_em and q.has_percent) return .{ .mixed = .{ .percent = clamp(q.percent), .em = clamp(q.em) } };
     return if (q.has_percent) .{ .percent = clamp(q.percent) } else .{ .em = clamp(q.em) };
@@ -250,7 +375,13 @@ pub fn length(v: css.Value, units: Units) ?Length {
 
 /// A plain number, written out or calculated.
 pub fn number(v: css.Value, units: Units) ?f64 {
-    return (quantity(v, units, 0) orelse return null).number;
+    const q = quantity(v, units, 0) orelse return null;
+    return if (q.angle) null else q.number;
+}
+
+/// An angle in degrees, or a plain number taken as degrees.
+pub fn angle(v: css.Value) ?f64 {
+    return (quantity(v, .{}, 0) orelse return null).number;
 }
 
 // ---------------------------------------------------------------- colour
@@ -300,41 +431,66 @@ const Channel = struct {
     }
 };
 
-/// Three channels and an optional alpha, with commas or spaces. `none` is
-/// zero. `hue` says which one is an angle.
-fn channels(g: *const css.Group, hue: ?usize) ?[4]Channel {
+/// Three channels and an optional alpha. `hue` says which one is an angle.
+/// The old syntax has commas, no `none`, and for `hsl` percentages; the new has
+/// spaces and a slash before the alpha. The two do not mix (Color 4 §4).
+fn channels(g: *const css.Group, hue: ?usize, legacy_allowed: bool) ?[4]Channel {
     var out = [4]Channel{ .{ .value = 0, .percent = false }, .{ .value = 0, .percent = false }, .{ .value = 0, .percent = false }, .{ .value = 100, .percent = true } };
+    var legacy = false;
+    for (g.values) |v| if (v == .token and v.token.type == .comma) {
+        legacy = true;
+    };
+    if (legacy and !legacy_allowed) return null;
     var n: usize = 0;
+    var slash = false;
+    // After a value, what may come next.
+    var expect_value = true;
+    var percents: u8 = 0;
+    var numbers: u8 = 0;
     for (g.values) |v| {
         if (v == .token) {
             const t = v.token;
-            if (t.type == .whitespace or t.type == .comma) continue;
+            if (t.type == .whitespace) continue;
+            if (t.type == .comma) {
+                if (expect_value or n == 4) return null;
+                expect_value = true;
+                continue;
+            }
             if (t.type == .delim and std.mem.eql(u8, t.value, "/")) {
-                if (n != 3) return null;
+                if (legacy or n != 3 or expect_value or slash) return null;
+                slash = true;
+                expect_value = true;
                 continue;
             }
         }
-        if (n == 4) return null;
+        // In the old syntax every value follows a comma.
+        if (legacy and !expect_value) return null;
+        if (n == 4 or (n == 3 and !legacy and !slash)) return null;
         if (v == .token and v.token.type == .ident and std.ascii.eqlIgnoreCase(v.token.value, "none")) {
+            if (legacy) return null;
             if (n == 3) out[3] = .{ .value = 0, .percent = false };
-        } else if (v == .token and v.token.type == .dimension) {
-            if (hue == null or hue.? != n) return null;
-            const turns = [_]struct { []const u8, f64 }{ .{ "deg", 1 }, .{ "grad", 0.9 }, .{ "rad", 180.0 / std.math.pi }, .{ "turn", 360 } };
-            const each = for (turns) |u| {
-                if (std.ascii.eqlIgnoreCase(v.token.value, u[0])) break u[1];
-            } else return null;
-            out[n] = .{ .value = v.token.number * each, .percent = false };
         } else {
             const q = quantity(v, .{}, 0) orelse return null;
+            // Only a hue is an angle.
+            if (q.angle and (hue == null or hue.? != n)) return null;
             if (q.number) |value| {
                 out[n] = .{ .value = value, .percent = false };
+                if (n < 3) numbers += 1;
             } else if (q.has_percent and !q.has_em) {
                 out[n] = .{ .value = q.percent, .percent = true };
+                if (n < 3) percents += 1;
             } else return null;
         }
+        if (hue != null and hue.? == n and out[n].percent) return null;
         n += 1;
+        expect_value = false;
     }
-    if (n < 3) return null;
+    if (n < 3 or expect_value) return null;
+    if (legacy) {
+        // `rgb()` takes three numbers or three percentages; `hsl()` two percentages.
+        if (hue == null and numbers != 0 and percents != 0) return null;
+        if (hue != null and (out[1].percent == false or out[2].percent == false)) return null;
+    }
     return out;
 }
 
@@ -432,7 +588,7 @@ fn colorFunction(g: *const css.Group) ?Color {
         .hsl, .hsla, .hwb => 0,
         .lch, .oklch => 2,
         else => null,
-    }) orelse return null;
+    }, kind == .rgb or kind == .rgba or kind == .hsl or kind == .hsla) orelse return null;
     const alpha = std.math.clamp(finite(c[3].of(1)), 0, 1);
     switch (kind) {
         .rgb, .rgba => return fromUnit(.{ c[0].of(255) / 255, c[1].of(255) / 255, c[2].of(255) / 255 }, alpha),
@@ -455,8 +611,8 @@ fn colorFunction(g: *const css.Group) ?Color {
             const whole: f64 = if (ok) 1 else 100;
             const light = std.math.clamp(finite(c[0].of(whole)), 0, whole);
             const chroma = @max(0, finite(c[1].of(if (ok) 0.4 else 150)));
-            const angle = finite(c[2].value) * std.math.pi / 180.0;
-            const lab = [3]f64{ light, chroma * @cos(angle), chroma * @sin(angle) };
+            const turn = finite(c[2].value) * std.math.pi / 180.0;
+            const lab = [3]f64{ light, chroma * @cos(turn), chroma * @sin(turn) };
             return if (ok) fromOklab(lab, alpha) else fromLab(lab, alpha);
         },
     }
@@ -489,7 +645,17 @@ test "lengths and math functions" {
         .{ "calc((1em + 1em) / 4)", .{ .em = 1 } },
         .{ "calc(100% - 1em)", .{ .mixed = .{ .percent = 100, .em = -2 } } },
         .{ "calc(1em + 2)", null },
-        .{ "calc(1em / 0)", null },
+        .{ "calc(1em / 0)", .{ .em = 1000 } },
+        .{ "round(up, 1.2em, 1em)", .{ .em = 2 * 2 } },
+        .{ "round(1.5px, 1px)", .{ .em = 2.0 / 16.0 } },
+        .{ "mod(-7px, 3px)", .{ .em = 2.0 / 16.0 } },
+        .{ "rem(-7px, 3px)", .{ .em = -1.0 / 16.0 } },
+        .{ "calc(10px * sin(90deg))", .{ .em = 10.0 / 16.0 } },
+        .{ "calc(1px * pow(2, 3) + sqrt(16) * 1px + hypot(3px, 4px))", .{ .em = 17.0 / 16.0 } },
+        .{ "calc(1px * sign(-3em))", .{ .em = -1.0 / 16.0 } },
+        .{ "calc(NaN * 1px)", .{ .em = 0 } },
+        .{ "round(1px, 2s)", null },
+        .{ "calc(1px * 1deg)", null },
         .{ "calc(1em * 1em)", null },
         .{ "calc(1em -1em)", null },
         .{ "calc()", null },
@@ -523,7 +689,7 @@ test "colours" {
         .{ "yellowgreen", .{ .r = 154, .g = 205, .b = 50 } },
         .{ "transparent", .{ .r = 0, .g = 0, .b = 0, .a = 0 } },
         .{ "rgb(255 0 0 / 50%)", .{ .r = 255, .g = 0, .b = 0, .a = 128 } },
-        .{ "rgba(100%, 0%, calc(2 * 50), 1)", .{ .r = 255, .g = 0, .b = 100 } },
+        .{ "rgba(100%, 0%, calc(2 * 50 * 100% / 255), 1)", .{ .r = 255, .g = 0, .b = 100 } },
         .{ "hsl(120 100% 25%)", .{ .r = 0, .g = 128, .b = 0 } },
         .{ "hsla(0.5turn, 100%, 50%, 1)", .{ .r = 0, .g = 255, .b = 255 } },
         .{ "hwb(0 0% 0%)", .{ .r = 255, .g = 0, .b = 0 } },

@@ -17,6 +17,7 @@ pub const media = @import("media.zig");
 pub const Viewport = media.Viewport;
 pub const values = @import("values.zig");
 pub const layout = @import("layout.zig");
+const valid = @import("valid.zig");
 pub const Typography = layout.Typography;
 pub const Box = layout.Box;
 pub const marker = layout.marker;
@@ -159,7 +160,7 @@ pub const Computed = struct {
     }
 };
 
-const Property = enum {
+pub const Property = enum {
     display,
     font_family,
     font_size,
@@ -659,7 +660,7 @@ pub const Sheets = struct {
         for (written) |d| {
             if (isCustom(d.name)) {
                 try custom.append(s.a, .{ .name = d.name, .value = trim(d.value), .important = d.important });
-            } else try expand(s.a, &declarations, d);
+            } else try expand(s.a, &declarations, d, s.viewport, false);
         }
         if (declarations.items.len == 0 and custom.items.len == 0) return;
         for (selectors) |sel| {
@@ -729,7 +730,7 @@ pub const Sheets = struct {
             }
         }
         var declarations: std.ArrayList(Declaration) = .empty;
-        try expand(s.a, &declarations, .{ .name = name, .value = value, .important = false });
+        try expand(s.a, &declarations, .{ .name = name, .value = value, .important = false }, s.viewport, false);
         return declarations.items.len != 0;
     }
 
@@ -786,6 +787,8 @@ pub const Sheets = struct {
         pseudo: selector.Pseudo = .none,
         matched: bool = false,
         winners: [std.enums.values(Property).len]Winner = @splat(.{}),
+        /// The default sheet's, which `revert` goes back to.
+        defaults: [std.enums.values(Property).len]Winner = @splat(.{}),
         custom: std.StringArrayHashMapUnmanaged(CustomWinner) = .empty,
     };
 
@@ -898,13 +901,17 @@ pub const Sheets = struct {
     fn winning(s: *Sheets, temp: mem.Allocator, cascade: *Cascade, property: Property, custom: ?*const Custom) error{OutOfMemory}!?[]const css.Value {
         const winner = cascade.winners[@backingInt(property)];
         const value = winner.value orelse return null;
-        const name = winner.pending orelse return value;
         // A value that cannot be filled in acts as `unset` (Variables §3).
         const unset: []const css.Value = &.{.{ .token = .{ .type = .ident, .start = 0, .end = 0, .value = "unset" } }};
+        // `revert-layer` is taken for `revert`.
+        if (value.len == 1) if (keyword(value[0])) |k| if (eqlAny(k, &.{ "revert", "revert-layer" })) {
+            return cascade.defaults[@backingInt(property)].value orelse unset;
+        };
+        const name = winner.pending orelse return value;
         var filled: std.ArrayList(css.Value) = .empty;
         if (!try s.substitute(temp, &filled, value, .{ .inherited = custom }, 0)) return unset;
         var declarations: std.ArrayList(Declaration) = .empty;
-        try expand(temp, &declarations, .{ .name = name, .value = filled.items, .important = false });
+        try expand(temp, &declarations, .{ .name = name, .value = filled.items, .important = false }, s.viewport, false);
         for (declarations.items) |d| if (d.property == property and d.pending == null) return d.value;
         return unset;
     }
@@ -1015,7 +1022,9 @@ pub const Sheets = struct {
             steps.* -|= rule.declarations.len + rule.custom.len;
             cascade.matched = true;
             for (rule.declarations) |d| {
-                take(&cascade.winners[@backingInt(d.property)], weight(d.important, rule.origin, s.ranks[rule.layer], rule.selector.specificity, rule.order), d);
+                const w = weight(d.important, rule.origin, s.ranks[rule.layer], rule.selector.specificity, rule.order);
+                take(&cascade.winners[@backingInt(d.property)], w, d);
+                if (rule.origin == 0) take(&cascade.defaults[@backingInt(d.property)], w, d);
             }
             for (rule.custom) |d| {
                 try takeCustom(temp, cascade, weight(d.important, rule.origin, s.ranks[rule.layer], rule.selector.specificity, rule.order), d);
@@ -1044,7 +1053,8 @@ pub const Sheets = struct {
                 continue;
             }
             const from = declarations.items.len;
-            try expand(temp, &declarations, d);
+            // What the library asks for itself, as `direction: auto`, is not CSS.
+            try expand(temp, &declarations, d, s.viewport, level == 1);
             for (declarations.items[from..]) |one| {
                 const winner = &cascade.winners[@backingInt(one.property)];
                 take(winner, w, one);
@@ -1095,6 +1105,24 @@ fn joinFamily(a: mem.Allocator, value: []const css.Value) error{OutOfMemory}![]c
     const one = try a.alloc(css.Value, 1);
     one[0] = .{ .token = token };
     return one;
+}
+
+/// Each `var()` names a custom property, and then ends or has a fallback.
+fn varsWellFormed(list: []const css.Value, depth: u32) bool {
+    for (list) |v| if (v == .group) {
+        const g = v.group;
+        if (g.open == .function and std.ascii.eqlIgnoreCase(g.name, "var")) {
+            var at: usize = 0;
+            while (at < g.values.len and isSpace(g.values[at])) at += 1;
+            if (at == g.values.len or keyword(g.values[at]) == null or !isCustom(keyword(g.values[at]).?)) return false;
+            at += 1;
+            while (at < g.values.len and isSpace(g.values[at])) at += 1;
+            if (at < g.values.len and g.values[at] != .token) return false;
+            if (at < g.values.len and g.values[at].token.type != .comma) return false;
+        }
+        if (depth < max_var_depth and !varsWellFormed(g.values, depth + 1)) return false;
+    };
+    return true;
 }
 
 fn isCustom(name: []const u8) bool {
@@ -1195,7 +1223,19 @@ const named_as_fields = blk: {
 };
 
 /// Turns a declaration into the properties it sets.
-fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Declaration) error{OutOfMemory}!void {
+/// Appends the longhands `written` sets. A value that is not valid sets
+/// nothing, so that what came before it still holds.
+fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Declaration, viewport: ?Viewport, trusted: bool) error{OutOfMemory}!void {
+    const from = list.items.len;
+    try split(a, list, written);
+    if (trusted) return;
+    for (list.items[from..]) |one| {
+        if (one.pending != null or one.value.ptr == initial_value.ptr) continue;
+        if (!valid.valid(one.property, one.value, viewport)) return list.shrinkRetainingCapacity(from);
+    }
+}
+
+fn split(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Declaration) error{OutOfMemory}!void {
     var d = written;
     for (aliases) |alias| {
         if (std.ascii.eqlIgnoreCase(d.name, alias[0])) d.name = alias[1];
@@ -1220,6 +1260,7 @@ fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Decl
         .{ "counter-set", .counter_set },                        .{ "counter-increment", .counter_increment },
     };
     if (hasVar(value, 0)) {
+        if (!varsWellFormed(value, 0)) return;
         for (named_as_fields) |n| if (std.ascii.eqlIgnoreCase(d.name, n[0])) {
             return list.append(a, .{ .property = n[1], .value = value, .important = d.important, .pending = n[0] });
         };
@@ -1232,6 +1273,7 @@ fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Decl
         return;
     }
     for (names) |n| if (std.ascii.eqlIgnoreCase(d.name, n[0])) {
+        if (n[1] == .font_family and !valid.valid(.font_family, value, null)) return;
         const kept = if (n[1] == .font_family) try joinFamily(a, value) else value;
         return list.append(a, .{ .property = n[1], .value = kept, .important = d.important });
     };
@@ -1286,6 +1328,7 @@ fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Decl
             family += 2;
         }
         if (family >= parts.items.len) return;
+        if (!valid.valid(.font_family, value[parts.items[family]..], null)) return;
         try list.append(a, .{ .property = .line_height, .value = line_height, .important = d.important });
         const at = parts.items[size.?];
         const normal = initial_value;
@@ -1309,29 +1352,33 @@ fn decorationShorthand(a: mem.Allocator, list: *std.ArrayList(Declaration), valu
     var each: [longhands.len][]const css.Value = @splat(initial_value);
     if (parts.len == 1 and keyword(value[parts[0]]) != null and isWide(keyword(value[parts[0]]).?)) {
         each = @splat(value);
-    } else for (parts) |at| {
-        const v = value[at];
-        const one = value[at .. at + 1];
-        if (keyword(v)) |k| {
-            if (eqlAny(k, &.{ "none", "underline", "overline", "line-through", "blink" })) {
-                // The parser of the lines looks only at these words.
-                each[0] = value;
+    } else {
+        // Where the run of words naming lines begins and ends.
+        var first: ?usize = null;
+        var last: usize = 0;
+        var seen: [longhands.len]bool = @splat(false);
+        for (parts, 0..) |at, i| {
+            const v = value[at];
+            var which: usize = undefined;
+            if (keyword(v) != null and eqlAny(keyword(v).?, &.{ "none", "underline", "overline", "line-through", "blink" })) {
+                if (first != null and last != i - 1) return;
+                if (first == null) first = at;
+                last = i;
+                each[0] = value[first.? .. at + 1];
                 continue;
-            }
-            if (lineStyle(k) != null) {
-                each[1] = one;
-                continue;
-            }
-            if (eqlAny(k, &.{ "auto", "from-font" })) {
-                each[3] = one;
-                continue;
-            }
+            } else if (keyword(v) != null and lineStyle(keyword(v).?) != null) {
+                which = 1;
+            } else if (keyword(v) != null and eqlAny(keyword(v).?, &.{ "auto", "from-font" })) {
+                which = 3;
+            } else if (values.color(v) != null or (keyword(v) != null and std.ascii.eqlIgnoreCase(keyword(v).?, "currentcolor"))) {
+                which = 2;
+            } else if (values.length(v, .{}) != null) {
+                which = 3;
+            } else return;
+            if (seen[which]) return;
+            seen[which] = true;
+            each[which] = value[at .. at + 1];
         }
-        if (values.color(v) != null or (keyword(v) != null and std.ascii.eqlIgnoreCase(keyword(v).?, "currentcolor"))) {
-            each[2] = one;
-        } else if (values.length(v, .{}) != null) {
-            each[3] = one;
-        } else return;
     }
     for (longhands, each) |property, part| try list.append(a, .{ .property = property, .value = part, .important = important });
 }
@@ -1342,16 +1389,22 @@ fn borderShorthand(a: mem.Allocator, list: *std.ArrayList(Declaration), longhand
     var each: [3][]const css.Value = @splat(initial_value);
     if (parts.len == 1 and keyword(value[parts[0]]) != null and isWide(keyword(value[parts[0]]).?)) {
         each = @splat(value);
-    } else for (parts) |at| {
-        const v = value[at];
-        const one = value[at .. at + 1];
-        if (layout.enumValue(layout.BorderStyle, v) != null) {
-            each[1] = one;
-        } else if (values.color(v) != null or (keyword(v) != null and std.ascii.eqlIgnoreCase(keyword(v).?, "currentcolor"))) {
-            each[2] = one;
-        } else if (values.length(v, .{}) != null or (keyword(v) != null and eqlAny(keyword(v).?, &.{ "thin", "medium", "thick" }))) {
-            each[0] = one;
-        } else return;
+    } else {
+        var seen: [3]bool = @splat(false);
+        for (parts) |at| {
+            const v = value[at];
+            const which: usize = if (layout.enumValue(layout.BorderStyle, v) != null)
+                1
+            else if (values.color(v) != null or (keyword(v) != null and std.ascii.eqlIgnoreCase(keyword(v).?, "currentcolor")))
+                2
+            else if (values.length(v, .{}) != null or (keyword(v) != null and eqlAny(keyword(v).?, &.{ "thin", "medium", "thick" })))
+                0
+            else
+                return;
+            if (seen[which]) return;
+            seen[which] = true;
+            each[which] = value[at .. at + 1];
+        }
     }
     for (longhands, 0..) |property, i| try list.append(a, .{ .property = property, .value = each[i % 3], .important = important });
 }
@@ -1382,23 +1435,28 @@ fn otherShorthand(a: mem.Allocator, list: *std.ArrayList(Declaration), name: []c
     if (std.ascii.eqlIgnoreCase(name, "list-style")) {
         var kind = if (wide) value else initial_value;
         var position = kind;
-        var none = false;
-        for (parts) |at| {
+        var seen_position = false;
+        var seen_kind = false;
+        var nones: usize = 0;
+        if (!wide) for (parts) |at| {
             const v = value[at];
             if (layout.enumValue(layout.ListPosition, v) != null) {
+                if (seen_position) return;
+                seen_position = true;
                 position = value[at .. at + 1];
-            } else if (layout.enumValue(layout.ListType, v) != null or (v == .token and v.token.type == .string)) {
-                if (layout.enumValue(layout.ListType, v) == .none) none = true;
+            } else if (layout.enumValue(layout.ListType, v) == .none) {
+                // One for the type and one for the image.
+                nones += 1;
+                if (nones > 2) return;
+                if (!seen_kind) kind = value[at .. at + 1];
+            } else if (valid.valid(.list_style_type, value[at .. at + 1], null)) {
+                if (seen_kind) return;
+                seen_kind = true;
                 kind = value[at .. at + 1];
-            }
-        }
+            } else if (!(v == .group and image(v))) return;
+        };
         // `none` says no image and, unless a type is given too, no marker.
-        if (none and kind.len != 0) {
-            for (parts) |at| {
-                const other = layout.enumValue(layout.ListType, value[at]) orelse continue;
-                if (other != .none) kind = value[at .. at + 1];
-            }
-        }
+
         try add(a, list, .list_style_type, kind, important);
         return add(a, list, .list_style_position, position, important);
     }
@@ -1407,8 +1465,19 @@ fn otherShorthand(a: mem.Allocator, list: *std.ArrayList(Declaration), name: []c
     for (parts) |at| {
         if (values.color(value[at]) != null) color = value[at .. at + 1];
     }
-    try add(a, list, .text_emphasis_style, value, important);
+    // Without the colour, which may come before or after.
+    var words: std.ArrayList(css.Value) = .empty;
+    for (parts) |at| {
+        if (values.color(value[at]) == null) try words.append(a, value[at]);
+    }
+    try add(a, list, .text_emphasis_style, if (wide) value else if (words.items.len == 0) initial_value else words.items, important);
     return add(a, list, .text_emphasis_color, color, important);
+}
+
+/// Whether `v` is an image function or `url()`.
+fn image(v: css.Value) bool {
+    if (v == .token) return v.token.type == .url;
+    return v.group.open == .function and (std.ascii.eqlIgnoreCase(v.group.name, "url") or mem.endsWith(u8, v.group.name, "gradient") or std.ascii.eqlIgnoreCase(v.group.name, "image-set"));
 }
 
 fn lineStyle(k: []const u8) ?LineStyle {
@@ -1442,6 +1511,36 @@ fn verticalAlign(v: css.Value, units: Units) ?VerticalAlign {
     }
     const l = values.length(v, units) orelse return null;
     return if (l.isZero()) .baseline else .{ .shift = l };
+}
+
+/// Reduces `display` (CSS Display 3) to what a list of blocks can show.
+fn setDisplay(out: *Computed, value: []const css.Value) void {
+    var item = false;
+    var in_line = false;
+    var block = false;
+    var root = false;
+    var kind = false;
+    for (value) |v| {
+        const k = keyword(v) orelse continue;
+        if (std.ascii.eqlIgnoreCase(k, "none")) {
+            out.display = .none;
+            out.atomic = false;
+            return;
+        }
+        if (std.ascii.eqlIgnoreCase(k, "list-item")) item = true;
+        if (eqlAny(k, &.{ "inline", "contents", "table-cell", "ruby", "ruby-base", "ruby-text", "ruby-base-container", "ruby-text-container", "math" })) in_line = true;
+        if (std.ascii.eqlIgnoreCase(k, "block")) block = true;
+        if (std.ascii.eqlIgnoreCase(k, "flow-root")) root = true;
+        if (eqlAny(k, &.{ "table", "flex", "grid" })) kind = true;
+        if (eqlAny(k, &.{ "inline-block", "inline-table", "inline-flex", "inline-grid", "-webkit-inline-box", "-webkit-inline-flex" })) {
+            in_line = true;
+            root = true;
+        }
+    }
+    // `ruby` alone is inline; `block ruby` is not.
+    const flows = in_line and !block;
+    out.atomic = flows and (root or kind);
+    out.display = if (item) .list_item else if (flows) .@"inline" else .block;
 }
 
 fn keyword(v: css.Value) ?[]const u8 {
@@ -1534,6 +1633,7 @@ fn copyProperty(out: *Computed, property: Property, from: Computed) void {
 }
 
 fn set(out: *Computed, property: Property, value: []const css.Value, parent: Computed, units: Units) void {
+    if (value.len == 0) return;
     const v = value[0];
     const initial: Computed = .{};
     if (keyword(v)) |k| {
@@ -1565,10 +1665,7 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
         .vertical_align => if (verticalAlign(v, units)) |x| {
             out.vertical_align = x;
         },
-        .display => if (keyword(v)) |k| {
-            out.atomic = eqlAny(k, &.{ "inline-block", "inline-table", "inline-flex", "inline-grid" });
-            out.display = if (std.ascii.eqlIgnoreCase(k, "none")) .none else if (std.ascii.eqlIgnoreCase(k, "list-item")) .list_item else if (out.atomic or eqlAny(k, &.{ "inline", "contents", "table-cell", "ruby" })) .@"inline" else .block;
-        },
+        .display => setDisplay(out, value),
         .font_family => {
             // Kept as text; the first name is enough to choose a face.
             // No real name is long, and every run looks at it.
@@ -1580,8 +1677,8 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
             if (std.ascii.eqlIgnoreCase(k, "bold")) out.font_weight = 700;
             if (std.ascii.eqlIgnoreCase(k, "bolder")) out.font_weight = if (parent.font_weight < 600) 700 else 900;
             if (std.ascii.eqlIgnoreCase(k, "lighter")) out.font_weight = if (parent.font_weight > 500) 400 else 100;
-        } else if (v == .token and v.token.type == .number and v.token.number >= 1 and v.token.number <= 1000) {
-            out.font_weight = @intFromFloat(v.token.number);
+        } else if (values.number(v, units)) |n| {
+            if (!std.math.isNan(n)) out.font_weight = @intFromFloat(std.math.clamp(n, 1, 1000));
         },
         .font_style => if (keyword(v)) |k| {
             if (std.ascii.eqlIgnoreCase(k, "normal")) out.italic = false;
@@ -1615,7 +1712,9 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
             if (std.ascii.eqlIgnoreCase(k, "visible")) out.invisible = false;
             if (eqlAny(k, &.{ "hidden", "collapse" })) out.invisible = true;
         },
-        .text_transform => if (keyword(v)) |k| {
+        // Full-width and kana forms are not reported.
+        .text_transform => for (value) |part| {
+            const k = keyword(part) orelse continue;
             inline for (std.enums.values(Transform)) |t| {
                 if (std.ascii.eqlIgnoreCase(k, @tagName(t))) out.text_transform = t;
             }

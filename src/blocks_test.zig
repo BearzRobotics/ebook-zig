@@ -579,6 +579,24 @@ test "saved positions leave generated text out" {
     try testing.expectEqual(.exact, found.quality);
 }
 
+test "a value the property does not take is dropped, so the one before holds" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<p>a</p><p class='x'>b</p><p class='y'>c</p><p class='z'>d</p>",
+        \\p { color: #010203; color: nonsense(1); font-weight: 300; font-weight: bold bold }
+        \\.x { font-weight: 900; font-weight: revert; color: rgb(1, 2, 3, 4) }
+        \\.y { margin-top: 5px; margin-top: 5 }
+        \\.z { color: rgb(1 2 3 / .5); display: flow list-item; text-indent: 1px hanging hanging }
+    );
+    defer b.deinit();
+    try testing.expectEqual(blocks.style.Color{ .r = 1, .g = 2, .b = 3 }, b.blocks[0].runs[0].color.?);
+    try testing.expectEqual(300, b.blocks[0].style.font_weight);
+    // `revert` goes back to what the default sheet says, which is nothing for <p>.
+    try testing.expectEqual(400, b.blocks[1].style.font_weight);
+    try testing.expectEqual(blocks.style.Color{ .r = 1, .g = 2, .b = 3 }, b.blocks[1].runs[0].color.?);
+    try testing.expectEqual(5.0 / 16.0, b.blocks[2].style.margin_top.em);
+    try testing.expectEqual(.list_item, b.blocks[3].kind);
+    try testing.expectEqual(0, b.blocks[3].style.text_indent.em);
+}
+
 fn buildOnce(gpa: std.mem.Allocator, p: *Publication) !void {
     var b = try p.blocks(gpa, 0, null);
     b.deinit();

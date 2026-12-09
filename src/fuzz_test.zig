@@ -94,6 +94,9 @@ const declarations = [_][]const u8{
     "float:left",                                     "white-space:pre-line",              "widows:1e9",                         "tab-size:0",                                      "content:'x'",
     "content:counter(a,lower-roman) counters(b,'.')", "content:attr(id) open-quote",       "content:close-quote close-quote",    "content:var(--a)",                                "content:none",
     "counter-reset:a -9 b",                           "counter-increment:a 999999999",     "counter-set:b 1e30",                 "quotes:'<' '>' '['",                              "quotes:none",
+    "text-emphasis:red",                              "text-emphasis:",                    "font:12px",                          "border:red red",                                  "text-decoration:underline red red",
+    "display:flow list-item",                         "display:block ruby",                "color:revert",                       "width:revert-layer",                              "margin:1px 2px 3px 4px 5px",
+    "font-family:'a' b",
 };
 
 /// Choices from the fuzzer or from a seeded generator.

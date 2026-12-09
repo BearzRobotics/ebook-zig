@@ -167,9 +167,13 @@ fn word(v: css.Value, words: []const []const u8) bool {
 
 /// A length that may not be negative.
 fn size(v: css.Value, units: Units) ?Length {
-    const l = values.length(v, units) orelse return null;
+    var l = values.length(v, units) orelse return null;
     switch (l) {
-        .em, .percent => |n| if (n < 0) return null,
+        .em, .percent => |*n| if (n.* < 0) {
+            // A calculation is brought into range; a number written so is not.
+            if (v == .token) return null;
+            n.* = 0;
+        },
         .mixed => {},
     }
     return l;
@@ -226,6 +230,7 @@ fn emphasis(list: []const css.Value) ?Emphasis {
 /// Sets one field of `Typography` or `Box` from a value; a value that does not
 /// fit leaves it alone. `current` is the element's text colour.
 pub fn set(comptime name: []const u8, out: anytype, list: []const css.Value, units: Units) void {
+    if (list.len == 0) return;
     const v = list[0];
     const field = &@field(out, name);
     const T = @TypeOf(field.*);
@@ -255,7 +260,8 @@ pub fn set(comptime name: []const u8, out: anytype, list: []const css.Value, uni
         }
         if (size(v, units)) |x| field.* = x;
     } else if (T == ?Length) {
-        if (word(v, &.{ "auto", "none" })) field.* = null else if (size(v, units)) |x| field.* = x;
+        // Sizes that follow the content are left to the layout, as `auto`.
+        if (size(v, units)) |x| field.* = x else field.* = null;
     } else if (T == ?Color) {
         if (word(v, &.{"currentcolor"})) {
             field.* = null;

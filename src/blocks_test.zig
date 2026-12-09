@@ -242,6 +242,51 @@ test "text off the baseline" {
     try testing.expectEqual(.baseline, row.runs[0].vertical_align);
 }
 
+test "custom properties and calculated values" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<p>a</p><div class='in'><p class='b'>b</p></div><p class='c' style='--w: 3em'>c</p><p class='d'>d</p>",
+        \\:root { --ink: #010203; --gap: 1em; --both: var(--gap) calc(var(--gap) * 2) }
+        \\p { color: var(--ink); margin: var(--both) }
+        \\.in { --ink: red; --gap: 4em }
+        \\.b { text-indent: calc(var(--gap) + 10%); margin-left: var(--missing, 5em) }
+        \\.c { margin-left: var(--w); color: var(--nothing) }
+        \\.d { --x: var(--y); --y: var(--x); margin-left: var(--x, 7em); text-indent: var(--x); font-size: var(--gap) }
+    );
+    defer b.deinit();
+    const a = b.blocks[0];
+    try testing.expectEqual(blocks.style.Color{ .r = 1, .g = 2, .b = 3 }, a.runs[0].color.?);
+    try testing.expectEqual(1, a.style.margin_top.em);
+    try testing.expectEqual(2, a.style.margin_left.em);
+    try testing.expectEqual(null, a.style.custom);
+    // `--both` was worked out where it was set, with that `--gap`.
+    const second = b.blocks[1];
+    try testing.expectEqual(blocks.style.Color{ .r = 255, .g = 0, .b = 0 }, second.runs[0].color.?);
+    try testing.expectEqual(1, second.style.margin_top.em);
+    try testing.expectEqualDeep(blocks.style.Length{ .mixed = .{ .percent = 10, .em = 4 } }, second.style.text_indent);
+    try testing.expectEqual(5, second.style.margin_left.em);
+    const third = b.blocks[2];
+    try testing.expectEqual(3, third.style.margin_left.em);
+    // Nothing to fill in: as if unset, so inherited.
+    try testing.expectEqual(null, third.runs[0].color);
+    // A loop has no value, only fallbacks.
+    const fourth = b.blocks[3];
+    try testing.expectEqual(7, fourth.style.margin_left.em);
+    try testing.expectEqual(0, fourth.style.text_indent.em);
+}
+
+test "custom properties cannot grow without bound" {
+    var sheet: std.ArrayList(u8) = .empty;
+    defer sheet.deinit(testing.allocator);
+    try sheet.appendSlice(testing.allocator, "p { --a0: x x x x x x x x;");
+    for (1..40) |i| try sheet.print(testing.allocator, "--a{d}: var(--a{d}) var(--a{d}) var(--a{d}) var(--a{d});", .{ i, i - 1, i - 1, i - 1, i - 1 });
+    try sheet.appendSlice(testing.allocator, "text-indent: var(--a39, 1em) }");
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    for (0..2000) |_| try body.appendSlice(testing.allocator, "<p>a</p>");
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", body.items, sheet.items);
+    defer b.deinit();
+    try testing.expectEqual(2000, b.blocks.len);
+}
+
 fn buildOnce(gpa: std.mem.Allocator, p: *Publication) !void {
     var b = try p.blocks(gpa, 0, null);
     b.deinit();

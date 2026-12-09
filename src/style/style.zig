@@ -15,11 +15,10 @@ const xmldoc = @import("../xmldoc.zig");
 pub const selector = @import("selector.zig");
 pub const media = @import("media.zig");
 pub const Viewport = media.Viewport;
-
-pub const Length = union(enum) {
-    em: f32,
-    percent: f32,
-};
+pub const values = @import("values.zig");
+pub const Length = values.Length;
+pub const Color = values.Color;
+const Units = values.Units;
 
 pub const Display = enum { @"inline", block, list_item, none };
 pub const Align = enum { start, left, right, center, justify };
@@ -27,7 +26,6 @@ pub const Break = enum { auto, page, avoid };
 pub const Transform = enum { none, uppercase, lowercase, capitalize };
 /// `auto` is HTML's `dir="auto"`: the first strong character decides.
 pub const Direction = enum { ltr, rtl, auto };
-pub const Color = struct { r: u8, g: u8, b: u8, a: u8 = 255 };
 
 /// `text-decoration-style`.
 pub const LineStyle = enum { solid, double, dotted, dashed, wavy };
@@ -96,6 +94,9 @@ pub const Computed = struct {
     invisible: bool = false,
     text_transform: Transform = .none,
     direction: Direction = .ltr,
+    /// The custom properties (`--name`) in force. Only for use while the
+    /// styles are being computed: `Blocks` has null here.
+    custom: ?*const Custom = null,
 
     // Not inherited.
     display: Display = .@"inline",
@@ -130,6 +131,7 @@ pub const Computed = struct {
             .invisible = parent.invisible,
             .text_transform = parent.text_transform,
             .direction = parent.direction,
+            .custom = parent.custom,
         };
     }
 };
@@ -165,11 +167,34 @@ const Declaration = struct {
     /// Without white space around it.
     value: []const css.Value,
     important: bool,
+    /// The property or shorthand as written, when `value` holds `var()` and
+    /// can be read only once the element's custom properties are known.
+    pending: ?[]const u8 = null,
 };
+
+const CustomDeclaration = struct {
+    name: []const u8,
+    value: []const css.Value,
+    important: bool,
+};
+
+/// The custom properties an element sets, in front of those it inherits.
+pub const Custom = struct {
+    parent: ?*const Custom,
+    /// A null value is one set to nothing usable.
+    map: std.StringHashMapUnmanaged(?[]const css.Value),
+};
+
+/// Component values one `var()` substitution may come to.
+const max_substitution = 4096;
+/// Component values all the custom properties of a document may keep.
+const max_custom_values = 1 << 18;
+const max_var_depth = 32;
 
 const Rule = struct {
     selector: selector.Selector,
     declarations: []const Declaration,
+    custom: []const CustomDeclaration,
     /// 0 for the default sheet, 1 for the book's.
     origin: u1,
     order: u32,
@@ -196,11 +221,11 @@ const max_sources = 8;
 
 /// A family name from the start of `values`, up to a comma: one string, or
 /// identifiers joined by single spaces (§2.1.1). Null if it is neither.
-fn familyName(a: mem.Allocator, values: []const css.Value) error{OutOfMemory}!?[]const u8 {
+fn familyName(a: mem.Allocator, list: []const css.Value) error{OutOfMemory}!?[]const u8 {
     var name: std.ArrayList(u8) = .empty;
     var words: usize = 0;
     var only: []const u8 = "";
-    for (values) |v| {
+    for (list) |v| {
         if (isSpace(v)) continue;
         if (v != .token) return null;
         switch (v.token.type) {
@@ -314,6 +339,7 @@ pub const Sheets = struct {
     by_type: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
     other: std.ArrayList(u32) = .empty,
     steps: u64 = max_match_steps,
+    custom_values: usize = max_custom_values,
 
     pub fn init(a: mem.Allocator, limits: Limits) error{OutOfMemory}!Sheets {
         var s: Sheets = .{ .a = a, .limits = limits };
@@ -397,16 +423,21 @@ pub const Sheets = struct {
                 continue;
             }
             if (rule.kind != .qualified or rule.declarations.len == 0) continue;
+            var custom: std.ArrayList(CustomDeclaration) = .empty;
             var selectors: std.ArrayList(selector.Selector) = .empty;
             try selector.parse(s.a, &selectors, rule.prelude);
             if (selectors.items.len == 0) continue;
             var declarations: std.ArrayList(Declaration) = .empty;
-            for (rule.declarations) |d| try expand(s.a, &declarations, d);
-            if (declarations.items.len == 0) continue;
+            for (rule.declarations) |d| {
+                if (isCustom(d.name)) {
+                    try custom.append(s.a, .{ .name = d.name, .value = trim(d.value), .important = d.important });
+                } else try expand(s.a, &declarations, d);
+            }
+            if (declarations.items.len == 0 and custom.items.len == 0) continue;
             for (selectors.items) |sel| {
                 if (s.rules.items.len >= max_rules) return;
                 const n: u32 = @intCast(s.rules.items.len);
-                try s.rules.append(s.a, .{ .selector = sel, .declarations = declarations.items, .origin = origin, .order = n });
+                try s.rules.append(s.a, .{ .selector = sel, .declarations = declarations.items, .custom = custom.items, .origin = origin, .order = n });
                 try s.file(sel, n);
             }
         }
@@ -447,6 +478,20 @@ pub const Sheets = struct {
         /// Importance, origin, style attribute, specificity and order.
         weight: u128 = 0,
         value: ?[]const css.Value = null,
+        pending: ?[]const u8 = null,
+    };
+
+    const CustomWinner = struct {
+        weight: u128,
+        value: []const css.Value,
+        state: enum { written, resolving, done } = .written,
+        /// Once `done`.
+        result: ?[]const css.Value = null,
+    };
+
+    const Cascade = struct {
+        winners: [std.enums.values(Property).len]Winner = @splat(.{}),
+        custom: std.StringArrayHashMapUnmanaged(CustomWinner) = .empty,
     };
 
     /// The computed style of `node`. `root_size` is the font size of the root
@@ -454,14 +499,17 @@ pub const Sheets = struct {
     /// below anything a sheet says. `gpa` is for parsing those and the `style`
     /// attribute, and gets it all back.
     pub fn compute(s: *Sheets, gpa: mem.Allocator, node: *const selector.Node, parent: Computed, root_size: f32, hints: []const u8) error{OutOfMemory}!Computed {
-        var winners: [std.enums.values(Property).len]Winner = @splat(.{});
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const temp = scratch.allocator();
+        var cascade: Cascade = .{};
 
-        var hinted = if (hints.len != 0) try s.inline_(gpa, hints, 1, &winners) else null;
+        var hinted = if (hints.len != 0) try s.inline_(gpa, temp, hints, 1, &cascade) else null;
         defer if (hinted) |*parsed| parsed.deinit();
         s.element += 1;
 
         const el = node.element;
-        if (el.attr("id")) |id| try s.apply(s.by_id.get(id), node, &winners);
+        if (el.attr("id")) |id| try s.apply(temp, s.by_id.get(id), node, &cascade);
         if (el.attr("class")) |classes| {
             var it = mem.tokenizeAny(u8, classes, " \t\r\n\x0c");
             while (it.next()) |class| {
@@ -471,21 +519,24 @@ pub const Sheets = struct {
                     seen.key_ptr.* = try s.a.dupe(u8, class);
                 } else if (seen.value_ptr.* == s.element) continue;
                 seen.value_ptr.* = s.element;
-                try s.apply(list, node, &winners);
+                try s.apply(temp, list, node, &cascade);
             }
         }
-        try s.apply(s.by_type.get(el.name.local), node, &winners);
-        try s.apply(s.other, node, &winners);
-        var styled = if (el.attr("style")) |style| try s.inline_(gpa, style, 3, &winners) else null;
+        try s.apply(temp, s.by_type.get(el.name.local), node, &cascade);
+        try s.apply(temp, s.other, node, &cascade);
+        var styled = if (el.attr("style")) |style| try s.inline_(gpa, temp, style, 3, &cascade) else null;
         defer if (styled) |*parsed| parsed.deinit();
 
         var out = parent.inherit();
+        if (cascade.custom.count() != 0) out.custom = try s.customProperties(temp, &cascade.custom, parent.custom);
+        var units: Units = .{ .em = parent.font_size, .rem = root_size, .viewport = s.viewport };
         // Other lengths in ems are measured in this.
-        if (winners[@backingInt(Property.font_size)].value) |v| fontSize(v, parent.font_size, root_size, &out.font_size);
+        if (try s.winning(temp, &cascade, .font_size, out.custom)) |v| fontSize(v, units, &out.font_size);
+        units.em = out.font_size;
         for (std.enums.values(Property)) |property| {
             if (property == .font_size) continue;
-            const v = winners[@backingInt(property)].value orelse continue;
-            set(&out, property, v, parent, root_size);
+            const v = try s.winning(temp, &cascade, property, out.custom) orelse continue;
+            set(&out, property, v, parent, units);
         }
         // The name may point into a parse that ends with this call.
         if (out.font_family.ptr != parent.font_family.ptr) {
@@ -496,7 +547,114 @@ pub const Sheets = struct {
         return out;
     }
 
-    fn apply(s: *Sheets, list: ?std.ArrayList(u32), node: *const selector.Node, winners: []Winner) error{OutOfMemory}!void {
+    /// The value a property is set to, with any `var()` filled in.
+    fn winning(s: *Sheets, temp: mem.Allocator, cascade: *Cascade, property: Property, custom: ?*const Custom) error{OutOfMemory}!?[]const css.Value {
+        const winner = cascade.winners[@backingInt(property)];
+        const value = winner.value orelse return null;
+        const name = winner.pending orelse return value;
+        // A value that cannot be filled in acts as `unset` (Variables §3).
+        const unset: []const css.Value = &.{.{ .token = .{ .type = .ident, .start = 0, .end = 0, .value = "unset" } }};
+        var filled: std.ArrayList(css.Value) = .empty;
+        if (!try s.substitute(temp, &filled, value, .{ .inherited = custom }, 0)) return unset;
+        var declarations: std.ArrayList(Declaration) = .empty;
+        try expand(temp, &declarations, .{ .name = name, .value = filled.items, .important = false });
+        for (declarations.items) |d| if (d.property == property and d.pending == null) return d.value;
+        return unset;
+    }
+
+    const Lookup = struct {
+        /// Those the element itself sets, still being worked out.
+        own: ?*std.StringArrayHashMapUnmanaged(CustomWinner) = null,
+        inherited: ?*const Custom,
+    };
+
+    fn find(s: *Sheets, temp: mem.Allocator, name: []const u8, lookup: Lookup, depth: u32) error{OutOfMemory}!?[]const css.Value {
+        if (lookup.own) |own| if (own.getPtr(name)) |w| {
+            switch (w.state) {
+                .done => return w.result,
+                // It refers to itself.
+                .resolving => return null,
+                .written => {},
+            }
+            w.state = .resolving;
+            var result: ?[]const css.Value = null;
+            const wide = if (w.value.len == 1) keyword(w.value[0]) else null;
+            if (wide != null and isWide(wide.?)) {
+                if (!std.ascii.eqlIgnoreCase(wide.?, "initial")) result = try s.find(temp, name, .{ .inherited = lookup.inherited }, depth);
+            } else {
+                var filled: std.ArrayList(css.Value) = .empty;
+                if (try s.substitute(temp, &filled, w.value, lookup, depth + 1)) result = filled.items;
+            }
+            // `own` does not grow while it is being resolved.
+            w.state = .done;
+            w.result = result;
+            return result;
+        };
+        var at = lookup.inherited;
+        while (at) |scope| : (at = scope.parent) {
+            s.steps -|= 1;
+            if (scope.map.get(name)) |value| return value;
+        }
+        return null;
+    }
+
+    /// Appends `list` with every `var()` filled in. False if one has neither a
+    /// value nor a fallback, or the result is too large.
+    fn substitute(s: *Sheets, temp: mem.Allocator, out: *std.ArrayList(css.Value), list: []const css.Value, lookup: Lookup, depth: u32) error{OutOfMemory}!bool {
+        if (depth > max_var_depth) return false;
+        for (list) |v| {
+            if (out.items.len >= max_substitution or s.steps == 0) return false;
+            s.steps -= 1;
+            switch (v) {
+                .token => try out.append(temp, v),
+                .group => |g| if (g.open == .function and std.ascii.eqlIgnoreCase(g.name, "var")) {
+                    var i: usize = 0;
+                    while (i < g.values.len and isSpace(g.values[i])) i += 1;
+                    if (i == g.values.len) return false;
+                    const name = keyword(g.values[i]) orelse return false;
+                    if (!isCustom(name)) return false;
+                    i += 1;
+                    while (i < g.values.len and isSpace(g.values[i])) i += 1;
+                    const fallback: ?[]const css.Value = if (i == g.values.len) null else blk: {
+                        if (g.values[i] != .token or g.values[i].token.type != .comma) return false;
+                        break :blk trim(g.values[i + 1 ..]);
+                    };
+                    if (try s.find(temp, name, lookup, depth)) |found| {
+                        if (out.items.len + found.len > max_substitution) return false;
+                        s.steps -|= found.len;
+                        try out.appendSlice(temp, found);
+                    } else if (!try s.substitute(temp, out, fallback orelse return false, lookup, depth + 1)) return false;
+                } else {
+                    var inner: std.ArrayList(css.Value) = .empty;
+                    if (!try s.substitute(temp, &inner, g.values, lookup, depth + 1)) return false;
+                    const group = try temp.create(css.Group);
+                    group.* = .{ .open = g.open, .name = g.name, .values = inner.items };
+                    try out.append(temp, .{ .group = group });
+                },
+            }
+        }
+        return true;
+    }
+
+    /// The scope an element's custom properties make.
+    fn customProperties(s: *Sheets, temp: mem.Allocator, own: *std.StringArrayHashMapUnmanaged(CustomWinner), inherited: ?*const Custom) error{OutOfMemory}!?*const Custom {
+        const scope = try s.a.create(Custom);
+        scope.* = .{ .parent = inherited, .map = .empty };
+        for (own.keys()) |name| {
+            const result = try s.find(temp, name, .{ .own = own, .inherited = inherited }, 0);
+            // Past the budget, the rest are as if never written.
+            const cost = 1 + if (result) |r| count(r) else 0;
+            if (cost > s.custom_values) {
+                s.custom_values = 0;
+                break;
+            }
+            s.custom_values -= cost;
+            try scope.map.put(s.a, try s.a.dupe(u8, name), if (result) |r| try copy(s.a, r) else null);
+        }
+        return scope;
+    }
+
+    fn apply(s: *Sheets, temp: mem.Allocator, list: ?std.ArrayList(u32), node: *const selector.Node, cascade: *Cascade) error{OutOfMemory}!void {
         const found = list orelse return;
         for (found.items) |n| {
             // The default sheet is small and always applies.
@@ -506,9 +664,12 @@ pub const Sheets = struct {
             var unlimited: u64 = 1 << 20;
             const steps = if (rule.origin == 0) &unlimited else &s.steps;
             if (!selector.matches(rule.selector, node, steps)) continue;
-            steps.* -|= rule.declarations.len;
+            steps.* -|= rule.declarations.len + rule.custom.len;
             for (rule.declarations) |d| {
-                take(&winners[@backingInt(d.property)], weight(d.important, rule.origin, rule.selector.specificity, rule.order), d.value);
+                take(&cascade.winners[@backingInt(d.property)], weight(d.important, rule.origin, rule.selector.specificity, rule.order), d);
+            }
+            for (rule.custom) |d| {
+                try takeCustom(temp, cascade, weight(d.important, rule.origin, rule.selector.specificity, rule.order), d);
             }
         }
     }
@@ -516,7 +677,7 @@ pub const Sheets = struct {
     /// Declarations without a selector: presentation hints (level 1, below
     /// every sheet of the book) and `style` attributes (level 3, above).
     /// The winners point into what is returned.
-    fn inline_(s: *Sheets, gpa: mem.Allocator, text: []const u8, level: u2, winners: []Winner) error{OutOfMemory}!?css.Parsed([]const css.Item) {
+    fn inline_(s: *Sheets, gpa: mem.Allocator, scratch: mem.Allocator, text: []const u8, level: u2, cascade: *Cascade) error{OutOfMemory}!?css.Parsed([]const css.Item) {
         var block = css.parse(.block_contents, gpa, text, "", s.limits, null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
@@ -524,10 +685,18 @@ pub const Sheets = struct {
         errdefer block.deinit();
         const temp = block.arena.allocator();
         var declarations: std.ArrayList(Declaration) = .empty;
-        for (block.value) |item| if (item == .declaration) try expand(temp, &declarations, item.declaration);
-        for (declarations.items, 0..) |d, i| {
-            const w = if (level == 1) weight(false, 1, 0, 0) else weight(d.important, 2, 0, @intCast(@min(i, std.math.maxInt(u32))));
-            take(&winners[@backingInt(d.property)], w, d.value);
+        for (block.value, 0..) |item, i| {
+            if (item != .declaration) continue;
+            const d = item.declaration;
+            const order: u32 = @intCast(@min(i, std.math.maxInt(u32)));
+            const w = if (level == 1) weight(false, 1, 0, 0) else weight(d.important, 2, 0, order);
+            if (isCustom(d.name)) {
+                try takeCustom(scratch, cascade, w, .{ .name = d.name, .value = trim(d.value), .important = d.important });
+                continue;
+            }
+            const from = declarations.items.len;
+            try expand(temp, &declarations, d);
+            for (declarations.items[from..]) |one| take(&cascade.winners[@backingInt(one.property)], w, one);
         }
         return block;
     }
@@ -538,9 +707,14 @@ pub const Sheets = struct {
         return @as(u128, @intFromBool(important)) << 100 | @as(u128, level) << 90 | @as(u128, specificity) << 40 | @as(u128, order) + 1;
     }
 
-    fn take(winner: *Winner, w: u128, value: []const css.Value) void {
+    fn take(winner: *Winner, w: u128, d: Declaration) void {
         // A later declaration of equal weight wins.
-        if (w >= winner.weight) winner.* = .{ .weight = w, .value = value };
+        if (w >= winner.weight) winner.* = .{ .weight = w, .value = d.value, .pending = d.pending };
+    }
+
+    fn takeCustom(temp: mem.Allocator, cascade: *Cascade, w: u128, d: CustomDeclaration) error{OutOfMemory}!void {
+        const slot = try cascade.custom.getOrPut(temp, d.name);
+        if (!slot.found_existing or w >= slot.value_ptr.weight) slot.value_ptr.* = .{ .weight = w, .value = d.value };
     }
 };
 
@@ -548,12 +722,12 @@ fn isSpace(v: css.Value) bool {
     return v == .token and v.token.type == .whitespace;
 }
 
-fn trim(values: []const css.Value) []const css.Value {
+fn trim(list: []const css.Value) []const css.Value {
     var from: usize = 0;
-    var to = values.len;
-    while (from < to and isSpace(values[from])) from += 1;
-    while (to > from and isSpace(values[to - 1])) to -= 1;
-    return values[from..to];
+    var to = list.len;
+    while (from < to and isSpace(list[from])) from += 1;
+    while (to > from and isSpace(list[to - 1])) to -= 1;
+    return list[from..to];
 }
 
 /// `Times New Roman` without quotes is one name: made into one string here.
@@ -567,6 +741,52 @@ fn joinFamily(a: mem.Allocator, value: []const css.Value) error{OutOfMemory}![]c
     one[0] = .{ .token = token };
     return one;
 }
+
+fn isCustom(name: []const u8) bool {
+    return name.len > 2 and mem.startsWith(u8, name, "--");
+}
+
+fn hasVar(list: []const css.Value, depth: u32) bool {
+    for (list) |v| if (v == .group) {
+        if (v.group.open == .function and std.ascii.eqlIgnoreCase(v.group.name, "var")) return true;
+        if (depth < max_var_depth and hasVar(v.group.values, depth + 1)) return true;
+    };
+    return false;
+}
+
+/// How many component values there are, those inside groups included.
+fn count(list: []const css.Value) usize {
+    var n: usize = list.len;
+    for (list) |v| if (v == .group) {
+        n += count(v.group.values);
+    };
+    return n;
+}
+
+/// Values that outlive the parse they came from.
+fn copy(a: mem.Allocator, list: []const css.Value) error{OutOfMemory}![]const css.Value {
+    const out = try a.alloc(css.Value, list.len);
+    for (list, out) |v, *to| switch (v) {
+        .token => |t| {
+            var token = t;
+            token.value = try a.dupe(u8, t.value);
+            to.* = .{ .token = token };
+        },
+        .group => |g| {
+            const group = try a.create(css.Group);
+            group.* = .{ .open = g.open, .name = try a.dupe(u8, g.name), .values = try copy(a, g.values) };
+            to.* = .{ .group = group };
+        },
+    };
+    return out;
+}
+
+/// What a shorthand sets.
+const shorthands = [_]struct { []const u8, []const Property }{
+    .{ "margin", &.{ .margin_top, .margin_right, .margin_bottom, .margin_left } },
+    .{ "font", &.{ .font_style, .font_weight, .font_size, .font_family } },
+    .{ "text-decoration", &.{ .decoration_line, .decoration_style, .decoration_color, .decoration_thickness } },
+};
 
 /// Turns a declaration into the properties it sets.
 fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), d: css.Declaration) error{OutOfMemory}!void {
@@ -587,6 +807,15 @@ fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), d: css.Declaratio
         .{ "text-decoration-style", .decoration_style },         .{ "text-decoration-color", .decoration_color },
         .{ "text-decoration-thickness", .decoration_thickness },
     };
+    if (hasVar(value, 0)) {
+        for (names) |n| if (std.ascii.eqlIgnoreCase(d.name, n[0])) {
+            return list.append(a, .{ .property = n[1], .value = value, .important = d.important, .pending = n[0] });
+        };
+        for (shorthands) |short| if (std.ascii.eqlIgnoreCase(d.name, short[0])) {
+            for (short[1]) |property| try list.append(a, .{ .property = property, .value = value, .important = d.important, .pending = short[0] });
+        };
+        return;
+    }
     for (names) |n| if (std.ascii.eqlIgnoreCase(d.name, n[0])) {
         const kept = if (n[1] == .font_family) try joinFamily(a, value) else value;
         return list.append(a, .{ .property = n[1], .value = kept, .important = d.important });
@@ -666,9 +895,9 @@ fn decorationShorthand(a: mem.Allocator, list: *std.ArrayList(Declaration), valu
                 continue;
             }
         }
-        if (color(v) != null or (keyword(v) != null and std.ascii.eqlIgnoreCase(keyword(v).?, "currentcolor"))) {
+        if (values.color(v) != null or (keyword(v) != null and std.ascii.eqlIgnoreCase(keyword(v).?, "currentcolor"))) {
             each[2] = one;
-        } else if (length(v, 1, 1) != null) {
+        } else if (values.length(v, .{}) != null) {
             each[3] = one;
         } else return;
     }
@@ -695,7 +924,7 @@ fn decorationLines(value: []const css.Value) ?Lines {
     return if (found) out else null;
 }
 
-fn verticalAlign(v: css.Value, em: f32, root_size: f32) ?VerticalAlign {
+fn verticalAlign(v: css.Value, units: Units) ?VerticalAlign {
     if (keyword(v)) |k| {
         const words = [_]struct { []const u8, VerticalAlign }{
             .{ "baseline", .baseline },       .{ "sub", .sub },       .{ "super", .super }, .{ "text-top", .text_top },
@@ -704,11 +933,8 @@ fn verticalAlign(v: css.Value, em: f32, root_size: f32) ?VerticalAlign {
         for (words) |w| if (std.ascii.eqlIgnoreCase(k, w[0])) return w[1];
         return null;
     }
-    const l = length(v, em, root_size) orelse return null;
-    const zero = switch (l) {
-        .em, .percent => |n| n == 0,
-    };
-    return if (zero) .baseline else .{ .shift = l };
+    const l = values.length(v, units) orelse return null;
+    return if (l.isZero()) .baseline else .{ .shift = l };
 }
 
 fn keyword(v: css.Value) ?[]const u8 {
@@ -734,34 +960,9 @@ fn fontKeyword(k: []const u8) ?f32 {
     return null;
 }
 
-fn clamp(v: f64) f32 {
-    if (std.math.isNan(v)) return 0;
-    return @floatCast(std.math.clamp(v, -1000, 1000));
-}
-
-/// A length or percentage; `em` is what an `em` unit is worth.
-fn length(v: css.Value, em: f32, root_size: f32) ?Length {
-    if (v != .token) return null;
-    const t = v.token;
-    switch (t.type) {
-        .percentage => return .{ .percent = clamp(t.number) },
-        .number => return if (t.number == 0) .{ .em = 0 } else null,
-        .dimension => {
-            const units = [_]struct { []const u8, f64 }{
-                .{ "px", 1.0 / 16.0 }, .{ "pt", 1.0 / 12.0 }, .{ "pc", 1 },
-                .{ "in", 6 },          .{ "cm", 6.0 / 2.54 }, .{ "mm", 0.6 / 2.54 },
-            };
-            for (units) |u| if (std.ascii.eqlIgnoreCase(t.value, u[0])) return .{ .em = clamp(t.number * u[1]) };
-            if (std.ascii.eqlIgnoreCase(t.value, "em")) return .{ .em = clamp(t.number * em) };
-            if (std.ascii.eqlIgnoreCase(t.value, "ex")) return .{ .em = clamp(t.number * em * 0.5) };
-            if (std.ascii.eqlIgnoreCase(t.value, "rem")) return .{ .em = clamp(t.number * root_size) };
-            return null;
-        },
-        else => return null,
-    }
-}
-
-fn fontSize(value: []const css.Value, parent: f32, root_size: f32, out: *f32) void {
+/// `units.em` is the parent's font size.
+fn fontSize(value: []const css.Value, units: Units, out: *f32) void {
+    const parent = units.em;
     const v = value[0];
     var size: ?f32 = null;
     if (keyword(v)) |k| {
@@ -770,10 +971,11 @@ fn fontSize(value: []const css.Value, parent: f32, root_size: f32, out: *f32) vo
         if (std.ascii.eqlIgnoreCase(k, "smaller")) size = parent / 1.2;
         if (std.ascii.eqlIgnoreCase(k, "larger")) size = parent * 1.2;
         if (fontKeyword(k)) |f| size = f;
-    } else if (length(v, parent, root_size)) |l| {
+    } else if (values.length(v, units)) |l| {
         size = switch (l) {
             .em => |e| e,
             .percent => |p| parent * p / 100,
+            .mixed => |m| parent * m.percent / 100 + m.em,
         };
     }
     if (size) |s| if (s >= 0) {
@@ -781,7 +983,7 @@ fn fontSize(value: []const css.Value, parent: f32, root_size: f32, out: *f32) vo
     };
 }
 
-fn set(out: *Computed, property: Property, value: []const css.Value, parent: Computed, root_size: f32) void {
+fn set(out: *Computed, property: Property, value: []const css.Value, parent: Computed, units: Units) void {
     const v = value[0];
     const initial: Computed = .{};
     if (keyword(v)) |k| {
@@ -832,15 +1034,15 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
         },
         .decoration_color => if (keyword(v) != null and std.ascii.eqlIgnoreCase(keyword(v).?, "currentcolor")) {
             out.decoration_color = null;
-        } else if (color(v)) |c| {
+        } else if (values.color(v)) |c| {
             out.decoration_color = c;
         },
         .decoration_thickness => if (keyword(v)) |k| {
             if (eqlAny(k, &.{ "auto", "from-font" })) out.decoration_thickness = null;
-        } else if (length(v, out.font_size, root_size)) |l| {
+        } else if (values.length(v, units)) |l| {
             out.decoration_thickness = l;
         },
-        .vertical_align => if (verticalAlign(v, out.font_size, root_size)) |x| {
+        .vertical_align => if (verticalAlign(v, units)) |x| {
             out.vertical_align = x;
         },
         .display => if (keyword(v)) |k| {
@@ -865,8 +1067,11 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
             if (std.ascii.eqlIgnoreCase(k, "normal")) out.italic = false;
             if (eqlAny(k, &.{ "italic", "oblique" })) out.italic = true;
         },
-        .color => if (color(v)) |c| {
+        .color => if (values.color(v)) |c| {
             out.color = c;
+        } else if (keyword(v)) |k| {
+            // On `color` itself it means the inherited one.
+            if (std.ascii.eqlIgnoreCase(k, "currentcolor")) out.color = parent.color;
         },
         .text_align => if (keyword(v)) |k| {
             if (eqlAny(k, &.{ "start", "left", "right", "center", "justify" })) {
@@ -876,7 +1081,7 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
             }
             if (std.ascii.eqlIgnoreCase(k, "end")) out.text_align = .right;
         },
-        .text_indent => if (length(v, out.font_size, root_size)) |l| {
+        .text_indent => if (values.length(v, units)) |l| {
             out.text_indent = l;
         },
         .white_space => if (keyword(v)) |k| {
@@ -898,7 +1103,7 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
             }
         },
         inline .margin_top, .margin_right, .margin_bottom, .margin_left => |p| {
-            if (length(v, out.font_size, root_size)) |l| @field(out, @tagName(p)) = l;
+            if (values.length(v, units)) |l| @field(out, @tagName(p)) = l;
         },
         inline .break_before, .break_after => |p| if (keyword(v)) |k| {
             if (eqlAny(k, &.{ "page", "always", "left", "right", "recto", "verso" })) @field(out, @tagName(p)) = .page;
@@ -906,57 +1111,4 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
             if (std.ascii.eqlIgnoreCase(k, "auto")) @field(out, @tagName(p)) = .auto;
         },
     }
-}
-
-/// CSS Color 4: hex, `rgb()`, and the basic named colours.
-fn color(v: css.Value) ?Color {
-    if (v == .group) {
-        const g = v.group;
-        if (g.open != .function or !eqlAny(g.name, &.{ "rgb", "rgba" })) return null;
-        var channels = [4]f64{ 0, 0, 0, 1 };
-        var n: usize = 0;
-        for (g.values) |c| {
-            if (c != .token) return null;
-            const t = c.token;
-            if (t.type == .whitespace or t.type == .comma or delim(c, "/")) continue;
-            if (n == 4 or (t.type != .number and t.type != .percentage)) return null;
-            channels[n] = if (t.type == .percentage) t.number / 100 * @as(f64, if (n == 3) 1 else 255) else t.number;
-            n += 1;
-        }
-        if (n < 3) return null;
-        const byte = struct {
-            fn of(x: f64) u8 {
-                if (std.math.isNan(x)) return 0;
-                return @intFromFloat(std.math.clamp(@round(x), 0, 255));
-            }
-        }.of;
-        return .{ .r = byte(channels[0]), .g = byte(channels[1]), .b = byte(channels[2]), .a = byte(channels[3] * 255) };
-    }
-    const t = v.token;
-    if (t.type == .hash) {
-        const h = t.value;
-        if (h.len != 3 and h.len != 4 and h.len != 6 and h.len != 8) return null;
-        var out = [4]u8{ 0, 0, 0, 255 };
-        const wide = h.len > 4;
-        const count = if (wide) h.len / 2 else h.len;
-        for (0..count) |i| {
-            const digits = if (wide) h[i * 2 ..][0..2] else h[i..][0..1];
-            var x: u8 = 0;
-            for (digits) |c| x = x * 16 + (std.fmt.charToDigit(c, 16) catch return null);
-            out[i] = if (wide) x else x * 17;
-        }
-        return .{ .r = out[0], .g = out[1], .b = out[2], .a = out[3] };
-    }
-    if (t.type != .ident) return null;
-    const named = [_]struct { []const u8, u24 }{
-        .{ "black", 0x000000 },   .{ "silver", 0xc0c0c0 }, .{ "gray", 0x808080 }, .{ "grey", 0x808080 },
-        .{ "white", 0xffffff },   .{ "maroon", 0x800000 }, .{ "red", 0xff0000 },  .{ "purple", 0x800080 },
-        .{ "fuchsia", 0xff00ff }, .{ "green", 0x008000 },  .{ "lime", 0x00ff00 }, .{ "olive", 0x808000 },
-        .{ "yellow", 0xffff00 },  .{ "navy", 0x000080 },   .{ "blue", 0x0000ff }, .{ "teal", 0x008080 },
-        .{ "aqua", 0x00ffff },    .{ "orange", 0xffa500 },
-    };
-    for (named) |n| if (std.ascii.eqlIgnoreCase(t.value, n[0])) {
-        return .{ .r = @intCast(n[1] >> 16), .g = @intCast(n[1] >> 8 & 0xff), .b = @intCast(n[1] & 0xff) };
-    };
-    return null;
 }

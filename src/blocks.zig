@@ -617,11 +617,11 @@ const Builder = struct {
             if (computed.break_before == .page) b.page_break = true;
             in.margin_left += switch (computed.margin_left) {
                 .em => |e| e,
-                .percent => 0,
+                .percent, .mixed => 0,
             };
             in.margin_right += switch (computed.margin_right) {
                 .em => |e| e,
-                .percent => 0,
+                .percent, .mixed => 0,
             };
             var shape: Shape = .{ .style = computed, .interrupted = &interrupted, .level = in.list_depth, .lang = in.lang };
             if (computed.margin_left == .em) shape.style.margin_left = .{ .em = in.margin_left };
@@ -816,6 +816,7 @@ const Builder = struct {
         out.style.break_before = if (b.page_break) .page else if (shape.style.break_before == .page) .auto else shape.style.break_before;
         if (shape.style.break_after == .page) out.style.break_after = .auto;
         out.style.font_family = try b.intern(out.style.font_family);
+        out.style.custom = null;
         b.page_break = false;
         if (shape.interrupted) |i| i.* = false;
         return out;

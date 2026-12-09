@@ -55,7 +55,9 @@ Selectors, cascade and inheritance for a subset; no layout.
   Amazon's `amzn-kf8` and `amzn-mobi` do not match.
 - Properties: `display`, `margin`, `text-indent`, `text-align`, `font-family`,
   `font-size`, `font-weight`, `font-style`, `color`, `white-space`, `visibility`,
-  `page-break-*` and `break-*`.
+  `page-break-*` and `break-*`, `text-decoration*` and `vertical-align`.
+- Runs say what lines to draw (`decoration`, gathered from the element and
+  those around it) and where the text sits (`vertical_align`, `script_level`).
 - Lengths are in ems of the reader's base size, or percentages.
 - `display: none` and `visibility: hidden` content is left out of `text`.
 - Matching has a work limit, so a hostile sheet cannot make it quadratic

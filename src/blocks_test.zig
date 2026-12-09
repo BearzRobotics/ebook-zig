@@ -186,6 +186,62 @@ test "an import keeps its media condition" {
     try testing.expectEqual(1, b.blocks.len);
 }
 
+test "lines along text" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<p><u>a<s>b</s></u><a href='#x'>c</a><a class='plain' href='#x'>d</a>" ++
+        "<span class='all'>e<span class='box'>f</span><span class='off'>g</span></span><abbr title='t'>h</abbr></p><h1 class='h'>i</h1>",
+        \\a.plain { text-decoration: none }
+        \\.all { color: #0a0b0c; text-decoration: overline wavy 2px }
+        \\.box { display: inline-block }
+        \\.off { text-decoration: none; color: #ffffff }
+        \\.h { text-decoration-line: underline; text-decoration-color: red; text-decoration-style: double }
+        \\p { text-decoration: sideways underline }
+    );
+    defer b.deinit();
+    const runs = b.blocks[0].runs;
+    try testing.expectEqual(8, runs.len);
+    try testing.expect(runs[0].decoration.underline != null and runs[0].decoration.line_through == null);
+    try testing.expect(runs[1].decoration.underline != null and runs[1].decoration.line_through != null);
+    try testing.expect(runs[2].decoration.underline != null);
+    try testing.expectEqual(blocks.style.Decorations{}, runs[3].decoration);
+    const over = runs[4].decoration.overline.?;
+    try testing.expectEqual(.wavy, over.style);
+    try testing.expectEqual(0.125, over.thickness.?.em);
+    try testing.expectEqual(blocks.style.Color{ .r = 10, .g = 11, .b = 12 }, over.color.?);
+    // An inline block is not drawn over; "none" inside takes nothing away.
+    try testing.expectEqual(null, runs[5].decoration.overline);
+    try testing.expectEqual(over, runs[6].decoration.overline.?);
+    try testing.expectEqual(.dotted, runs[7].decoration.underline.?.style);
+    const heading = b.blocks[1].runs[0].decoration.underline.?;
+    try testing.expectEqual(.double, heading.style);
+    try testing.expectEqual(blocks.style.Color{ .r = 255, .g = 0, .b = 0 }, heading.color.?);
+}
+
+test "text off the baseline" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<p>a<sup>b<a href='#x'>c</a><sup>d</sup></sup><sub>e</sub><span class='up'>f</span><span class='flat'>g</span></p>" ++
+        "<table><tbody><tr><td>h</td><td valign='top'>i</td><td class='low'><sup>j</sup></td></tr></tbody></table>",
+        \\.up { vertical-align: 0.5em } sup.flat, .flat { vertical-align: 0 }
+        \\.low { vertical-align: bottom }
+    );
+    defer b.deinit();
+    const runs = b.blocks[0].runs;
+    try testing.expectEqual(.baseline, runs[0].vertical_align);
+    try testing.expectEqual(.super, runs[1].vertical_align);
+    // A link inside a superscript is still raised.
+    try testing.expectEqual(.super, runs[2].vertical_align);
+    try testing.expectEqual(1, runs[2].script_level);
+    try testing.expectEqual(2, runs[3].script_level);
+    try testing.expectEqual(.sub, runs[4].vertical_align);
+    try testing.expectEqual(-1, runs[4].script_level);
+    try testing.expectEqual(0.5, runs[5].vertical_align.shift.em);
+    try testing.expectEqual(.baseline, runs[6].vertical_align);
+    const row = b.blocks[1];
+    try testing.expectEqual(.middle, row.cells[0].vertical_align);
+    try testing.expectEqual(.top, row.cells[1].vertical_align);
+    try testing.expectEqual(.bottom, row.cells[2].vertical_align);
+    try testing.expectEqual(.super, row.runs[row.runs.len - 1].vertical_align);
+    try testing.expectEqual(.baseline, row.runs[0].vertical_align);
+}
+
 fn buildOnce(gpa: std.mem.Allocator, p: *Publication) !void {
     var b = try p.blocks(gpa, 0, null);
     b.deinit();

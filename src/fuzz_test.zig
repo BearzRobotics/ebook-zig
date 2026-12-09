@@ -74,13 +74,15 @@ const selectors = [_][]const u8{
 };
 
 const declarations = [_][]const u8{
-    "display:none",          "display:block",             "display:inline",     "display:table-row", "display:table-cell",
-    "display:list-item",     "visibility:hidden",         "visibility:visible", "white-space:pre",   "white-space:normal",
-    "font-size:0",           "font-size:1e40em",          "font-size:-1%",      "font-weight:900",   "margin:1em -2em",
-    "margin-left:9e99%",     "text-indent:1e308px",       "text-align:justify", "color:#abc",        "color:rgb(999,-1,50%)",
-    "font-family:'a',b",     "text-transform:capitalize", "direction:rtl",      "break-before:page", "page-break-after:always !important",
-    "font:bold 2em/3 serif", "font-style:oblique",        "color:inherit",      "display:",          "font-family:A",
-    "font-family:b  c d",    "font:1em b c d",            "font-family:b , c",
+    "display:none",          "display:block",                     "display:inline",                     "display:table-row",                               "display:table-cell",
+    "display:list-item",     "visibility:hidden",                 "visibility:visible",                 "white-space:pre",                                 "white-space:normal",
+    "font-size:0",           "font-size:1e40em",                  "font-size:-1%",                      "font-weight:900",                                 "margin:1em -2em",
+    "margin-left:9e99%",     "text-indent:1e308px",               "text-align:justify",                 "color:#abc",                                      "color:rgb(999,-1,50%)",
+    "font-family:'a',b",     "text-transform:capitalize",         "direction:rtl",                      "break-before:page",                               "page-break-after:always !important",
+    "font:bold 2em/3 serif", "font-style:oblique",                "color:inherit",                      "display:",                                        "font-family:A",
+    "font-family:b  c d",    "font:1em b c d",                    "font-family:b , c",                  "text-decoration:underline overline red wavy 2px", "text-decoration:none",
+    "text-decoration:bogus", "text-decoration-line:line-through", "text-decoration-color:currentcolor", "text-decoration-thickness:9e99em",                "vertical-align:super",
+    "vertical-align:sub",    "vertical-align:-1e40%",             "display:inline-block",               "vertical-align:inherit",
 };
 
 /// Choices from the fuzzer or from a seeded generator.

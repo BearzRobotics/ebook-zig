@@ -29,6 +29,55 @@ pub const Transform = enum { none, uppercase, lowercase, capitalize };
 pub const Direction = enum { ltr, rtl, auto };
 pub const Color = struct { r: u8, g: u8, b: u8, a: u8 = 255 };
 
+/// `text-decoration-style`.
+pub const LineStyle = enum { solid, double, dotted, dashed, wavy };
+/// The lines of `text-decoration-line`; `blink` is not kept.
+pub const Lines = struct { underline: bool = false, overline: bool = false, line_through: bool = false };
+
+/// One line drawn along text.
+pub const Line = struct {
+    style: LineStyle = .solid,
+    /// Null for the reader's own colour.
+    color: ?Color = null,
+    /// Null for the font's own.
+    thickness: ?Length = null,
+};
+
+/// The lines to draw along some text, from the element and those around it
+/// (CSS Text Decoration 3 §2): an element cannot take away a line an outer one
+/// draws.
+pub const Decorations = struct {
+    underline: ?Line = null,
+    overline: ?Line = null,
+    line_through: ?Line = null,
+
+    /// With the lines `computed` draws itself. Of two of a kind the inner one
+    /// is kept.
+    pub fn with(outer: Decorations, computed: Computed) Decorations {
+        // The line's colour is that of the element that draws it.
+        const line: Line = .{ .style = computed.decoration_style, .color = computed.decoration_color orelse computed.color, .thickness = computed.decoration_thickness };
+        var out = outer;
+        if (computed.decoration_line.underline) out.underline = line;
+        if (computed.decoration_line.overline) out.overline = line;
+        if (computed.decoration_line.line_through) out.line_through = line;
+        return out;
+    }
+};
+
+/// `vertical-align`. A `shift` raises by that much, or lowers if negative; a
+/// percentage is of the line height.
+pub const VerticalAlign = union(enum) {
+    baseline,
+    sub,
+    super,
+    text_top,
+    text_bottom,
+    middle,
+    top,
+    bottom,
+    shift: Length,
+};
+
 pub const Computed = struct {
     // Inherited.
     /// As written, for example `"Times New Roman", serif`; "" for the reader's.
@@ -56,6 +105,16 @@ pub const Computed = struct {
     margin_left: Length = .{ .em = 0 },
     break_before: Break = .auto,
     break_after: Break = .auto,
+    /// What this element draws itself; see `Decorations` for what its text
+    /// gets.
+    decoration_line: Lines = .{},
+    decoration_style: LineStyle = .solid,
+    /// Null for the colour of the text.
+    decoration_color: ?Color = null,
+    decoration_thickness: ?Length = null,
+    vertical_align: VerticalAlign = .baseline,
+    /// `inline-block` and the like: lines drawn around it stop here.
+    atomic: bool = false,
 
     /// What a child starts from.
     pub fn inherit(parent: Computed) Computed {
@@ -94,6 +153,11 @@ const Property = enum {
     margin_left,
     break_before,
     break_after,
+    decoration_line,
+    decoration_style,
+    decoration_color,
+    decoration_thickness,
+    vertical_align,
 };
 
 const Declaration = struct {
@@ -220,6 +284,10 @@ const default_sheet =
     \\small,sub,sup {font-size:smaller} big {font-size:larger}
     \\center,th,caption {text-align:center}
     \\.mbp-pagebreak {display:block;page-break-before:always}
+    \\u,ins,a:link {text-decoration:underline} s,strike,del {text-decoration:line-through}
+    \\abbr[title],acronym[title] {text-decoration:underline dotted}
+    \\sub {vertical-align:sub} sup {vertical-align:super}
+    \\thead,tbody,tfoot,table>tr {vertical-align:middle} tr,td,th {vertical-align:inherit}
 ;
 
 /// The rules that apply to one document. Everything is in the arena it was
@@ -505,16 +573,19 @@ fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), d: css.Declaratio
     const value = trim(d.value);
     if (value.len == 0) return;
     const names = [_]struct { []const u8, Property }{
-        .{ "display", .display },                .{ "font-family", .font_family },
-        .{ "font-size", .font_size },            .{ "font-weight", .font_weight },
-        .{ "font-style", .font_style },          .{ "color", .color },
-        .{ "text-align", .text_align },          .{ "text-indent", .text_indent },
-        .{ "white-space", .white_space },        .{ "margin-top", .margin_top },
-        .{ "visibility", .visibility },          .{ "text-transform", .text_transform },
-        .{ "direction", .direction },            .{ "margin-right", .margin_right },
-        .{ "margin-bottom", .margin_bottom },    .{ "margin-left", .margin_left },
-        .{ "break-before", .break_before },      .{ "break-after", .break_after },
-        .{ "page-break-before", .break_before }, .{ "page-break-after", .break_after },
+        .{ "display", .display },                                .{ "font-family", .font_family },
+        .{ "font-size", .font_size },                            .{ "font-weight", .font_weight },
+        .{ "font-style", .font_style },                          .{ "color", .color },
+        .{ "text-align", .text_align },                          .{ "text-indent", .text_indent },
+        .{ "white-space", .white_space },                        .{ "margin-top", .margin_top },
+        .{ "visibility", .visibility },                          .{ "text-transform", .text_transform },
+        .{ "direction", .direction },                            .{ "margin-right", .margin_right },
+        .{ "margin-bottom", .margin_bottom },                    .{ "margin-left", .margin_left },
+        .{ "break-before", .break_before },                      .{ "break-after", .break_after },
+        .{ "page-break-before", .break_before },                 .{ "page-break-after", .break_after },
+        .{ "vertical-align", .vertical_align },                  .{ "text-decoration-line", .decoration_line },
+        .{ "text-decoration-style", .decoration_style },         .{ "text-decoration-color", .decoration_color },
+        .{ "text-decoration-thickness", .decoration_thickness },
     };
     for (names) |n| if (std.ascii.eqlIgnoreCase(d.name, n[0])) {
         const kept = if (n[1] == .font_family) try joinFamily(a, value) else value;
@@ -524,6 +595,7 @@ fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), d: css.Declaratio
     // The shorthands. Each part is one component value.
     var parts: std.ArrayList(usize) = .empty;
     for (value, 0..) |v, i| if (!isSpace(v)) try parts.append(a, i);
+    if (std.ascii.eqlIgnoreCase(d.name, "text-decoration")) return decorationShorthand(a, list, value, parts.items, d.important);
     if (std.ascii.eqlIgnoreCase(d.name, "margin")) {
         const n = parts.items.len;
         if (n > 4) return;
@@ -555,12 +627,88 @@ fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), d: css.Declaratio
         if (family < parts.items.len and delim(value[parts.items[family]], "/")) family += 2;
         if (family >= parts.items.len) return;
         const at = parts.items[size.?];
-        const normal: []const css.Value = &.{.{ .token = .{ .type = .ident, .start = 0, .end = 0, .value = "initial" } }};
+        const normal = initial_value;
         try list.append(a, .{ .property = .font_style, .value = if (style) |s| value[s .. s + 1] else normal, .important = d.important });
         try list.append(a, .{ .property = .font_weight, .value = if (heavy) |h| value[h .. h + 1] else normal, .important = d.important });
         try list.append(a, .{ .property = .font_size, .value = value[at .. at + 1], .important = d.important });
         try list.append(a, .{ .property = .font_family, .value = try joinFamily(a, value[parts.items[family]..]), .important = d.important });
     }
+}
+
+const initial_value: []const css.Value = &.{.{ .token = .{ .type = .ident, .start = 0, .end = 0, .value = "initial" } }};
+
+fn isWide(k: []const u8) bool {
+    return eqlAny(k, &.{ "inherit", "initial", "unset" });
+}
+
+/// `line || style || colour || thickness`. One part that is none of these, and
+/// the whole declaration is ignored.
+fn decorationShorthand(a: mem.Allocator, list: *std.ArrayList(Declaration), value: []const css.Value, parts: []const usize, important: bool) error{OutOfMemory}!void {
+    const longhands = [_]Property{ .decoration_line, .decoration_style, .decoration_color, .decoration_thickness };
+    var each: [longhands.len][]const css.Value = @splat(initial_value);
+    if (parts.len == 1 and keyword(value[parts[0]]) != null and isWide(keyword(value[parts[0]]).?)) {
+        each = @splat(value);
+    } else for (parts) |at| {
+        const v = value[at];
+        const one = value[at .. at + 1];
+        if (keyword(v)) |k| {
+            if (eqlAny(k, &.{ "none", "underline", "overline", "line-through", "blink" })) {
+                // The parser of the lines looks only at these words.
+                each[0] = value;
+                continue;
+            }
+            if (lineStyle(k) != null) {
+                each[1] = one;
+                continue;
+            }
+            if (eqlAny(k, &.{ "auto", "from-font" })) {
+                each[3] = one;
+                continue;
+            }
+        }
+        if (color(v) != null or (keyword(v) != null and std.ascii.eqlIgnoreCase(keyword(v).?, "currentcolor"))) {
+            each[2] = one;
+        } else if (length(v, 1, 1) != null) {
+            each[3] = one;
+        } else return;
+    }
+    for (longhands, each) |property, part| try list.append(a, .{ .property = property, .value = part, .important = important });
+}
+
+fn lineStyle(k: []const u8) ?LineStyle {
+    inline for (std.enums.values(LineStyle)) |s| {
+        if (std.ascii.eqlIgnoreCase(k, @tagName(s))) return s;
+    }
+    return null;
+}
+
+fn decorationLines(value: []const css.Value) ?Lines {
+    var out: Lines = .{};
+    var found = false;
+    for (value) |v| {
+        const k = keyword(v) orelse continue;
+        if (std.ascii.eqlIgnoreCase(k, "underline")) out.underline = true;
+        if (std.ascii.eqlIgnoreCase(k, "overline")) out.overline = true;
+        if (std.ascii.eqlIgnoreCase(k, "line-through")) out.line_through = true;
+        if (eqlAny(k, &.{ "none", "underline", "overline", "line-through", "blink" })) found = true;
+    }
+    return if (found) out else null;
+}
+
+fn verticalAlign(v: css.Value, em: f32, root_size: f32) ?VerticalAlign {
+    if (keyword(v)) |k| {
+        const words = [_]struct { []const u8, VerticalAlign }{
+            .{ "baseline", .baseline },       .{ "sub", .sub },       .{ "super", .super }, .{ "text-top", .text_top },
+            .{ "text-bottom", .text_bottom }, .{ "middle", .middle }, .{ "top", .top },     .{ "bottom", .bottom },
+        };
+        for (words) |w| if (std.ascii.eqlIgnoreCase(k, w[0])) return w[1];
+        return null;
+    }
+    const l = length(v, em, root_size) orelse return null;
+    const zero = switch (l) {
+        .em, .percent => |n| n == 0,
+    };
+    return if (zero) .baseline else .{ .shift = l };
 }
 
 fn keyword(v: css.Value) ?[]const u8 {
@@ -639,12 +787,21 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
     if (keyword(v)) |k| {
         const inherited = switch (property) {
             .display, .margin_top, .margin_right, .margin_bottom, .margin_left, .break_before, .break_after => false,
+            .decoration_line, .decoration_style, .decoration_color, .decoration_thickness, .vertical_align => false,
             else => true,
         };
         const from: ?Computed = if (std.ascii.eqlIgnoreCase(k, "inherit")) parent else if (std.ascii.eqlIgnoreCase(k, "initial")) initial else if (std.ascii.eqlIgnoreCase(k, "unset")) (if (inherited) parent else initial) else null;
         if (from) |f| {
             switch (property) {
-                .display => out.display = f.display,
+                .display => {
+                    out.display = f.display;
+                    out.atomic = f.atomic;
+                },
+                .decoration_line => out.decoration_line = f.decoration_line,
+                .decoration_style => out.decoration_style = f.decoration_style,
+                .decoration_color => out.decoration_color = f.decoration_color,
+                .decoration_thickness => out.decoration_thickness = f.decoration_thickness,
+                .vertical_align => out.vertical_align = f.vertical_align,
                 .font_family => out.font_family = f.font_family,
                 .font_size => {},
                 .font_weight => out.font_weight = f.font_weight,
@@ -667,8 +824,28 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
         }
     }
     switch (property) {
+        .decoration_line => if (decorationLines(value)) |lines| {
+            out.decoration_line = lines;
+        },
+        .decoration_style => if (keyword(v)) |k| {
+            if (lineStyle(k)) |s| out.decoration_style = s;
+        },
+        .decoration_color => if (keyword(v) != null and std.ascii.eqlIgnoreCase(keyword(v).?, "currentcolor")) {
+            out.decoration_color = null;
+        } else if (color(v)) |c| {
+            out.decoration_color = c;
+        },
+        .decoration_thickness => if (keyword(v)) |k| {
+            if (eqlAny(k, &.{ "auto", "from-font" })) out.decoration_thickness = null;
+        } else if (length(v, out.font_size, root_size)) |l| {
+            out.decoration_thickness = l;
+        },
+        .vertical_align => if (verticalAlign(v, out.font_size, root_size)) |x| {
+            out.vertical_align = x;
+        },
         .display => if (keyword(v)) |k| {
-            out.display = if (std.ascii.eqlIgnoreCase(k, "none")) .none else if (std.ascii.eqlIgnoreCase(k, "list-item")) .list_item else if (eqlAny(k, &.{ "inline", "inline-block", "contents", "table-cell", "ruby" })) .@"inline" else .block;
+            out.atomic = eqlAny(k, &.{ "inline-block", "inline-table", "inline-flex", "inline-grid" });
+            out.display = if (std.ascii.eqlIgnoreCase(k, "none")) .none else if (std.ascii.eqlIgnoreCase(k, "list-item")) .list_item else if (out.atomic or eqlAny(k, &.{ "inline", "contents", "table-cell", "ruby" })) .@"inline" else .block;
         },
         .font_family => {
             // Kept as text; the first name is enough to choose a face.

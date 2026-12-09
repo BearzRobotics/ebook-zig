@@ -55,6 +55,14 @@ pub const Run = struct {
     /// The book's own font for this run, as an index into `Blocks.fonts`;
     /// null to use the reader's.
     font: ?u32 = null,
+    /// Underlines and other lines to draw. A link has an underline unless the
+    /// book takes it away.
+    decoration: style.Decorations = .{},
+    /// Superscript, subscript or another shift from the baseline of the block.
+    vertical_align: style.VerticalAlign = .baseline,
+    /// Superscripts around the run less subscripts: 2 for a superscript of a
+    /// superscript.
+    script_level: i8 = 0,
 };
 
 /// A font the book brings, from `@font-face`: `Publication.read` of
@@ -78,6 +86,7 @@ pub const Cell = struct {
     columns: u16,
     /// 0 for all the rows left.
     rows: u16,
+    vertical_align: style.VerticalAlign = .middle,
 };
 
 pub const NoteKind = enum { footnote, endnote };
@@ -257,6 +266,9 @@ const Context = struct {
     margin_right: f32 = 0,
     link: ?Link = null,
     code: bool = false,
+    decoration: style.Decorations = .{},
+    vertical_align: style.VerticalAlign = .baseline,
+    script_level: i8 = 0,
     in_row: bool = false,
     in_cell: bool = false,
     lang: []const u8 = "",
@@ -482,6 +494,9 @@ const Builder = struct {
                 try out.print(b.temp, "font-size:{s};", .{sizes[@intCast(std.math.clamp(n, 1, 7) - 1)]});
             }
         }
+        if (el.attr("valign")) |v| for ([_][]const u8{ "top", "middle", "bottom", "baseline" }) |known| {
+            if (std.ascii.eqlIgnoreCase(v, known)) try out.print(b.temp, "vertical-align:{s};", .{known});
+        };
         // MOBI's meaning for these on a paragraph (MobileRead wiki).
         if (b.mobi and (mem.eql(u8, name, "p") or mem.eql(u8, name, "div"))) {
             if (el.attr("width")) |v| if (plain(v, ".%-")) try out.print(b.temp, "text-indent:{s};", .{v});
@@ -527,6 +542,18 @@ const Builder = struct {
         }
         in.computed = computed;
         if (depth == 0) in.root_size = computed.font_size;
+        if (computed.atomic) in.decoration = .{};
+        in.decoration = in.decoration.with(computed);
+        // On a cell it places the cell's content, not a run within the line.
+        const is_cell = in.in_row and (mem.eql(u8, name, "td") or mem.eql(u8, name, "th"));
+        if (computed.display != .@"inline" or is_cell) {
+            in.vertical_align = .baseline;
+            in.script_level = 0;
+        } else if (computed.vertical_align != .baseline) {
+            in.vertical_align = computed.vertical_align;
+            if (computed.vertical_align == .super) in.script_level +|= 1;
+            if (computed.vertical_align == .sub) in.script_level -|= 1;
+        }
 
         if (el.name.is(content.svg_ns, "svg")) return b.svg(el, in, 0);
         if (el.name.is(mathml_ns, "math")) {
@@ -915,12 +942,17 @@ const Builder = struct {
             .lang = in.lang,
             .link = in.link,
             .noteref = in.noteref,
+            .decoration = in.decoration,
+            .vertical_align = in.vertical_align,
+            .script_level = in.script_level,
         };
         if (b.runs.items.len != 0) {
             const last = b.runs.items[b.runs.items.len - 1];
             if (last.bold == run.bold and last.italic == run.italic and last.code == run.code and last.font_size == run.font_size and
                 last.font_family.ptr == run.font_family.ptr and last.font == run.font and std.meta.eql(last.color, run.color) and sameLink(last.link, run.link) and
-                last.transform == run.transform and last.direction == run.direction and last.lang.ptr == run.lang.ptr and last.noteref == run.noteref) return;
+                last.transform == run.transform and last.direction == run.direction and last.lang.ptr == run.lang.ptr and last.noteref == run.noteref and
+                last.script_level == run.script_level and std.meta.eql(last.vertical_align, run.vertical_align) and
+                std.meta.eql(last.decoration, run.decoration)) return;
         }
         try b.runs.append(b.temp, run);
     }
@@ -960,6 +992,7 @@ const Builder = struct {
             .header = mem.eql(u8, el.name.local, "th"),
             .columns = std.math.clamp(columns, 1, 1000),
             .rows = std.fmt.parseInt(u16, el.attr("rowspan") orelse "1", 10) catch 1,
+            .vertical_align = in.computed.vertical_align,
         });
         return b.cells.items.len - 1;
     }
@@ -988,7 +1021,7 @@ const Builder = struct {
         // `alt` must not move when the text grows.
         block.image.?.alt = try b.a.dupe(u8, block.image.?.alt);
         if (in.link) |l| {
-            block.runs = try b.a.dupe(Run, &.{.{ .start = block.start, .end = block.end, .bold = false, .italic = false, .code = false, .font_size = in.computed.font_size, .font_family = "", .color = null, .lang = in.lang, .link = l, .noteref = in.noteref }});
+            block.runs = try b.a.dupe(Run, &.{.{ .start = block.start, .end = block.end, .bold = false, .italic = false, .code = false, .font_size = in.computed.font_size, .font_family = "", .color = null, .lang = in.lang, .link = l, .noteref = in.noteref, .decoration = in.decoration, .vertical_align = in.vertical_align, .script_level = in.script_level }});
         }
         try b.blocks.append(b.a, block);
         if (interrupted) if (in.shape.interrupted) |i| {

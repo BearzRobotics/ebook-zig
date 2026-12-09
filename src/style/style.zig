@@ -262,7 +262,17 @@ const Rule = struct {
     /// 0 for the default sheet, 1 for the book's.
     origin: u1,
     order: u32,
+    /// The cascade layer, as an index into `Sheets.layers` plus one; 0 for
+    /// none.
+    layer: u16,
 };
+
+/// A cascade layer (CSS Cascade 5 §6.4). `parent` is as `Rule.layer`.
+const Layer = struct { parent: u16, name: []const u8 };
+
+const max_layers = 1024;
+/// Style rules nested in style rules deeper than this are not read.
+const max_rule_nesting = 8;
 
 pub const Slant = enum { normal, italic, oblique };
 
@@ -406,6 +416,12 @@ pub const Sheets = struct {
     other: std.ArrayList(u32) = .empty,
     steps: u64 = max_match_steps,
     custom_values: usize = max_custom_values,
+    /// In the order each was first named.
+    layers: std.ArrayList(Layer) = .empty,
+    /// Where each layer comes, by `Rule.layer`; made when first needed.
+    ranks: []const u16 = &.{},
+    /// The layer the next sheet added goes into, for `@import ... layer()`.
+    outer: u16 = 0,
 
     pub fn init(a: mem.Allocator, limits: Limits) error{OutOfMemory}!Sheets {
         var s: Sheets = .{ .a = a, .limits = limits };
@@ -431,7 +447,74 @@ pub const Sheets = struct {
         // `@namespace` holds for the sheet it is in.
         var namespaces: selector.Namespaces = .{};
         for (sheet.value) |rule| try s.addNamespace(&namespaces, rule);
-        try s.addRules(sheet.value, origin, &namespaces);
+        try s.addRules(sheet.value, .{ .origin = origin, .namespaces = &namespaces, .layer = if (origin == 0) 0 else s.outer });
+    }
+
+    /// The layer `name` (as `a.b`) within `parent`, made if new. An empty name
+    /// is a new layer of its own.
+    fn layerNamed(s: *Sheets, parent: u16, name: []const css.Value) error{OutOfMemory}!?u16 {
+        var at = parent;
+        var parts: usize = 0;
+        var dot = true;
+        for (name) |v| {
+            if (isSpace(v)) continue;
+            if (delim(v, ".")) {
+                if (dot) return null;
+                dot = true;
+                continue;
+            }
+            const part = keyword(v) orelse return null;
+            if (!dot or part.len > max_family) return null;
+            dot = false;
+            parts += 1;
+            if (parts > max_rule_nesting) return null;
+            at = for (s.layers.items, 1..) |l, i| {
+                if (l.parent == at and mem.eql(u8, l.name, part)) break @intCast(i);
+            } else try s.newLayer(at, part) orelse return null;
+        }
+        if (parts == 0) return s.newLayer(parent, "");
+        return if (dot) null else at;
+    }
+
+    fn newLayer(s: *Sheets, parent: u16, name: []const u8) error{OutOfMemory}!?u16 {
+        if (s.layers.items.len >= max_layers) return null;
+        // An anonymous one has a name no sheet can write.
+        try s.layers.append(s.a, .{ .parent = parent, .name = try s.a.dupe(u8, name) });
+        s.ranks = &.{};
+        return @intCast(s.layers.items.len);
+    }
+
+    /// The layer `@import`'s `layer` or `layer(name)` puts a sheet in.
+    pub fn importLayer(s: *Sheets, parent: u16, name: []const css.Value) error{OutOfMemory}!u16 {
+        return try s.layerNamed(parent, name) orelse parent;
+    }
+
+    /// `@layer a, b.c;`.
+    pub fn declareLayers(s: *Sheets, parent: u16, prelude: []const css.Value) error{OutOfMemory}!void {
+        var start: usize = 0;
+        for (0..prelude.len + 1) |i| {
+            if (i < prelude.len and !(prelude[i] == .token and prelude[i].token.type == .comma)) continue;
+            if (trim(prelude[start..i]).len != 0) _ = try s.layerNamed(parent, prelude[start..i]);
+            start = i + 1;
+        }
+    }
+
+    /// Later layers beat earlier ones, a layer's own rules beat those of the
+    /// layers inside it, and rules in no layer beat them all.
+    fn rankLayers(s: *Sheets) error{OutOfMemory}!void {
+        const ranks = try s.a.alloc(u16, s.layers.items.len + 1);
+        var next: u16 = 0;
+        s.rankInside(0, ranks, &next);
+        s.ranks = ranks;
+    }
+
+    fn rankInside(s: *Sheets, layer: u16, ranks: []u16, next: *u16) void {
+        // A layer is always made after the one around it.
+        for (s.layers.items[layer..], layer + 1..) |l, i| {
+            if (l.parent == layer) s.rankInside(@intCast(i), ranks, next);
+        }
+        ranks[layer] = next.*;
+        next.* += 1;
     }
 
     /// `@namespace prefix? url`.
@@ -502,32 +585,129 @@ pub const Sheets = struct {
         if (face.family.len != 0 and face.sources.len != 0) try s.faces.append(s.a, face);
     }
 
-    fn addRules(s: *Sheets, rules: []const css.Rule, origin: u1, namespaces: *const selector.Namespaces) error{OutOfMemory}!void {
-        for (rules) |rule| {
-            if (rule.kind == .at) {
-                if (std.ascii.eqlIgnoreCase(rule.name, "font-face")) try s.addFace(rule.declarations);
-                if (std.ascii.eqlIgnoreCase(rule.name, "media") and media.matches(rule.prelude, s.viewport)) try s.addRules(rule.rules, origin, namespaces);
-                continue;
-            }
-            if (rule.kind != .qualified or rule.declarations.len == 0) continue;
-            var custom: std.ArrayList(CustomDeclaration) = .empty;
-            var selectors: std.ArrayList(selector.Selector) = .empty;
-            try selector.parse(s.a, &selectors, rule.prelude, namespaces);
-            if (selectors.items.len == 0) continue;
-            var declarations: std.ArrayList(Declaration) = .empty;
-            for (rule.declarations) |d| {
-                if (isCustom(d.name)) {
-                    try custom.append(s.a, .{ .name = d.name, .value = trim(d.value), .important = d.important });
-                } else try expand(s.a, &declarations, d);
-            }
-            if (declarations.items.len == 0 and custom.items.len == 0) continue;
-            for (selectors.items) |sel| {
-                if (s.rules.items.len >= max_rules) return;
-                const n: u32 = @intCast(s.rules.items.len);
-                try s.rules.append(s.a, .{ .selector = sel, .declarations = declarations.items, .custom = custom.items, .origin = origin, .order = n });
-                try s.file(sel, n);
+    /// Where in a sheet rules are being read.
+    const Place = struct {
+        origin: u1,
+        namespaces: *const selector.Namespaces,
+        layer: u16,
+        /// The selectors of the style rule around, for nested rules.
+        parent: ?[]const selector.Selector = null,
+        depth: u32 = 0,
+    };
+
+    fn addRules(s: *Sheets, rules: []const css.Rule, place: Place) error{OutOfMemory}!void {
+        if (place.depth > max_rule_nesting) return;
+        for (rules) |rule| switch (rule.kind) {
+            .at => try s.addAtRule(rule, place),
+            .qualified => {
+                var selectors: std.ArrayList(selector.Selector) = .empty;
+                try selector.parse(s.a, &selectors, rule.prelude, place.namespaces, place.parent);
+                if (selectors.items.len == 0) continue;
+                try s.addStyle(selectors.items, rule.declarations, place);
+                var inside = place;
+                inside.parent = selectors.items;
+                inside.depth += 1;
+                try s.addRules(rule.rules, inside);
+            },
+            // Declarations after a nested rule, or directly in a nested
+            // `@media`: they belong to the style rule around.
+            .nested_declarations => if (place.parent) |selectors| try s.addStyle(selectors, rule.declarations, place),
+        };
+    }
+
+    fn addAtRule(s: *Sheets, rule: css.Rule, place: Place) error{OutOfMemory}!void {
+        var inside = place;
+        inside.depth += 1;
+        if (std.ascii.eqlIgnoreCase(rule.name, "font-face")) return s.addFace(rule.declarations);
+        if (std.ascii.eqlIgnoreCase(rule.name, "media")) {
+            if (!media.matches(rule.prelude, s.viewport)) return;
+        } else if (std.ascii.eqlIgnoreCase(rule.name, "supports")) {
+            if (!try s.supported(rule.prelude, place.namespaces)) return;
+        } else if (std.ascii.eqlIgnoreCase(rule.name, "layer")) {
+            if (!rule.block) return s.declareLayers(place.layer, rule.prelude);
+            inside.layer = try s.layerNamed(place.layer, rule.prelude) orelse return;
+        } else return;
+        if (place.parent) |selectors| try s.addStyle(selectors, rule.declarations, inside);
+        try s.addRules(rule.rules, inside);
+    }
+
+    fn addStyle(s: *Sheets, selectors: []const selector.Selector, written: []const css.Declaration, place: Place) error{OutOfMemory}!void {
+        var custom: std.ArrayList(CustomDeclaration) = .empty;
+        var declarations: std.ArrayList(Declaration) = .empty;
+        for (written) |d| {
+            if (isCustom(d.name)) {
+                try custom.append(s.a, .{ .name = d.name, .value = trim(d.value), .important = d.important });
+            } else try expand(s.a, &declarations, d);
+        }
+        if (declarations.items.len == 0 and custom.items.len == 0) return;
+        for (selectors) |sel| {
+            if (s.rules.items.len >= max_rules) return;
+            const n: u32 = @intCast(s.rules.items.len);
+            try s.rules.append(s.a, .{ .selector = sel, .declarations = declarations.items, .custom = custom.items, .origin = place.origin, .order = n, .layer = place.layer });
+            try s.file(sel, n);
+        }
+    }
+
+    /// The condition of `@supports` (CSS Conditional 3 and 4). A declaration is
+    /// supported if its property is one that is read; of values only those of
+    /// `display` that ask for a layout no one here does are refused.
+    fn supported(s: *Sheets, prelude: []const css.Value, namespaces: *const selector.Namespaces) error{OutOfMemory}!bool {
+        return try s.condition(trim(prelude), namespaces, 0) orelse false;
+    }
+
+    /// Null for a condition that cannot be read, which makes the whole false.
+    fn condition(s: *Sheets, list: []const css.Value, namespaces: *const selector.Namespaces, depth: u32) error{OutOfMemory}!?bool {
+        if (depth > max_rule_nesting) return null;
+        var parts: std.ArrayList(css.Value) = .empty;
+        for (list) |v| if (!isSpace(v)) try parts.append(s.a, v);
+        const items = parts.items;
+        if (items.len == 0) return null;
+        const negate = keyword(items[0]) != null and std.ascii.eqlIgnoreCase(keyword(items[0]).?, "not");
+        if (negate) {
+            if (items.len != 2) return null;
+            return !(try s.term(items[1], namespaces, depth) orelse return null);
+        }
+        var out = try s.term(items[0], namespaces, depth) orelse return null;
+        if (items.len % 2 == 0) return null;
+        var i: usize = 1;
+        const joined = if (items.len > 1) keyword(items[1]) orelse return null else "and";
+        const all = std.ascii.eqlIgnoreCase(joined, "and");
+        if (!all and !std.ascii.eqlIgnoreCase(joined, "or")) return null;
+        while (i < items.len) : (i += 2) {
+            if (keyword(items[i]) == null or !std.ascii.eqlIgnoreCase(keyword(items[i]).?, joined)) return null;
+            const next = try s.term(items[i + 1], namespaces, depth) orelse return null;
+            out = if (all) out and next else out or next;
+        }
+        return out;
+    }
+
+    fn term(s: *Sheets, v: css.Value, namespaces: *const selector.Namespaces, depth: u32) error{OutOfMemory}!?bool {
+        if (v != .group) return null;
+        const g = v.group;
+        if (g.open == .function) {
+            if (!std.ascii.eqlIgnoreCase(g.name, "selector")) return false;
+            var found: std.ArrayList(selector.Selector) = .empty;
+            try selector.parse(s.a, &found, g.values, namespaces, null);
+            return found.items.len == 1;
+        }
+        if (g.open != .open_paren) return null;
+        const inner = trim(g.values);
+        if (inner.len == 0) return null;
+        const name = keyword(inner[0]) orelse return s.condition(inner, namespaces, depth + 1);
+        if (std.ascii.eqlIgnoreCase(name, "not")) return s.condition(inner, namespaces, depth + 1);
+        var i: usize = 1;
+        while (i < inner.len and isSpace(inner[i])) i += 1;
+        if (i == inner.len or inner[i] != .token or inner[i].token.type != .colon) return false;
+        const value = trim(inner[i + 1 ..]);
+        if (isCustom(name)) return true;
+        if (std.ascii.eqlIgnoreCase(name, "display") and value.len == 1) {
+            if (keyword(value[0])) |k| {
+                if (eqlAny(k, &.{ "flex", "grid", "inline-flex", "inline-grid", "flow-root", "table-caption" })) return false;
             }
         }
+        var declarations: std.ArrayList(Declaration) = .empty;
+        try expand(s.a, &declarations, .{ .name = name, .value = value, .important = false });
+        return declarations.items.len != 0;
     }
 
     /// Indexed by the rarest thing the last compound asks for.
@@ -595,6 +775,7 @@ pub const Sheets = struct {
         defer if (hinted) |*parsed| parsed.deinit();
         s.element += 1;
 
+        if (s.ranks.len == 0) try s.rankLayers();
         const el = node.element;
         if (el.attr("id")) |id| try s.apply(temp, s.by_id.get(id), node, &cascade);
         if (el.attr("class")) |classes| {
@@ -760,10 +941,10 @@ pub const Sheets = struct {
             if (!selector.matches(rule.selector, node, steps)) continue;
             steps.* -|= rule.declarations.len + rule.custom.len;
             for (rule.declarations) |d| {
-                take(&cascade.winners[@backingInt(d.property)], weight(d.important, rule.origin, rule.selector.specificity, rule.order), d);
+                take(&cascade.winners[@backingInt(d.property)], weight(d.important, rule.origin, s.ranks[rule.layer], rule.selector.specificity, rule.order), d);
             }
             for (rule.custom) |d| {
-                try takeCustom(temp, cascade, weight(d.important, rule.origin, rule.selector.specificity, rule.order), d);
+                try takeCustom(temp, cascade, weight(d.important, rule.origin, s.ranks[rule.layer], rule.selector.specificity, rule.order), d);
             }
         }
     }
@@ -783,7 +964,7 @@ pub const Sheets = struct {
             if (item != .declaration) continue;
             const d = item.declaration;
             const order: u32 = @intCast(@min(i, std.math.maxInt(u32)));
-            const w = if (level == 1) weight(false, 1, 0, 0) else weight(d.important, 2, 0, order);
+            const w = if (level == 1) weight(false, 1, 0, 0, 0) else weight(d.important, 2, 0, 0, order);
             if (isCustom(d.name)) {
                 try takeCustom(scratch, cascade, w, .{ .name = d.name, .value = trim(d.value), .important = d.important });
                 continue;
@@ -797,8 +978,10 @@ pub const Sheets = struct {
 
     /// `level` is 0 for the default sheet, 1 for the book's, 2 for a `style`
     /// attribute.
-    fn weight(important: bool, level: u2, specificity: u32, order: u32) u128 {
-        return @as(u128, @intFromBool(important)) << 100 | @as(u128, level) << 90 | @as(u128, specificity) << 40 | @as(u128, order) + 1;
+    fn weight(important: bool, level: u2, rank: u16, specificity: u32, order: u32) u128 {
+        // Among important declarations the order of layers is reversed.
+        const layer: u16 = if (important) std.math.maxInt(u16) - rank else rank;
+        return @as(u128, @intFromBool(important)) << 100 | @as(u128, level) << 90 | @as(u128, layer) << 70 | @as(u128, specificity) << 40 | @as(u128, order) + 1;
     }
 
     fn take(winner: *Winner, w: u128, d: Declaration) void {

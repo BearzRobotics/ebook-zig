@@ -2,8 +2,9 @@
 //! CSS selectors (Selectors Level 4) with the namespaces of CSS Namespaces 3:
 //! type, universal, class, id and attribute selectors; the four combinators;
 //! `:is()`, `:where()`, `:not()`; `:root`, `:empty`, `:link`, `:any-link`,
-//! `:lang()`, `:dir()`; and the child and type counting pseudo-classes with
-//! `:nth-child(An+B of S)`.
+//! `:lang()`, `:dir()`; the child and type counting pseudo-classes with
+//! `:nth-child(An+B of S)`; and `&` and relative selectors in nested rules
+//! (CSS Nesting 1).
 //!
 //! A selector using anything else is not kept, so it matches nothing. That is
 //! the right answer for `:visited`, `:hover` and the other states of a page in
@@ -118,12 +119,36 @@ pub const Namespaces = struct {
 };
 
 /// Appends the selectors of a rule's prelude. Names borrow from the parse.
-pub fn parse(a: mem.Allocator, list: *std.ArrayList(Selector), prelude: []const css.Value, namespaces: *const Namespaces) mem.Allocator.Error!void {
-    var p: Parser = .{ .a = a, .namespaces = namespaces };
+/// `parent` holds the selectors of the rule this one is nested in.
+pub fn parse(a: mem.Allocator, list: *std.ArrayList(Selector), prelude: []const css.Value, namespaces: *const Namespaces, parent: ?[]const Selector) mem.Allocator.Error!void {
+    var p: Parser = .{ .a = a, .namespaces = namespaces, .parent = parent };
     var items: Items = .{ .values = prelude };
     while (items.next()) |item| {
-        if (try p.complex(item)) |s| try list.append(a, s);
+        const whole = if (parent != null) try relative(a, item) else item;
+        if (try p.complex(whole)) |s| try list.append(a, s);
     }
+}
+
+/// A nested selector without `&` is read as if it began with one.
+fn relative(a: mem.Allocator, item: []const css.Value) mem.Allocator.Error![]const css.Value {
+    var first: usize = 0;
+    while (first < item.len and space(item[first])) first += 1;
+    if (first == item.len) return item;
+    const combinator = delim(item[first], '>') or delim(item[first], '+') or delim(item[first], '~');
+    if (!combinator and mentionsParent(item, 0)) return item;
+    const out = try a.alloc(css.Value, item.len - first + 2);
+    out[0] = .{ .token = .{ .type = .delim, .start = 0, .end = 0, .value = "&" } };
+    out[1] = .{ .token = .{ .type = .whitespace, .start = 0, .end = 0 } };
+    @memcpy(out[2..], item[first..]);
+    return out;
+}
+
+fn mentionsParent(list: []const css.Value, depth: u32) bool {
+    for (list) |v| {
+        if (delim(v, '&')) return true;
+        if (v == .group and depth < max_nesting and mentionsParent(v.group.values, depth + 1)) return true;
+    }
+    return false;
 }
 
 /// The parts of a comma separated list.
@@ -179,6 +204,7 @@ fn highest(list: []const Selector) u32 {
 const Parser = struct {
     a: mem.Allocator,
     namespaces: *const Namespaces,
+    parent: ?[]const Selector,
     depth: u32 = 0,
 
     const Error = mem.Allocator.Error;
@@ -248,7 +274,14 @@ const Parser = struct {
                             weight[0] += 1;
                             i += 1;
                         },
-                        .delim => {
+                        .delim => if (delim(v, '&')) {
+                            // Outside a style rule it is the root.
+                            if (p.parent) |list| {
+                                try tests.append(p.a, .{ .any = list });
+                                addPacked(&weight, highest(list));
+                            } else try tests.append(p.a, .root);
+                            i += 1;
+                        } else {
                             if (!delim(v, '.') or i + 1 >= values.len) return null;
                             try tests.append(p.a, .{ .class = ident(values[i + 1]) orelse return null });
                             weight[1] += 1;

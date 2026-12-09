@@ -460,9 +460,16 @@ const Builder = struct {
         try b.addSheet(try b.temp.dupe(u8, bytes), target.resource, depth);
     }
 
-    /// The media query list of an `@import`: what follows the URL and any
-    /// `layer` or `supports()`, neither of which is looked into.
-    fn importMedia(prelude: []const css.Value) []const css.Value {
+    const Import = struct {
+        /// The media query list.
+        media: []const css.Value = &.{},
+        /// The name in `layer(name)`, empty for a bare `layer`.
+        layer: ?[]const css.Value = null,
+    };
+
+    /// What follows the URL of an `@import`. `supports()` is not looked into.
+    fn importParts(prelude: []const css.Value) Import {
+        var out: Import = .{};
         var url = false;
         for (prelude, 0..) |v, i| {
             if (v == .token and v.token.type == .whitespace) continue;
@@ -471,10 +478,15 @@ const Builder = struct {
                 continue;
             }
             const word = if (v == .token) (if (v.token.type == .ident) v.token.value else "") else v.group.name;
-            if (std.ascii.eqlIgnoreCase(word, "layer") or std.ascii.eqlIgnoreCase(word, "supports")) continue;
-            return prelude[i..];
+            if (std.ascii.eqlIgnoreCase(word, "layer")) {
+                out.layer = if (v == .group) v.group.values else &.{};
+                continue;
+            }
+            if (std.ascii.eqlIgnoreCase(word, "supports")) continue;
+            out.media = prelude[i..];
+            break;
         }
-        return &.{};
+        return out;
     }
 
     /// Imports first, then the sheet itself.
@@ -482,15 +494,22 @@ const Builder = struct {
         if (b.sheet_count >= max_sheets or bytes.len > max_sheet_bytes - b.sheet_bytes) return;
         b.sheet_count += 1;
         b.sheet_bytes += bytes.len;
+        const layer = b.sheets.outer;
         if (depth < 8 and std.ascii.findIgnoreCase(bytes, "@import") != null) {
             if (css.parse(.stylesheet, b.gpa, bytes, "", b.sheets.limits, null)) |parsed| {
                 var sheet = parsed;
                 defer sheet.deinit();
                 for (sheet.value) |at| {
-                    if (at.kind != .at or !std.ascii.eqlIgnoreCase(at.name, "import")) continue;
-                    if (!style.media.matches(importMedia(at.prelude), b.p.viewport)) continue;
+                    if (at.kind != .at) continue;
+                    // Layers named before an import keep their place.
+                    if (!at.block and std.ascii.eqlIgnoreCase(at.name, "layer")) try b.sheets.declareLayers(layer, at.prelude);
+                    if (!std.ascii.eqlIgnoreCase(at.name, "import")) continue;
+                    const import = importParts(at.prelude);
+                    if (!style.media.matches(import.media, b.p.viewport)) continue;
                     var urls: css_references.List = .empty;
                     try css_references.fromRules(b.temp, &urls, &.{at});
+                    b.sheets.outer = if (import.layer) |name| try b.sheets.importLayer(layer, name) else layer;
+                    defer b.sheets.outer = layer;
                     for (urls.items) |url| try b.load(resource, url.text, depth + 1);
                 }
             } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;

@@ -176,9 +176,17 @@ const queries = [_][]const u8{
     "(orientation:portrait) or (height:0)", "screen and",
 };
 
+/// Rules that hold rules.
+const wrappers = [_][]const u8{
+    "@layer a",                                      "@layer a.b",            "@layer", "@layer a, b; @layer b", "@supports (color: red)",
+    "@supports not ((display:grid) or selector(p))", "@supports ((",          "p",      "div, .c",               "& > p",
+    "> a, + em",                                     "@namespace x 'y'; x|p",
+};
+
 fn stylesheet(gpa: mem.Allocator, s: Source, out: *std.ArrayList(u8)) !void {
     for (0..s.below(12)) |_| {
         if (s.below(8) == 0) try out.print(gpa, "@media {s}{{", .{s.one(&queries)});
+        if (s.below(6) == 0) try out.print(gpa, "{s}{{", .{s.one(&wrappers)});
         if (s.below(16) == 0) try out.print(gpa, "@import 's.css' {s};", .{s.one(&queries)});
         try out.print(gpa, "{s} {{", .{s.one(&selectors)});
         for (0..s.below(4)) |_| try out.print(gpa, "{s};", .{s.one(&declarations)});

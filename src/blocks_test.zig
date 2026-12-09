@@ -435,6 +435,66 @@ test "list styles" {
     try testing.expectEqualStrings("i.", blocks.style.marker(&buffer, fourth.style.typography.list_style_type, "", fourth.ordinal));
 }
 
+/// The font weight of the paragraph's one run, under `sheet`.
+fn weightUnder(sheet: []const u8) !u16 {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<div class='d'><p id='i' class='c'>a</p></div>", sheet);
+    defer b.deinit();
+    return b.blocks[0].style.font_weight;
+}
+
+test "cascade layers" {
+    const cases = [_]struct { []const u8, u16 }{
+        // No layer beats any layer, whatever the specificity.
+        .{ "p { font-weight: 100 } @layer a { #i { font-weight: 200 } }", 100 },
+        // The later layer wins, and the order is set by first naming.
+        .{ "@layer a { p { font-weight: 100 } } @layer b { p { font-weight: 200 } }", 200 },
+        .{ "@layer b, a; @layer a { p { font-weight: 100 } } @layer b { #i { font-weight: 200 } }", 100 },
+        // A layer's own rules beat those of layers inside it.
+        .{ "@layer a { p { font-weight: 100 } @layer in { #i { font-weight: 200 } } }", 100 },
+        .{ "@layer a.in { p { font-weight: 200 } } @layer a { p { font-weight: 100 } }", 100 },
+        // Important declarations turn the order round.
+        .{ "@layer a { p { font-weight: 100 !important } } @layer b { p { font-weight: 200 !important } }", 100 },
+        .{ "@layer a { p { font-weight: 100 !important } } p { font-weight: 200 !important }", 100 },
+        .{ "@layer { p { font-weight: 100 } } @layer { p { font-weight: 200 } }", 200 },
+        .{ "@import 't.css' layer(x); p { font-weight: 300 }", 300 },
+    };
+    for (cases) |case| {
+        testing.expectEqual(case[1], try weightUnder(case[0])) catch |err| {
+            std.debug.print("sheet: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+}
+
+test "nested rules and @supports" {
+    const cases = [_]struct { []const u8, u16 }{
+        .{ ".d { p { font-weight: 100 } }", 100 },
+        .{ ".d { > p { font-weight: 100 } }", 100 },
+        .{ "p { &.c { font-weight: 100 } }", 100 },
+        .{ ".c { .d & { font-weight: 100 } }", 100 },
+        .{ ".d { & { p { font-weight: 100 } } }", 100 },
+        .{ ".d { & p { font-weight: 100 } }", 100 },
+        .{ "p { color: red; & em { color: blue } font-weight: 100 }", 100 },
+        .{ "p { @media screen { font-weight: 100 } }", 100 },
+        .{ "p { @media print { font-weight: 100 } }", 400 },
+        // `&` carries the specificity of the most specific parent.
+        .{ "#i, .zz { & { font-weight: 100 } } p.c { font-weight: 200 }", 100 },
+        .{ "@supports (font-weight: bold) { p { font-weight: 100 } }", 100 },
+        .{ "@supports (display: grid) { p { font-weight: 100 } }", 400 },
+        .{ "@supports not (display: flex) { p { font-weight: 100 } }", 100 },
+        .{ "@supports (nonsense: 1) or selector(p > a) { p { font-weight: 100 } }", 100 },
+        .{ "@supports selector(p:has(a)) { p { font-weight: 100 } }", 400 },
+        .{ "@supports (color: red) and (nonsense: 1) { p { font-weight: 100 } }", 400 },
+        .{ "@supports (color: red) or (color: red) and (color: red) { p { font-weight: 100 } }", 400 },
+    };
+    for (cases) |case| {
+        testing.expectEqual(case[1], try weightUnder(case[0])) catch |err| {
+            std.debug.print("sheet: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+}
+
 fn buildOnce(gpa: std.mem.Allocator, p: *Publication) !void {
     var b = try p.blocks(gpa, 0, null);
     b.deinit();

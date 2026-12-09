@@ -362,7 +362,28 @@ pub const Sheets = struct {
             else => return,
         };
         s.parsed_bytes += sheet.used;
-        try s.addRules(sheet.value, origin);
+        // `@namespace` holds for the sheet it is in.
+        var namespaces: selector.Namespaces = .{};
+        for (sheet.value) |rule| try s.addNamespace(&namespaces, rule);
+        try s.addRules(sheet.value, origin, &namespaces);
+    }
+
+    /// `@namespace prefix? url`.
+    fn addNamespace(s: *Sheets, namespaces: *selector.Namespaces, rule: css.Rule) error{OutOfMemory}!void {
+        if (rule.kind != .at or !std.ascii.eqlIgnoreCase(rule.name, "namespace")) return;
+        var prefix: ?[]const u8 = null;
+        var uri: ?[]const u8 = null;
+        for (rule.prelude) |v| {
+            if (isSpace(v)) continue;
+            if (uri != null) return;
+            if (v == .token and v.token.type == .ident and prefix == null) {
+                prefix = v.token.value;
+            } else if (v == .token and v.token.type == .string) {
+                uri = v.token.value;
+            } else uri = sourceUrl(v) orelse return;
+        }
+        const found = uri orelse return;
+        if (prefix) |name| try namespaces.prefixes.put(s.a, name, found) else namespaces.default = found;
     }
 
     /// A rule without both a family and a source it can use is ignored. Of a
@@ -415,17 +436,17 @@ pub const Sheets = struct {
         if (face.family.len != 0 and face.sources.len != 0) try s.faces.append(s.a, face);
     }
 
-    fn addRules(s: *Sheets, rules: []const css.Rule, origin: u1) error{OutOfMemory}!void {
+    fn addRules(s: *Sheets, rules: []const css.Rule, origin: u1, namespaces: *const selector.Namespaces) error{OutOfMemory}!void {
         for (rules) |rule| {
             if (rule.kind == .at) {
                 if (std.ascii.eqlIgnoreCase(rule.name, "font-face")) try s.addFace(rule.declarations);
-                if (std.ascii.eqlIgnoreCase(rule.name, "media") and media.matches(rule.prelude, s.viewport)) try s.addRules(rule.rules, origin);
+                if (std.ascii.eqlIgnoreCase(rule.name, "media") and media.matches(rule.prelude, s.viewport)) try s.addRules(rule.rules, origin, namespaces);
                 continue;
             }
             if (rule.kind != .qualified or rule.declarations.len == 0) continue;
             var custom: std.ArrayList(CustomDeclaration) = .empty;
             var selectors: std.ArrayList(selector.Selector) = .empty;
-            try selector.parse(s.a, &selectors, rule.prelude);
+            try selector.parse(s.a, &selectors, rule.prelude, namespaces);
             if (selectors.items.len == 0) continue;
             var declarations: std.ArrayList(Declaration) = .empty;
             for (rule.declarations) |d| {

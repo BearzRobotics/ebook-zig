@@ -44,10 +44,9 @@ Publication.blocks(gpa, resource, diag) -> Blocks
 ### Styling
 Selectors, cascade and inheritance for a subset; no layout.
 
-- Selectors: type, universal, class, id and attribute (all the operators),
-  descendant, child and sibling combinators, `:link`, `:any-link`, `:root`,
-  `:first-child`, `:first-of-type` and `:not()`. A selector using anything else
-  matches nothing.
+- Selectors: Selectors Level 4 with namespaces, except `:has()`,
+  pseudo-elements and the states of a page in use (`docs/standards.md`). A
+  selector using anything else matches nothing.
 - Cascade: a built-in default sheet, then the document's sheets in order
   (linked, imported, `style` elements), then `style` attributes; specificity
   and `!important`. `@media` conditions on size hold only when the caller

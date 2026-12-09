@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
-//! The part of CSS selectors (Selectors Level 4) that book style sheets mostly
-//! use: type, universal, class, id and attribute selectors; `:link`,
-//! `:any-link`, `:root`, `:first-child`, `:first-of-type` and `:not()` of
-//! compound selectors; and the four combinators. A selector using anything else
-//! is not kept, so it matches nothing. That is the right answer for `:visited`,
-//! `:hover` and the like.
+//! CSS selectors (Selectors Level 4) with the namespaces of CSS Namespaces 3:
+//! type, universal, class, id and attribute selectors; the four combinators;
+//! `:is()`, `:where()`, `:not()`; `:root`, `:empty`, `:link`, `:any-link`,
+//! `:lang()`, `:dir()`; and the child and type counting pseudo-classes with
+//! `:nth-child(An+B of S)`.
+//!
+//! A selector using anything else is not kept, so it matches nothing. That is
+//! the right answer for `:visited`, `:hover` and the other states of a page in
+//! use. `:has()` is not supported.
 
 const std = @import("std");
 const mem = std.mem;
@@ -14,24 +17,57 @@ const xmldoc = @import("../xmldoc.zig");
 
 /// More compounds than this and the selector is not kept.
 const max_compounds = 16;
+/// Selector lists inside selector lists inside selector lists.
+const max_nesting = 4;
 
 pub const Test = union(enum) {
     type: []const u8,
+    /// The element's namespace; "" for none.
+    namespace: []const u8,
     id: []const u8,
     class: []const u8,
     /// `[name]`, or with a value and one of `Operator`.
-    attribute: struct { name: []const u8, value: ?[]const u8, operator: Operator },
-    first_child,
-    first_of_type,
+    attribute: Attribute,
+    root,
+    empty,
     /// `:link` and `:any-link`: no link has been visited.
     link,
-    root,
-    /// `:not()`: none of these compounds, which hold no `:not()`.
-    not: []const []const Test,
+    /// `:first-child`, `:nth-last-of-type()` and the rest.
+    nth: Nth,
+    /// `:only-child` and `:only-of-type`; true for the latter.
+    only: bool,
+    /// `:lang()`: any of these language ranges.
+    lang: []const []const u8,
+    /// `:dir()`: true for `rtl`.
+    dir: bool,
+    /// `:is()` and `:where()`.
+    any: []const Selector,
+    /// `:not()`.
+    none: []const Selector,
+};
+
+pub const Attribute = struct {
+    name: []const u8,
+    /// The attribute's namespace, "" for none; null for any.
+    namespace: ?[]const u8,
+    value: ?[]const u8,
+    operator: Operator,
+    /// The `i` flag: ASCII letters match without regard to case.
+    insensitive: bool,
 };
 
 /// `=`, `~=`, `|=`, `^=`, `$=` and `*=`.
 pub const Operator = enum { equals, word, dash, prefix, suffix, substring };
+
+/// Every `a`th element from the `b`th: positions `b`, `b + a`, `b + 2a`...
+pub const Nth = struct {
+    a: i32 = 0,
+    b: i32,
+    from_end: bool = false,
+    of_type: bool = false,
+    /// Only siblings that match one of these are counted; empty for all.
+    of: []const Selector = &.{},
+};
 
 pub const Combinator = enum { descendant, child, next_sibling, later_sibling };
 
@@ -44,7 +80,7 @@ pub const Compound = struct {
 pub const Selector = struct {
     /// Left to right.
     compounds: []const Compound,
-    /// Ids, then classes and attributes, then types (§17).
+    /// Ids, then classes and attributes, then types (§17), a byte each.
     specificity: u32,
 
     pub fn last(s: Selector) []const Test {
@@ -56,167 +92,390 @@ pub const Selector = struct {
 pub const Node = struct {
     element: *const xmldoc.Element,
     parent: ?*const Node,
-    /// The sibling elements before it, in order.
-    before: []const *const xmldoc.Element,
+    /// The element children of the parent, this one among them at `index`;
+    /// empty for the root.
+    siblings: []const *const xmldoc.Element = &.{},
+    index: usize = 0,
+
+    fn before(n: *const Node) []const *const xmldoc.Element {
+        return n.siblings[0..n.index];
+    }
+
+    fn after(n: *const Node) []const *const xmldoc.Element {
+        return if (n.siblings.len == 0) &.{} else n.siblings[n.index + 1 ..];
+    }
+
+    fn sibling(n: *const Node, index: usize) Node {
+        return .{ .element = n.siblings[index], .parent = n.parent, .siblings = n.siblings, .index = index };
+    }
+};
+
+/// What a sheet's `@namespace` rules declare.
+pub const Namespaces = struct {
+    prefixes: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// For type selectors written without a prefix.
+    default: ?[]const u8 = null,
 };
 
 /// Appends the selectors of a rule's prelude. Names borrow from the parse.
-pub fn parse(a: mem.Allocator, list: *std.ArrayList(Selector), prelude: []const css.Value) mem.Allocator.Error!void {
-    var start: usize = 0;
-    for (prelude, 0..) |v, i| {
-        if (v == .token and v.token.type == .comma) {
-            if (try complex(a, prelude[start..i], false)) |s| try list.append(a, s);
-            start = i + 1;
-        }
+pub fn parse(a: mem.Allocator, list: *std.ArrayList(Selector), prelude: []const css.Value, namespaces: *const Namespaces) mem.Allocator.Error!void {
+    var p: Parser = .{ .a = a, .namespaces = namespaces };
+    var items: Items = .{ .values = prelude };
+    while (items.next()) |item| {
+        if (try p.complex(item)) |s| try list.append(a, s);
     }
-    if (try complex(a, prelude[start..], false)) |s| try list.append(a, s);
 }
 
-fn pseudoClass(name: []const u8) ?Test {
-    if (std.ascii.eqlIgnoreCase(name, "first-child")) return .first_child;
-    if (std.ascii.eqlIgnoreCase(name, "first-of-type")) return .first_of_type;
-    if (std.ascii.eqlIgnoreCase(name, "link") or std.ascii.eqlIgnoreCase(name, "any-link")) return .link;
-    if (std.ascii.eqlIgnoreCase(name, "root")) return .root;
-    return null;
-}
+/// The parts of a comma separated list.
+const Items = struct {
+    values: []const css.Value,
+    at: usize = 0,
+    done: bool = false,
 
-const Negation = struct { compounds: []const []const Test, specificity: u32 };
-
-/// The argument of `:not()`: a list of compound selectors. It counts as the
-/// most specific of them.
-fn negation(a: mem.Allocator, values: []const css.Value) mem.Allocator.Error!?Negation {
-    var compounds: std.ArrayList([]const Test) = .empty;
-    var specificity: u32 = 0;
-    var start: usize = 0;
-    var i: usize = 0;
-    while (i <= values.len) : (i += 1) {
-        if (i < values.len and !(values[i] == .token and values[i].token.type == .comma)) continue;
-        const one = try complex(a, values[start..i], true) orelse return null;
-        start = i + 1;
-        if (one.compounds.len != 1) return null;
-        try compounds.append(a, one.compounds[0].tests);
-        specificity = @max(specificity, one.specificity);
-    }
-    return .{ .compounds = compounds.items, .specificity = specificity };
-}
-
-/// `negated` is set inside `:not()`, where another is not read.
-fn complex(a: mem.Allocator, values: []const css.Value, negated: bool) mem.Allocator.Error!?Selector {
-    var compounds: std.ArrayList(Compound) = .empty;
-    var tests: std.ArrayList(Test) = .empty;
-    var counts: [3]u32 = @splat(0);
-    // What the `:not()`s add, each byte of a specificity on its own.
-    var extra: [3]u32 = @splat(0);
-    var combinator: Combinator = .descendant;
-    var next: Combinator = .descendant;
-    var gap = false;
-    var any = false;
-    var i: usize = 0;
-    while (i < values.len) : (i += 1) {
-        const v = values[i];
-        var found: ?Test = null;
-        var universal = false;
-        if (v == .token) {
-            const t = v.token;
-            switch (t.type) {
-                .whitespace => {
-                    gap = any;
-                    continue;
-                },
-                .ident => found = .{ .type = t.value },
-                .hash => found = .{ .id = t.value },
-                .colon => {
-                    i += 1;
-                    if (i >= values.len) return null;
-                    switch (values[i]) {
-                        .token => |name| {
-                            if (name.type != .ident) return null;
-                            found = pseudoClass(name.value) orelse return null;
-                        },
-                        .group => |g| {
-                            if (negated or g.open != .function or !std.ascii.eqlIgnoreCase(g.name, "not")) return null;
-                            const inner = try negation(a, g.values) orelse return null;
-                            for (&extra, [_]u5{ 16, 8, 0 }) |*sum, shift| sum.* +|= inner.specificity >> shift & 255;
-                            found = .{ .not = inner.compounds };
-                        },
-                    }
-                },
-                .delim => if (mem.eql(u8, t.value, ".")) {
-                    i += 1;
-                    if (i >= values.len or values[i] != .token or values[i].token.type != .ident) return null;
-                    found = .{ .class = values[i].token.value };
-                } else if (mem.eql(u8, t.value, "*")) {
-                    universal = true;
-                } else {
-                    const wanted: Combinator = if (mem.eql(u8, t.value, ">")) .child else if (mem.eql(u8, t.value, "+")) .next_sibling else if (mem.eql(u8, t.value, "~")) .later_sibling else return null;
-                    if (!any or next != .descendant) return null;
-                    next = wanted;
-                    gap = true;
-                    continue;
-                },
-                else => return null,
+    fn next(items: *Items) ?[]const css.Value {
+        if (items.done) return null;
+        const start = items.at;
+        while (items.at < items.values.len) : (items.at += 1) {
+            const v = items.values[items.at];
+            if (v == .token and v.token.type == .comma) {
+                items.at += 1;
+                return items.values[start .. items.at - 1];
             }
-        } else {
-            if (v.group.open != .open_square) return null;
-            found = attributeTest(v.group.values) orelse return null;
         }
-        if (gap) {
-            if (compounds.items.len + 1 >= max_compounds) return null;
-            try compounds.append(a, .{ .tests = try tests.toOwnedSlice(a), .combinator = combinator });
-            combinator = next;
-            next = .descendant;
-            gap = false;
-        }
-        any = true;
-        if (universal) continue;
-        const f = found.?;
-        switch (f) {
-            .id => counts[0] += 1,
-            .class, .attribute, .first_child, .first_of_type, .link, .root => counts[1] += 1,
-            .type => counts[2] += 1,
-            // Counted above, by what is inside.
-            .not => {},
-        }
-        try tests.append(a, f);
+        items.done = true;
+        return items.values[start..];
     }
-    // A combinator with nothing after it.
-    if (!any or next != .descendant) return null;
-    try compounds.append(a, .{ .tests = try tests.toOwnedSlice(a), .combinator = combinator });
-    for (&counts, extra) |*count, more| count.* +|= more;
-    return .{
-        .compounds = try compounds.toOwnedSlice(a),
-        .specificity = @as(u32, @min(counts[0], 255)) << 16 | @as(u32, @min(counts[1], 255)) << 8 | @min(counts[2], 255),
-    };
+};
+
+fn ident(v: css.Value) ?[]const u8 {
+    return if (v == .token and v.token.type == .ident) v.token.value else null;
 }
 
-fn attributeTest(values: []const css.Value) ?Test {
-    var tokens: [4]css.Token = undefined;
+fn delim(v: css.Value, c: u8) bool {
+    return v == .token and v.token.type == .delim and v.token.value.len == 1 and v.token.value[0] == c;
+}
+
+fn space(v: css.Value) bool {
+    return v == .token and v.token.type == .whitespace;
+}
+
+/// Ids, classes and types counted apart.
+const Weight = [3]u32;
+
+fn pack(w: Weight) u32 {
+    return @as(u32, @min(w[0], 255)) << 16 | @as(u32, @min(w[1], 255)) << 8 | @min(w[2], 255);
+}
+
+fn addPacked(w: *Weight, specificity: u32) void {
+    for (w, [_]u5{ 16, 8, 0 }) |*sum, shift| sum.* +|= specificity >> shift & 255;
+}
+
+fn highest(list: []const Selector) u32 {
+    var out: u32 = 0;
+    for (list) |s| out = @max(out, s.specificity);
+    return out;
+}
+
+const Parser = struct {
+    a: mem.Allocator,
+    namespaces: *const Namespaces,
+    depth: u32 = 0,
+
+    const Error = mem.Allocator.Error;
+
+    fn complex(p: *Parser, values: []const css.Value) Error!?Selector {
+        var compounds: std.ArrayList(Compound) = .empty;
+        var tests: std.ArrayList(Test) = .empty;
+        var weight: Weight = @splat(0);
+        var combinator: Combinator = .descendant;
+        var next: Combinator = .descendant;
+        var gap = false;
+        var any = false;
+        // A type or universal selector opens its compound.
+        var started = false;
+        var i: usize = 0;
+        while (i < values.len) {
+            const v = values[i];
+            if (space(v)) {
+                gap = any;
+                i += 1;
+                continue;
+            }
+            if (delim(v, '>') or delim(v, '+') or delim(v, '~')) {
+                if (!any or next != .descendant) return null;
+                next = if (delim(v, '>')) .child else if (delim(v, '+')) .next_sibling else .later_sibling;
+                gap = true;
+                i += 1;
+                continue;
+            }
+            if (gap) {
+                if (compounds.items.len + 1 >= max_compounds) return null;
+                try compounds.append(p.a, .{ .tests = try tests.toOwnedSlice(p.a), .combinator = combinator });
+                combinator = next;
+                next = .descendant;
+                gap = false;
+                started = false;
+            }
+            const bar = i + 1 < values.len and delim(values[i + 1], '|');
+            if (ident(v) != null or delim(v, '*') or delim(v, '|')) {
+                // `name`, `prefix|name`, `*|name`, `|name`, or `*` for `name`.
+                if (started) return null;
+                var namespace: ?[]const u8 = p.namespaces.default;
+                var name = v;
+                if (delim(v, '|')) {
+                    namespace = "";
+                    if (i + 1 >= values.len) return null;
+                    name = values[i + 1];
+                    i += 2;
+                } else if (bar) {
+                    namespace = if (ident(v)) |prefix| p.namespaces.prefixes.get(prefix) orelse return null else null;
+                    if (i + 2 >= values.len) return null;
+                    name = values[i + 2];
+                    i += 3;
+                } else i += 1;
+                if (ident(name)) |local| {
+                    try tests.append(p.a, .{ .type = local });
+                    weight[2] += 1;
+                } else if (!delim(name, '*')) return null;
+                if (namespace) |uri| try tests.append(p.a, .{ .namespace = uri });
+            } else {
+                // A default namespace restricts a compound with no type, too.
+                if (!started) if (p.namespaces.default) |uri| try tests.append(p.a, .{ .namespace = uri });
+                switch (v) {
+                    .token => |t| switch (t.type) {
+                        .hash => {
+                            try tests.append(p.a, .{ .id = t.value });
+                            weight[0] += 1;
+                            i += 1;
+                        },
+                        .delim => {
+                            if (!delim(v, '.') or i + 1 >= values.len) return null;
+                            try tests.append(p.a, .{ .class = ident(values[i + 1]) orelse return null });
+                            weight[1] += 1;
+                            i += 2;
+                        },
+                        .colon => {
+                            if (i + 1 >= values.len) return null;
+                            const found = try p.pseudoClass(values[i + 1], &weight) orelse return null;
+                            try tests.append(p.a, found);
+                            i += 2;
+                        },
+                        else => return null,
+                    },
+                    .group => |g| {
+                        if (g.open != .open_square) return null;
+                        try tests.append(p.a, .{ .attribute = p.attribute(g.values) orelse return null });
+                        weight[1] += 1;
+                        i += 1;
+                    },
+                }
+            }
+            started = true;
+            any = true;
+        }
+        // A combinator with nothing after it.
+        if (!any or next != .descendant) return null;
+        try compounds.append(p.a, .{ .tests = try tests.toOwnedSlice(p.a), .combinator = combinator });
+        return .{ .compounds = try compounds.toOwnedSlice(p.a), .specificity = pack(weight) };
+    }
+
+    /// A list of selectors in parentheses. A `forgiving` one drops what it
+    /// cannot read; otherwise that spoils the list.
+    fn nested(p: *Parser, values: []const css.Value, forgiving: bool) Error!?[]const Selector {
+        if (p.depth >= max_nesting) return null;
+        p.depth += 1;
+        defer p.depth -= 1;
+        var list: std.ArrayList(Selector) = .empty;
+        var items: Items = .{ .values = values };
+        while (items.next()) |item| {
+            if (try p.complex(item)) |s| try list.append(p.a, s) else if (!forgiving) return null;
+        }
+        return list.items;
+    }
+
+    fn pseudoClass(p: *Parser, v: css.Value, weight: *Weight) Error!?Test {
+        switch (v) {
+            .token => {
+                const name = ident(v) orelse return null;
+                const simple = [_]struct { []const u8, Test }{
+                    .{ "first-child", .{ .nth = .{ .b = 1 } } },
+                    .{ "last-child", .{ .nth = .{ .b = 1, .from_end = true } } },
+                    .{ "first-of-type", .{ .nth = .{ .b = 1, .of_type = true } } },
+                    .{ "last-of-type", .{ .nth = .{ .b = 1, .of_type = true, .from_end = true } } },
+                    .{ "only-child", .{ .only = false } },
+                    .{ "only-of-type", .{ .only = true } },
+                    .{ "root", .root },
+                    .{ "empty", .empty },
+                    .{ "link", .link },
+                    .{ "any-link", .link },
+                };
+                for (simple) |s| if (std.ascii.eqlIgnoreCase(name, s[0])) {
+                    weight[1] += 1;
+                    return s[1];
+                };
+                return null;
+            },
+            .group => |g| {
+                if (g.open != .function) return null;
+                if (std.ascii.eqlIgnoreCase(g.name, "not")) {
+                    const list = try p.nested(g.values, false) orelse return null;
+                    addPacked(weight, highest(list));
+                    return .{ .none = list };
+                }
+                const is = std.ascii.eqlIgnoreCase(g.name, "is");
+                if (is or std.ascii.eqlIgnoreCase(g.name, "where")) {
+                    const list = try p.nested(g.values, true) orelse return null;
+                    // `:where()` adds nothing.
+                    if (is) addPacked(weight, highest(list));
+                    return .{ .any = list };
+                }
+                weight[1] += 1;
+                if (std.ascii.eqlIgnoreCase(g.name, "lang")) {
+                    var ranges: std.ArrayList([]const u8) = .empty;
+                    var items: Items = .{ .values = g.values };
+                    while (items.next()) |item| {
+                        const one = only(item) orelse return null;
+                        if (one != .token or (one.token.type != .ident and one.token.type != .string)) return null;
+                        try ranges.append(p.a, one.token.value);
+                    }
+                    return .{ .lang = ranges.items };
+                }
+                if (std.ascii.eqlIgnoreCase(g.name, "dir")) {
+                    const word = ident(only(g.values) orelse return null) orelse return null;
+                    if (std.ascii.eqlIgnoreCase(word, "rtl")) return .{ .dir = true };
+                    return if (std.ascii.eqlIgnoreCase(word, "ltr")) .{ .dir = false } else null;
+                }
+                var out: Nth = .{ .b = 0 };
+                const kinds = [_]struct { []const u8, bool, bool }{
+                    .{ "nth-child", false, false },  .{ "nth-last-child", true, false },
+                    .{ "nth-of-type", false, true }, .{ "nth-last-of-type", true, true },
+                };
+                for (kinds) |k| {
+                    if (!std.ascii.eqlIgnoreCase(g.name, k[0])) continue;
+                    out.from_end = k[1];
+                    out.of_type = k[2];
+                    break;
+                } else return null;
+                var end = g.values.len;
+                for (g.values, 0..) |inner, i| {
+                    const word = ident(inner) orelse continue;
+                    if (!std.ascii.eqlIgnoreCase(word, "of")) continue;
+                    if (out.of_type) return null;
+                    out.of = try p.nested(g.values[i + 1 ..], false) orelse return null;
+                    addPacked(weight, highest(out.of));
+                    end = i;
+                    break;
+                }
+                out.a, out.b = anPlusB(g.values[0..end]) orelse return null;
+                return .{ .nth = out };
+            },
+        }
+    }
+
+    fn attribute(p: *Parser, values: []const css.Value) ?Attribute {
+        var tokens: [8]css.Value = undefined;
+        var n: usize = 0;
+        for (values) |v| {
+            if (v != .token) return null;
+            if (space(v)) continue;
+            if (n == tokens.len) return null;
+            tokens[n] = v;
+            n += 1;
+        }
+        var out: Attribute = .{ .name = "", .namespace = "", .value = null, .operator = .equals, .insensitive = false };
+        var at: usize = 0;
+        // A bar before `=` is the dash operator, not the end of a prefix.
+        if (n >= 3 and delim(tokens[1], '|') and !delim(tokens[2], '=')) {
+            if (ident(tokens[0])) |prefix| {
+                out.namespace = p.namespaces.prefixes.get(prefix) orelse return null;
+            } else if (delim(tokens[0], '*')) {
+                out.namespace = null;
+            } else return null;
+            at = 2;
+        } else if (n >= 2 and delim(tokens[0], '|')) at = 1;
+        if (at >= n) return null;
+        out.name = ident(tokens[at]) orelse return null;
+        at += 1;
+        if (at == n) return out;
+        if (!delim(tokens[at], '=')) {
+            const marks = [_]struct { u8, Operator }{
+                .{ '~', .word }, .{ '|', .dash }, .{ '^', .prefix }, .{ '$', .suffix }, .{ '*', .substring },
+            };
+            out.operator = for (marks) |mark| {
+                if (delim(tokens[at], mark[0])) break mark[1];
+            } else return null;
+            at += 1;
+        }
+        if (at >= n or !delim(tokens[at], '=') or at + 1 >= n) return null;
+        const value_token = tokens[at + 1].token;
+        if (value_token.type != .ident and value_token.type != .string) return null;
+        out.value = value_token.value;
+        at += 2;
+        if (at < n) {
+            const flag = ident(tokens[at]) orelse return null;
+            if (std.ascii.eqlIgnoreCase(flag, "i")) {
+                out.insensitive = true;
+            } else if (!std.ascii.eqlIgnoreCase(flag, "s")) return null;
+            at += 1;
+        }
+        return if (at == n) out else null;
+    }
+};
+
+/// The one value that is not white space.
+fn only(values: []const css.Value) ?css.Value {
+    var found: ?css.Value = null;
+    for (values) |v| {
+        if (space(v)) continue;
+        if (found != null) return null;
+        found = v;
+    }
+    return found;
+}
+
+/// `An+B` (CSS Syntax 3 §6), read from the text its tokens were written as.
+fn anPlusB(values: []const css.Value) ?struct { i32, i32 } {
+    var buffer: [48]u8 = undefined;
     var n: usize = 0;
     for (values) |v| {
         if (v != .token) return null;
-        if (v.token.type == .whitespace) continue;
-        if (n == tokens.len) return null;
-        tokens[n] = v.token;
-        n += 1;
-    }
-    if (n == 0 or tokens[0].type != .ident) return null;
-    if (n == 1) return .{ .attribute = .{ .name = tokens[0].value, .value = null, .operator = .equals } };
-    if (tokens[1].type != .delim) return null;
-    var operator: Operator = .equals;
-    var value_at: usize = 2;
-    if (!mem.eql(u8, tokens[1].value, "=")) {
-        const marks = [_]struct { []const u8, Operator }{
-            .{ "~", .word }, .{ "|", .dash }, .{ "^", .prefix }, .{ "$", .suffix }, .{ "*", .substring },
+        const t = v.token;
+        const parts: [2][]const u8 = switch (t.type) {
+            .whitespace => .{ " ", "" },
+            .ident, .delim => .{ t.value, "" },
+            .number => .{ t.repr, "" },
+            .dimension => .{ t.repr, t.value },
+            else => return null,
         };
-        operator = for (marks) |mark| {
-            if (mem.eql(u8, tokens[1].value, mark[0])) break mark[1];
-        } else return null;
-        if (n < 3 or tokens[2].type != .delim or !mem.eql(u8, tokens[2].value, "=")) return null;
-        value_at = 3;
+        for (parts) |part| {
+            if (part.len > buffer.len - n) return null;
+            _ = std.ascii.lowerString(buffer[n..], part);
+            n += part.len;
+        }
     }
-    if (n != value_at + 1 or (tokens[value_at].type != .ident and tokens[value_at].type != .string)) return null;
-    return .{ .attribute = .{ .name = tokens[0].value, .value = tokens[value_at].value, .operator = operator } };
+    const text = mem.trim(u8, buffer[0..n], " ");
+    if (mem.eql(u8, text, "odd")) return .{ 2, 1 };
+    if (mem.eql(u8, text, "even")) return .{ 2, 0 };
+    const at = mem.indexOfScalar(u8, text, 'n') orelse {
+        return .{ 0, std.fmt.parseInt(i32, text, 10) catch return null };
+    };
+    const head = text[0..at];
+    const a: i32 = if (head.len == 0 or mem.eql(u8, head, "+"))
+        1
+    else if (mem.eql(u8, head, "-"))
+        -1
+    else
+        std.fmt.parseInt(i32, head, 10) catch return null;
+    const tail = mem.trim(u8, text[at + 1 ..], " ");
+    if (tail.len == 0) return .{ a, 0 };
+    if (tail[0] != '+' and tail[0] != '-') return null;
+    const digits = mem.trim(u8, tail[1..], " ");
+    if (digits.len == 0 or !std.ascii.isDigit(digits[0])) return null;
+    const b = std.fmt.parseInt(i32, digits, 10) catch return null;
+    return .{ a, if (tail[0] == '-') -b else b };
 }
+
+// -------------------------------------------------------------- matching
 
 /// Whether `selector` matches `node`. `steps` is the work still allowed; at 0
 /// nothing matches.
@@ -240,17 +499,25 @@ fn matchAt(compounds: []const Compound, node: *const Node, steps: *u64) bool {
             return false;
         },
         .next_sibling, .later_sibling => {
-            var i = node.before.len;
+            var i = node.before().len;
             while (i > 0) {
                 i -= 1;
                 if (steps.* == 0) return false;
-                const sibling: Node = .{ .element = node.before[i], .parent = node.parent, .before = node.before[0..i] };
+                const sibling = node.sibling(i);
                 if (matchAt(rest, &sibling, steps)) return true;
                 if (c.combinator == .next_sibling) break;
             }
             return false;
         },
     }
+}
+
+fn matchAny(list: []const Selector, node: *const Node, steps: *u64) bool {
+    for (list) |s| {
+        if (steps.* == 0) return false;
+        if (matchAt(s.compounds, node, steps)) return true;
+    }
+    return false;
 }
 
 fn matchCompound(tests: []const Test, node: *const Node, steps: *u64) bool {
@@ -262,33 +529,42 @@ fn matchCompound(tests: []const Test, node: *const Node, steps: *u64) bool {
         // Finding and reading an attribute costs what it is long.
         steps.* -|= 1 + el.attributes.len / 8 + switch (t) {
             .class => if (el.attr("class")) |v| v.len / 32 else 0,
-            .attribute => |wanted| wanted.name.len / 32 + if (el.attr(wanted.name)) |v| attributeCost(v, wanted.value orelse "", wanted.operator) else 0,
+            .attribute => |wanted| wanted.name.len / 32 + if (attributeValue(el, wanted)) |v| attributeCost(v, wanted.value orelse "", wanted.operator) else 0,
             .type => |name| name.len / 32,
             .id => |id| id.len / 32,
-            .first_of_type => node.before.len / 8,
-            .first_child, .link, .root, .not => 0,
+            else => 0,
         };
         switch (t) {
             .type => |name| if (!mem.eql(u8, el.name.local, name)) return false,
+            .namespace => |uri| if (!mem.eql(u8, el.name.uri, uri)) return false,
             .id => |id| if (!mem.eql(u8, el.attr("id") orelse return false, id)) return false,
             .class => |class| if (!hasWord(el.attr("class") orelse return false, class)) return false,
             .attribute => |wanted| {
-                const value = el.attr(wanted.name) orelse return false;
+                const have = attributeValue(el, wanted) orelse return false;
                 if (wanted.value) |w| {
-                    if (!compare(value, w, wanted.operator)) return false;
+                    if (!compare(have, w, wanted.operator, wanted.insensitive)) return false;
                 }
-            },
-            .first_child => if (node.before.len != 0) return false,
-            .first_of_type => for (node.before) |sibling| {
-                if (mem.eql(u8, sibling.name.local, el.name.local)) return false;
             },
             .link => {
                 if (!mem.eql(u8, el.name.local, "a") and !mem.eql(u8, el.name.local, "area")) return false;
                 if (el.attr("href") == null) return false;
             },
             .root => if (node.parent != null) return false,
-            .not => |compounds| for (compounds) |inner| {
-                if (matchCompound(inner, node, steps)) return false;
+            .empty => for (el.children) |child| switch (child) {
+                .element => return false,
+                .text, .cdata => |text| if (text.len != 0) return false,
+                else => {},
+            },
+            .only => |of_type| for (node.siblings, 0..) |other, i| {
+                steps.* -|= 1;
+                if (i != node.index and (!of_type or sameType(other, el))) return false;
+            },
+            .nth => |nth| if (!matchNth(nth, node, steps)) return false,
+            .lang => |ranges| if (!matchLang(ranges, node, steps)) return false,
+            .dir => |rtl| if (rightToLeft(node, steps) != rtl) return false,
+            .any => |list| if (!matchAny(list, node, steps)) return false,
+            .none => |list| {
+                if (matchAny(list, node, steps)) return false;
                 // Out of work is not the same as "does not match".
                 if (steps.* == 0) return false;
             },
@@ -297,26 +573,121 @@ fn matchCompound(tests: []const Test, node: *const Node, steps: *u64) bool {
     return true;
 }
 
+fn attributeValue(el: *const xmldoc.Element, wanted: Attribute) ?[]const u8 {
+    if (wanted.namespace) |uri| {
+        return if (uri.len == 0) el.attr(wanted.name) else el.attrNs(uri, wanted.name);
+    }
+    for (el.attributes) |a| if (mem.eql(u8, a.name.local, wanted.name)) return a.value;
+    return null;
+}
+
+fn sameType(a: *const xmldoc.Element, b: *const xmldoc.Element) bool {
+    return mem.eql(u8, a.name.local, b.name.local) and mem.eql(u8, a.name.uri, b.name.uri);
+}
+
+/// Where `node` comes among the siblings that count, from 1.
+fn matchNth(nth: Nth, node: *const Node, steps: *u64) bool {
+    if (nth.of.len != 0 and !matchAny(nth.of, node, steps)) return false;
+    const others = if (nth.from_end) node.after() else node.before();
+    var position: i64 = 1;
+    if (!nth.of_type and nth.of.len == 0) {
+        position += @intCast(others.len);
+    } else for (0..others.len) |i| {
+        if (steps.* == 0) return false;
+        steps.* -= 1;
+        if (nth.of_type) {
+            if (sameType(others[i], node.element)) position += 1;
+        } else {
+            const other = node.sibling(if (nth.from_end) node.index + 1 + i else i);
+            if (matchAny(nth.of, &other, steps)) position += 1;
+        }
+    }
+    const past = position - nth.b;
+    if (nth.a == 0) return past == 0;
+    return @rem(past, nth.a) == 0 and @divTrunc(past, nth.a) >= 0;
+}
+
+fn matchLang(ranges: []const []const u8, node: *const Node, steps: *u64) bool {
+    var at: ?*const Node = node;
+    const language = while (at) |n| : (at = n.parent) {
+        steps.* -|= 1 + n.element.attributes.len / 8;
+        if (n.element.attrNs(xmldoc.xml_namespace, "lang") orelse n.element.attr("lang")) |found| break found;
+    } else return false;
+    for (ranges) |range| {
+        steps.* -|= 1;
+        if (range.len == 0 or !std.ascii.startsWithIgnoreCase(language, range)) continue;
+        if (language.len == range.len or language[range.len] == '-') return true;
+    }
+    return false;
+}
+
+/// The direction the markup gives. `dir="auto"` is not worked out here.
+fn rightToLeft(node: *const Node, steps: *u64) bool {
+    var at: ?*const Node = node;
+    while (at) |n| : (at = n.parent) {
+        steps.* -|= 1 + n.element.attributes.len / 8;
+        const found = n.element.attr("dir") orelse continue;
+        if (std.ascii.eqlIgnoreCase(found, "rtl")) return true;
+        if (std.ascii.eqlIgnoreCase(found, "ltr")) return false;
+    }
+    return false;
+}
+
 /// A search may look at the whole value once for each part of what is wanted.
-fn attributeCost(value: []const u8, wanted: []const u8, operator: Operator) u64 {
-    const once = value.len / 32;
+fn attributeCost(have: []const u8, wanted: []const u8, operator: Operator) u64 {
+    const once = have.len / 32;
     return if (operator == .substring) once *| (1 + wanted.len / 8) else once;
 }
 
 /// The three that search find nothing when asked for nothing (§6.2).
-fn compare(value: []const u8, wanted: []const u8, operator: Operator) bool {
-    return switch (operator) {
-        .equals => mem.eql(u8, value, wanted),
-        .word => hasWord(value, wanted),
-        .dash => mem.startsWith(u8, value, wanted) and (value.len == wanted.len or value[wanted.len] == '-'),
-        .prefix => wanted.len != 0 and mem.startsWith(u8, value, wanted),
-        .suffix => wanted.len != 0 and mem.endsWith(u8, value, wanted),
-        .substring => wanted.len != 0 and mem.find(u8, value, wanted) != null,
-    };
+fn compare(have: []const u8, wanted: []const u8, operator: Operator, insensitive: bool) bool {
+    const equal = struct {
+        fn f(a: []const u8, b: []const u8, fold: bool) bool {
+            return if (fold) std.ascii.eqlIgnoreCase(a, b) else mem.eql(u8, a, b);
+        }
+    }.f;
+    switch (operator) {
+        .equals => return equal(have, wanted, insensitive),
+        .word => {
+            var it = mem.tokenizeAny(u8, have, " \t\r\n\x0c");
+            while (it.next()) |w| if (equal(w, wanted, insensitive)) return true;
+            return false;
+        },
+        .dash => return have.len >= wanted.len and equal(have[0..wanted.len], wanted, insensitive) and (have.len == wanted.len or have[wanted.len] == '-'),
+        .prefix => return wanted.len != 0 and have.len >= wanted.len and equal(have[0..wanted.len], wanted, insensitive),
+        .suffix => return wanted.len != 0 and have.len >= wanted.len and equal(have[have.len - wanted.len ..], wanted, insensitive),
+        .substring => {
+            if (wanted.len == 0) return false;
+            return (if (insensitive) std.ascii.findIgnoreCase(have, wanted) else mem.find(u8, have, wanted)) != null;
+        },
+    }
 }
 
 fn hasWord(list: []const u8, word: []const u8) bool {
     var it = mem.tokenizeAny(u8, list, " \t\r\n\x0c");
     while (it.next()) |w| if (mem.eql(u8, w, word)) return true;
     return false;
+}
+
+const testing = std.testing;
+
+test "An+B" {
+    const cases = [_]struct { []const u8, ?struct { i32, i32 } }{
+        .{ "odd", .{ 2, 1 } },   .{ "EVEN", .{ 2, 0 } },    .{ "3", .{ 0, 3 } },       .{ "-3", .{ 0, -3 } },
+        .{ "n", .{ 1, 0 } },     .{ "+n", .{ 1, 0 } },      .{ "-n+3", .{ -1, 3 } },   .{ "2n+1", .{ 2, 1 } },
+        .{ "2n-1", .{ 2, -1 } }, .{ "2n - 1", .{ 2, -1 } }, .{ "-2n+ 4", .{ -2, 4 } }, .{ "n- 1", .{ 1, -1 } },
+        .{ "10N", .{ 10, 0 } },  .{ "2 n", null },          .{ "n+", null },           .{ "n 1", null },
+        .{ "n+-1", null },       .{ "x", null },            .{ "2.5n", null },         .{ "", null },
+    };
+    for (cases) |case| {
+        var buffer: [64]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "a:f({s})", .{case[0]});
+        var parsed = try css.parse(.block_contents, testing.allocator, text, "", .{}, null);
+        defer parsed.deinit();
+        const got = anPlusB(parsed.value[0].declaration.value[0].group.values);
+        testing.expectEqualDeep(case[1], got) catch |err| {
+            std.debug.print("An+B: {s}\n", .{case[0]});
+            return err;
+        };
+    }
 }

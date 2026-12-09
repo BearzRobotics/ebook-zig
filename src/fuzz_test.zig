@@ -66,11 +66,12 @@ const texts = [_][]const u8{
 };
 
 const selectors = [_][]const u8{
-    "p",       "*",               ".c",              "#a",            "td",            "p > span", "div p",
-    "li + li", "h1 ~ p",          "[id]",            "[class~=d]",    "p:first-child", "aside",    "tr",
-    "svg",     "body",            "a, em",           "p::before",     "> p",           "",         "a:link",
-    ":root p", "p:first-of-type", "p:not(.c, [id])", ":not(:not(p))", "[class^=c]",    "[id|=a]",  "[class*='']",
-    ":not()",  "div:not(p > a)",
+    "p",               "*",                ".c",                      "#a",                               "td",                         "p > span",     "div p",
+    "li + li",         "h1 ~ p",           "[id]",                    "[class~=d]",                       "p:first-child",              "aside",        "tr",
+    "svg",             "body",             "a, em",                   "p::before",                        "> p",                        "",             "a:link",
+    ":root p",         "p:first-of-type",  "p:not(.c, [id])",         ":not(:not(p))",                    "[class^=c]",                 "[id|=a]",      "[class*='']",
+    ":not()",          "div:not(p > a)",   "p:nth-child(2n+1 of .c)", ":nth-last-of-type(-n+9999999999)", ":is(:is(:is(:is(:is(p)))))", ":where()",     ":not(div p, li + li)",
+    "p:lang(en, '*')", ":dir(ltr) :empty", "x|p",                     "[*|id i]",                         "|*",                         "p:only-child",
 };
 
 const declarations = [_][]const u8{

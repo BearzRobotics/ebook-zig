@@ -227,7 +227,7 @@ pub fn build(gpa: mem.Allocator, p: *Publication, resource: u32, diag: ?*Diagnos
     b.sheets.viewport = p.viewport;
     try b.collectSheets(parsed.document.root, 0);
     try b.collectFonts();
-    const root: style.selector.Node = .{ .element = parsed.document.root, .parent = null, .before = &.{} };
+    const root: style.selector.Node = .{ .element = parsed.document.root, .parent = null };
     try b.element(&root, .{ .computed = .{} }, 0);
     try b.close();
     try b.placeAnchors();
@@ -671,13 +671,14 @@ const Builder = struct {
             in.note = @intCast(noted.?);
         };
 
-        var before: std.ArrayList(*const xmldoc.Element) = .empty;
+        const siblings = try b.elementsOf(el);
+        var index: usize = 0;
         for (el.children) |child| switch (child) {
             .text, .cdata => |t| try b.add(t, in),
             .element => |e| {
-                const next: style.selector.Node = .{ .element = e, .parent = node, .before = before.items };
+                const next: style.selector.Node = .{ .element = e, .parent = node, .siblings = siblings, .index = index };
                 try b.element(&next, in, depth + 1);
-                try before.append(b.temp, e);
+                index += 1;
             },
             else => {},
         };
@@ -693,18 +694,23 @@ const Builder = struct {
     /// still come out.
     fn hidden(b: *Builder, node: *const style.selector.Node, in: Context, depth: u32) OOM!void {
         if (depth > max_depth) return;
-        var before: std.ArrayList(*const xmldoc.Element) = .empty;
-        var it = node.element.elements();
-        while (it.next()) |child| {
-            const next: style.selector.Node = .{ .element = child, .parent = node, .before = before.items };
+        const siblings = try b.elementsOf(node.element);
+        for (siblings, 0..) |child, index| {
+            const next: style.selector.Node = .{ .element = child, .parent = node, .siblings = siblings, .index = index };
             if (noteKind(child, mem.eql(u8, child.name.uri, content.dtbook_ns)) != null) {
                 try b.element(&next, in, depth + 1);
             } else {
                 if (child.attr("id")) |id| try b.addAnchor(id);
                 try b.hidden(&next, in, depth + 1);
             }
-            try before.append(b.temp, child);
         }
+    }
+
+    fn elementsOf(b: *Builder, el: *const xmldoc.Element) OOM![]const *const xmldoc.Element {
+        var list: std.ArrayList(*const xmldoc.Element) = .empty;
+        var it = el.elements();
+        while (it.next()) |child| try list.append(b.temp, child);
+        return list.items;
     }
 
     fn hasWord(list: ?[]const u8, word: []const u8) bool {

@@ -287,6 +287,65 @@ test "custom properties cannot grow without bound" {
     try testing.expectEqual(2000, b.blocks.len);
 }
 
+/// The words of the blocks whose indent is 1em: what a selector picked.
+fn picked(selector: []const u8, out: *std.ArrayList(u8)) !void {
+    const sheet = try std.fmt.allocPrint(testing.allocator, "@namespace epub 'http://www.idpf.org/2007/ops';" ++
+        "@namespace h url(http://www.w3.org/1999/xhtml); {s} {{ text-indent: 16px }}", .{selector});
+    defer testing.allocator.free(sheet);
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<div xmlns:e='http://www.idpf.org/2007/ops' id='d'><h2>a</h2><p lang='en-GB' class='x'>b</p>" ++
+        "<p dir='rtl' data-k='Abc'>c</p><p e:type='bridge'>d</p><p class='x'></p><h2>e</h2><p>f</p></div>", sheet);
+    defer b.deinit();
+    out.clearRetainingCapacity();
+    for (b.blocks, 0..) |block, i| {
+        if (block.style.text_indent.em == 1) try out.appendSlice(testing.allocator, textOf(&b, i));
+    }
+}
+
+test "selectors" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const cases = [_][2][]const u8{
+        .{ "p:nth-child(2)", "b" },
+        .{ "p:nth-child(odd)", "cf" },
+        .{ "p:nth-of-type(2)", "c" },
+        .{ "p:nth-last-of-type(1)", "f" },
+        .{ "p:last-child", "f" },
+        .{ "h2:first-of-type", "a" },
+        .{ "h2:last-of-type", "e" },
+        .{ "div > :nth-child(-n+2)", "ab" },
+        .{ "p:nth-child(2 of .x, [dir])", "c" },
+        .{ "p:only-of-type", "" },
+        .{ "h2 + p", "bf" },
+        .{ "h2 ~ p:not(h2 + p)", "cd" },
+        .{ "div :is(h2, .x)", "abe" },
+        .{ "div :where(.x, :bogus)", "b" },
+        .{ "div p:not(:bogus)", "" },
+        .{ "p:lang(en)", "b" },
+        .{ "p:dir(rtl)", "c" },
+        .{ "[data-k=abc i]", "c" },
+        .{ "[data-k=abc]", "" },
+        .{ "[epub|type~=bridge]", "d" },
+        .{ "[*|type]", "d" },
+        .{ "[type]", "" },
+        .{ "[nope|type]", "" },
+        .{ "h|h2", "ae" },
+        .{ "*|h2", "ae" },
+        .{ "|h2", "" },
+        .{ "epub|h2", "" },
+        .{ "div > h|*:first-child", "a" },
+        .{ "p:empty + h2", "e" },
+        .{ "p:has(span)", "" },
+        .{ "p::first-line", "" },
+    };
+    for (cases) |case| {
+        try picked(case[0], &out);
+        testing.expectEqualStrings(case[1], out.items) catch |err| {
+            std.debug.print("selector: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+}
+
 fn buildOnce(gpa: std.mem.Allocator, p: *Publication) !void {
     var b = try p.blocks(gpa, 0, null);
     b.deinit();
@@ -516,7 +575,7 @@ test "style sheets cannot take memory or time out of proportion" {
     const selector = @import("style/selector.zig");
     var doc = try @import("xmldoc.zig").parse(testing.allocator, "<p class='a'/>", "t", .{}, null);
     defer doc.deinit();
-    const node: selector.Node = .{ .element = doc.root, .parent = null, .before = &.{} };
+    const node: selector.Node = .{ .element = doc.root, .parent = null };
     var steps: u64 = 3;
     const tests: [100]selector.Test = @splat(.{ .class = "a" });
     try testing.expect(!selector.matches(.{ .compounds = &.{.{ .tests = &tests, .combinator = .descendant }}, .specificity = 0 }, &node, &steps));

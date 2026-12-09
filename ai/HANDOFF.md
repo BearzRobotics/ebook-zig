@@ -20,11 +20,12 @@ handle the new `Format` cases (`fb2`, `cbz`, `cbr`) and `Source` cases (`fb2`,
 `comic`). CBR brings in C code and libc by default on Linux (`-Dcbr`, decision
 0009).
 
-Branch `css` (local, not pushed or released) adds embedded fonts: `@font-face`,
-`Blocks.fonts`, `Run.font`, and unquoted multi-word family names; also media
-queries (`Publication.viewport`) and more selectors (`:link`, `:not()` and
-others). Possible next: `text-decoration`, `vertical-align` and the other
-common properties not read (`docs/roadmap.md`, item 3).
+Branch `css` (local, not pushed or released) adds embedded fonts and much more
+CSS (`docs/roadmap.md`, item 3; the maintainer asked on 2026-12-08 for support
+well beyond what their own books use). Consumers must note for the next
+release: `Length` has a new `mixed` case; runs and blocks have new fields
+(`generated` text, markers, decorations, typography); `Publication.viewport` is
+new.
 
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.

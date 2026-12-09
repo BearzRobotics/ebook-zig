@@ -281,17 +281,34 @@ pub fn marker(buffer: *[32]u8, list_type: ListType, string: []const u8, ordinal:
         else => {},
     }
     const n = ordinal orelse return "";
+    const written = number(buffer[0 .. buffer.len - 1], list_type, n);
+    buffer[written.len] = '.';
+    return buffer[0 .. written.len + 1];
+}
+
+/// `n` in a counter style, or the symbol of one that is a symbol.
+pub fn counter(buffer: *[32]u8, list_type: ListType, n: i64) []const u8 {
+    switch (list_type) {
+        .disc, .circle, .square, .disclosure_open, .disclosure_closed => return marker(buffer, list_type, "", null),
+        .string, .none => return "",
+        else => {},
+    }
+    const value = std.math.cast(u32, n) orelse return std.fmt.bufPrint(buffer, "{d}", .{n}) catch unreachable;
+    return number(buffer[0 .. buffer.len - 1], list_type, value);
+}
+
+fn number(buffer: []u8, list_type: ListType, n: u32) []const u8 {
     switch (list_type) {
         .lower_alpha, .lower_latin => if (alphabetic(buffer, n, &latin_lower)) |out| return out,
         .upper_alpha, .upper_latin => if (alphabetic(buffer, n, &latin_upper)) |out| return out,
         .lower_greek => if (alphabetic(buffer, n, &greek)) |out| return out,
         .lower_roman => if (roman(buffer, n, false)) |out| return out,
         .upper_roman => if (roman(buffer, n, true)) |out| return out,
-        .decimal_leading_zero => return std.fmt.bufPrint(buffer, "{d:0>2}.", .{n}) catch unreachable,
+        .decimal_leading_zero => return std.fmt.bufPrint(buffer, "{d:0>2}", .{n}) catch unreachable,
         else => {},
     }
     // What a style cannot write is written in decimal (Counter Styles §2).
-    return std.fmt.bufPrint(buffer, "{d}.", .{n}) catch unreachable;
+    return std.fmt.bufPrint(buffer, "{d}", .{n}) catch unreachable;
 }
 
 const latin_lower = letters('a');
@@ -305,7 +322,7 @@ fn letters(first: u21) [26]u21 {
 }
 
 /// a, b ... z, aa, ab ...
-fn alphabetic(buffer: *[32]u8, ordinal: u32, symbols: []const u21) ?[]const u8 {
+fn alphabetic(buffer: []u8, ordinal: u32, symbols: []const u21) ?[]const u8 {
     if (ordinal == 0) return null;
     var digits: [8]u21 = undefined;
     var n = ordinal;
@@ -321,11 +338,10 @@ fn alphabetic(buffer: *[32]u8, ordinal: u32, symbols: []const u21) ?[]const u8 {
         count_ -= 1;
         at += std.unicode.utf8Encode(digits[count_], buffer[at..]) catch unreachable;
     }
-    buffer[at] = '.';
-    return buffer[0 .. at + 1];
+    return buffer[0..at];
 }
 
-fn roman(buffer: *[32]u8, ordinal: u32, upper: bool) ?[]const u8 {
+fn roman(buffer: []u8, ordinal: u32, upper: bool) ?[]const u8 {
     if (ordinal == 0 or ordinal > 3999) return null;
     const parts = [_]struct { u32, []const u8 }{
         .{ 1000, "m" }, .{ 900, "cm" }, .{ 500, "d" }, .{ 400, "cd" }, .{ 100, "c" }, .{ 90, "xc" }, .{ 50, "l" },
@@ -341,8 +357,7 @@ fn roman(buffer: *[32]u8, ordinal: u32, upper: bool) ?[]const u8 {
     if (upper) {
         for (buffer[0..at]) |*c| c.* = std.ascii.toUpper(c.*);
     }
-    buffer[at] = '.';
-    return buffer[0 .. at + 1];
+    return buffer[0..at];
 }
 
 test "list markers" {

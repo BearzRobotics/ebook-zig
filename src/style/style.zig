@@ -103,6 +103,8 @@ pub const Computed = struct {
     /// `white-space: pre-line`: spaces collapse but line breaks are kept.
     keep_lines: bool = false,
     typography: Typography = .{},
+    /// The `quotes` property as written; null for `auto`.
+    quotes: ?[]const css.Value = null,
     /// The custom properties (`--name`) in force. Only for use while the
     /// styles are being computed: `Blocks` has null here.
     custom: ?*const Custom = null,
@@ -126,6 +128,13 @@ pub const Computed = struct {
     /// `inline-block` and the like: lines drawn around it stop here.
     atomic: bool = false,
     box: Box = .{},
+    /// What `::before`, `::after` or `::marker` say, and what the element does
+    /// to counters, as written. Like `custom`, only while styles are being
+    /// computed: `Blocks` has null here and in `quotes`.
+    content: ?[]const css.Value = null,
+    counter_reset: ?[]const css.Value = null,
+    counter_set: ?[]const css.Value = null,
+    counter_increment: ?[]const css.Value = null,
 
     /// What a child starts from.
     pub fn inherit(parent: Computed) Computed {
@@ -144,6 +153,7 @@ pub const Computed = struct {
             .no_wrap = parent.no_wrap,
             .keep_lines = parent.keep_lines,
             .typography = parent.typography,
+            .quotes = parent.quotes,
             .custom = parent.custom,
         };
     }
@@ -173,6 +183,11 @@ const Property = enum {
     decoration_color,
     decoration_thickness,
     vertical_align,
+    quotes,
+    content,
+    counter_reset,
+    counter_set,
+    counter_increment,
     // Named as the fields of `layout.Typography`, then of `layout.Box`.
     line_height,
     letter_spacing,
@@ -388,6 +403,7 @@ const default_sheet =
     \\sub {vertical-align:sub} sup {vertical-align:super}
     \\ol {list-style-type:decimal} ul ul {list-style-type:circle} ul ul ul {list-style-type:square}
     \\mark {background-color:#ff0;color:#000}
+    \\q::before {content:open-quote} q::after {content:close-quote}
     \\thead,tbody,tfoot,table>tr {vertical-align:middle} tr,td,th {vertical-align:inherit}
 ;
 
@@ -422,6 +438,8 @@ pub const Sheets = struct {
     ranks: []const u16 = &.{},
     /// The layer the next sheet added goes into, for `@import ... layer()`.
     outer: u16 = 0,
+    /// The pseudo-elements some rule is for.
+    pseudos: std.EnumSet(selector.Pseudo) = .empty,
 
     pub fn init(a: mem.Allocator, limits: Limits) error{OutOfMemory}!Sheets {
         var s: Sheets = .{ .a = a, .limits = limits };
@@ -604,8 +622,12 @@ pub const Sheets = struct {
                 try selector.parse(s.a, &selectors, rule.prelude, place.namespaces, place.parent);
                 if (selectors.items.len == 0) continue;
                 try s.addStyle(selectors.items, rule.declarations, place);
+                // `&` cannot stand for a pseudo-element.
+                var elements: std.ArrayList(selector.Selector) = .empty;
+                for (selectors.items) |sel| if (sel.pseudo == .none) try elements.append(s.a, sel);
+                if (elements.items.len == 0) continue;
                 var inside = place;
-                inside.parent = selectors.items;
+                inside.parent = elements.items;
                 inside.depth += 1;
                 try s.addRules(rule.rules, inside);
             },
@@ -644,6 +666,7 @@ pub const Sheets = struct {
             if (s.rules.items.len >= max_rules) return;
             const n: u32 = @intCast(s.rules.items.len);
             try s.rules.append(s.a, .{ .selector = sel, .declarations = declarations.items, .custom = custom.items, .origin = place.origin, .order = n, .layer = place.layer });
+            s.pseudos.insert(sel.pseudo);
             try s.file(sel, n);
         }
     }
@@ -746,6 +769,8 @@ pub const Sheets = struct {
         weight: u128 = 0,
         value: ?[]const css.Value = null,
         pending: ?[]const u8 = null,
+        /// The value is in a sheet, and lives as long as the sheets.
+        stable: bool = true,
     };
 
     const CustomWinner = struct {
@@ -757,6 +782,9 @@ pub const Sheets = struct {
     };
 
     const Cascade = struct {
+        /// Only rules for this part of the element are taken.
+        pseudo: selector.Pseudo = .none,
+        matched: bool = false,
         winners: [std.enums.values(Property).len]Winner = @splat(.{}),
         custom: std.StringArrayHashMapUnmanaged(CustomWinner) = .empty,
     };
@@ -773,11 +801,33 @@ pub const Sheets = struct {
 
         var hinted = if (hints.len != 0) try s.inline_(gpa, temp, hints, 1, &cascade) else null;
         defer if (hinted) |*parsed| parsed.deinit();
-        s.element += 1;
-
-        if (s.ranks.len == 0) try s.rankLayers();
         const el = node.element;
-        if (el.attr("id")) |id| try s.apply(temp, s.by_id.get(id), node, &cascade);
+        try s.collect(temp, node, &cascade);
+        var styled = if (el.attr("style")) |style| try s.inline_(gpa, temp, style, 3, &cascade) else null;
+        defer if (styled) |*parsed| parsed.deinit();
+
+        return s.finish(temp, &cascade, parent, root_size);
+    }
+
+    /// The style of `::before` and the like of `node`, whose own style is
+    /// `own`; null if no rule is for it.
+    pub fn computePseudo(s: *Sheets, gpa: mem.Allocator, node: *const selector.Node, pseudo: selector.Pseudo, own: Computed, root_size: f32) error{OutOfMemory}!?Computed {
+        if (!s.pseudos.contains(pseudo)) return null;
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const temp = scratch.allocator();
+        var cascade: Cascade = .{ .pseudo = pseudo };
+        try s.collect(temp, node, &cascade);
+        if (!cascade.matched) return null;
+        return try s.finish(temp, &cascade, own, root_size);
+    }
+
+    /// Puts what the sheets' rules say of `node` into `cascade`.
+    fn collect(s: *Sheets, temp: mem.Allocator, node: *const selector.Node, cascade: *Cascade) error{OutOfMemory}!void {
+        if (s.ranks.len == 0) try s.rankLayers();
+        s.element += 1;
+        const el = node.element;
+        if (el.attr("id")) |id| try s.apply(temp, s.by_id.get(id), node, cascade);
         if (el.attr("class")) |classes| {
             var it = mem.tokenizeAny(u8, classes, " \t\r\n\x0c");
             while (it.next()) |class| {
@@ -787,23 +837,23 @@ pub const Sheets = struct {
                     seen.key_ptr.* = try s.a.dupe(u8, class);
                 } else if (seen.value_ptr.* == s.element) continue;
                 seen.value_ptr.* = s.element;
-                try s.apply(temp, list, node, &cascade);
+                try s.apply(temp, list, node, cascade);
             }
         }
-        try s.apply(temp, s.by_type.get(el.name.local), node, &cascade);
-        try s.apply(temp, s.other, node, &cascade);
-        var styled = if (el.attr("style")) |style| try s.inline_(gpa, temp, style, 3, &cascade) else null;
-        defer if (styled) |*parsed| parsed.deinit();
+        try s.apply(temp, s.by_type.get(el.name.local), node, cascade);
+        try s.apply(temp, s.other, node, cascade);
+    }
 
+    fn finish(s: *Sheets, temp: mem.Allocator, cascade: *Cascade, parent: Computed, root_size: f32) error{OutOfMemory}!Computed {
         var out = parent.inherit();
         if (cascade.custom.count() != 0) out.custom = try s.customProperties(temp, &cascade.custom, parent.custom);
         var units: Units = .{ .em = parent.font_size, .rem = root_size, .viewport = s.viewport };
         // Other lengths in ems are measured in this.
-        if (try s.winning(temp, &cascade, .font_size, out.custom)) |v| fontSize(v, units, &out.font_size);
+        if (try s.winning(temp, cascade, .font_size, out.custom)) |v| fontSize(v, units, &out.font_size);
         units.em = out.font_size;
         for (std.enums.values(Property)) |property| {
             if (property == .font_size) continue;
-            const v = try s.winning(temp, &cascade, property, out.custom) orelse continue;
+            const v = try s.winning(temp, cascade, property, out.custom) orelse continue;
             set(&out, property, v, parent, units);
         }
         // These may point into a parse that ends with this call.
@@ -812,7 +862,29 @@ pub const Sheets = struct {
         if (string.ptr != parent.typography.list_style_string.ptr) {
             string.* = try s.keep(string.*[0..@min(string.len, max_family)]);
         }
+        inline for ([_]Property{ .quotes, .content, .counter_reset, .counter_set, .counter_increment }) |property| {
+            const field = &@field(out, @tagName(property));
+            const winner = cascade.winners[@backingInt(property)];
+            if (field.* != null and winner.value != null and (!winner.stable or winner.pending != null)) {
+                field.* = try s.hold(field.*.?);
+            }
+        }
         return out;
+    }
+
+    /// A copy that lasts, from the budget the custom properties have; null
+    /// once that is spent.
+    fn hold(s: *Sheets, list: []const css.Value) error{OutOfMemory}!?[]const css.Value {
+        var cost = count(list);
+        for (list) |v| {
+            if (v == .token) cost += v.token.value.len / 16;
+        }
+        if (cost > s.custom_values) {
+            s.custom_values = 0;
+            return null;
+        }
+        s.custom_values -= cost;
+        return try copy(s.a, list);
     }
 
     /// One copy of a name, as long as the sheets.
@@ -934,12 +1006,14 @@ pub const Sheets = struct {
         for (found.items) |n| {
             // The default sheet is small and always applies.
             const rule = &s.rules.items[n];
+            if (rule.selector.pseudo != cascade.pseudo) continue;
             // Its rules come first in every list.
             if (rule.origin == 1 and s.steps == 0) return;
             var unlimited: u64 = 1 << 20;
             const steps = if (rule.origin == 0) &unlimited else &s.steps;
             if (!selector.matches(rule.selector, node, steps)) continue;
             steps.* -|= rule.declarations.len + rule.custom.len;
+            cascade.matched = true;
             for (rule.declarations) |d| {
                 take(&cascade.winners[@backingInt(d.property)], weight(d.important, rule.origin, s.ranks[rule.layer], rule.selector.specificity, rule.order), d);
             }
@@ -971,7 +1045,11 @@ pub const Sheets = struct {
             }
             const from = declarations.items.len;
             try expand(temp, &declarations, d);
-            for (declarations.items[from..]) |one| take(&cascade.winners[@backingInt(one.property)], w, one);
+            for (declarations.items[from..]) |one| {
+                const winner = &cascade.winners[@backingInt(one.property)];
+                take(winner, w, one);
+                if (winner.weight == w) winner.stable = false;
+            }
         }
         return block;
     }
@@ -1137,7 +1215,9 @@ fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Decl
         .{ "page-break-before", .break_before },                 .{ "page-break-after", .break_after },
         .{ "vertical-align", .vertical_align },                  .{ "text-decoration-line", .decoration_line },
         .{ "text-decoration-style", .decoration_style },         .{ "text-decoration-color", .decoration_color },
-        .{ "text-decoration-thickness", .decoration_thickness },
+        .{ "text-decoration-thickness", .decoration_thickness }, .{ "quotes", .quotes },
+        .{ "content", .content },                                .{ "counter-reset", .counter_reset },
+        .{ "counter-set", .counter_set },                        .{ "counter-increment", .counter_increment },
     };
     if (hasVar(value, 0)) {
         for (named_as_fields) |n| if (std.ascii.eqlIgnoreCase(d.name, n[0])) {
@@ -1415,6 +1495,7 @@ fn isInherited(property: Property) bool {
     return switch (property) {
         .display, .margin_top, .margin_right, .margin_bottom, .margin_left, .break_before, .break_after => false,
         .decoration_line, .decoration_style, .decoration_color, .decoration_thickness, .vertical_align => false,
+        .content, .counter_reset, .counter_set, .counter_increment => false,
         inline else => |p| !@hasField(Box, @tagName(p)),
     };
 }
@@ -1460,6 +1541,11 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
         if (from) |f| return copyProperty(out, property, f);
     }
     switch (property) {
+        .quotes => out.quotes = if (keyword(v) != null and std.ascii.eqlIgnoreCase(keyword(v).?, "auto")) null else value,
+        .content => out.content = value,
+        .counter_reset => out.counter_reset = value,
+        .counter_set => out.counter_set = value,
+        .counter_increment => out.counter_increment = value,
         .decoration_line => if (decorationLines(value)) |lines| {
             out.decoration_line = lines;
         },

@@ -64,6 +64,9 @@ for (book.sections) |section| {
 - `run.typography` and `block.style` carry spacing, line height, small
   capitals, list markers (`ebook.style.marker`) and so on; draw backgrounds and
   borders from `doc.containers`.
+- Text a style sheet adds is in `doc.text` in runs marked `generated`.
+  `block.marker` is a list item's bullet or number; `first_letter` and
+  `first_line` carry drop capitals and first-line styles.
 - Set `book.viewport` (CSS pixels) to your page size, so that style sheets
   with size conditions (`@media (max-width: ...)`) apply.
 - A run with `noteref` links to a footnote or endnote: `note(fragment)` on the

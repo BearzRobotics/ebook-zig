@@ -150,7 +150,13 @@ const Squeezed = struct {
     text_buffer: []u8,
     from_buffer: []u32,
 
-    fn init(gpa: mem.Allocator, original: []const u8) OOM!Squeezed {
+    /// What `doc` says in the book's own words: white space, soft hyphens and
+    /// what style sheets add are left out.
+    fn init(gpa: mem.Allocator, doc: *const block_list.Blocks) OOM!Squeezed {
+        const original = doc.text;
+        // The runs, in the order of the text.
+        var block: usize = 0;
+        var run: usize = 0;
         const text = try gpa.alloc(u8, original.len);
         errdefer gpa.free(text);
         const from = try gpa.alloc(u32, original.len);
@@ -158,6 +164,19 @@ const Squeezed = struct {
         var i: usize = 0;
         while (i < original.len) : (i += 1) {
             const c = original[i];
+            while (block < doc.blocks.len) {
+                const runs = doc.blocks[block].runs;
+                if (run >= runs.len) {
+                    block += 1;
+                    run = 0;
+                } else if (runs[run].end <= i) {
+                    run += 1;
+                } else break;
+            }
+            if (block < doc.blocks.len) {
+                const here = doc.blocks[block].runs[run];
+                if (here.generated and i >= here.start) continue;
+            }
             if (std.ascii.isWhitespace(c)) continue;
             if (c == 0xc2 and i + 1 < original.len and original[i + 1] == 0xad) {
                 i += 1;
@@ -190,7 +209,7 @@ const Squeezed = struct {
 /// The point at byte `offset` of `doc`, which is `p.blocks` of `resource`.
 /// The caller frees it with `Point.deinit`.
 pub fn capture(gpa: mem.Allocator, p: *const Publication, resource: u32, doc: *const block_list.Blocks, offset: u32, lean: Lean) OOM!Point {
-    var squeezed: Squeezed = try .init(gpa, doc.text);
+    var squeezed: Squeezed = try .init(gpa, doc);
     defer squeezed.deinit(gpa);
     // A comic's page holds only its number: the picture's name is the place.
     if (p.format == .cbz or p.format == .cbr) squeezed.text = squeezed.text[0..0];
@@ -296,9 +315,10 @@ fn offsetOf(squeezed: Squeezed, at: usize, lean: Lean, length: usize) u32 {
     return if (at < squeezed.from.len) squeezed.from[at] else @intCast(length);
 }
 
-fn find(gpa: mem.Allocator, text: []const u8, point: Point) OOM!?Found {
+fn find(gpa: mem.Allocator, doc: *const block_list.Blocks, point: Point) OOM!?Found {
+    const text = doc.text;
     if (point.before.len == 0 and point.after.len == 0) return null;
-    var squeezed: Squeezed = try .init(gpa, text);
+    var squeezed: Squeezed = try .init(gpa, doc);
     defer squeezed.deinit(gpa);
     if (squeezed.text.len == 0) return null;
     const wanted = scaled(point.offset, point.length, text.len);
@@ -389,7 +409,7 @@ pub fn resolve(gpa: mem.Allocator, p: *Publication, point: Point) Error!?Resolve
                 same.quality = .exact;
                 return same;
             }
-            if (try find(gpa, doc.text, point)) |found| {
+            if (try find(gpa, &doc, point)) |found| {
                 var result = here;
                 result.offset = found.offset;
                 result.quality = found.quality;

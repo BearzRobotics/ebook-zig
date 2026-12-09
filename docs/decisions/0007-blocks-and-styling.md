@@ -61,6 +61,8 @@ Selectors, cascade and inheritance for a subset; no layout.
   and block styles, and `box` on cells and pictures. `Blocks.containers` gives
   the block elements that have a background, border or padding, and their
   blocks. `style.marker` writes a list item's marker.
+- Generated content is part of `text`, in runs marked `generated`; saved
+  positions skip it. Markers are not in `text` (`Block.marker`).
 - Nested rules, cascade layers and `@supports` are followed.
 - Lengths are in ems of the reader's base size, percentages, or (from
   `calc()`) both.

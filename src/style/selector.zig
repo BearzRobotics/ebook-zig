@@ -3,8 +3,8 @@
 //! type, universal, class, id and attribute selectors; the four combinators;
 //! `:is()`, `:where()`, `:not()`; `:root`, `:empty`, `:link`, `:any-link`,
 //! `:lang()`, `:dir()`; the child and type counting pseudo-classes with
-//! `:nth-child(An+B of S)`; and `&` and relative selectors in nested rules
-//! (CSS Nesting 1).
+//! `:nth-child(An+B of S)`; `&` and relative selectors in nested rules (CSS
+//! Nesting 1); and the pseudo-elements of `Pseudo`.
 //!
 //! A selector using anything else is not kept, so it matches nothing. That is
 //! the right answer for `:visited`, `:hover` and the other states of a page in
@@ -70,6 +70,9 @@ pub const Nth = struct {
     of: []const Selector = &.{},
 };
 
+/// The part of an element a selector is for.
+pub const Pseudo = enum { none, before, after, first_letter, first_line, marker };
+
 pub const Combinator = enum { descendant, child, next_sibling, later_sibling };
 
 pub const Compound = struct {
@@ -83,6 +86,7 @@ pub const Selector = struct {
     compounds: []const Compound,
     /// Ids, then classes and attributes, then types (§17), a byte each.
     specificity: u32,
+    pseudo: Pseudo = .none,
 
     pub fn last(s: Selector) []const Test {
         return s.compounds[s.compounds.len - 1].tests;
@@ -219,6 +223,7 @@ const Parser = struct {
         var any = false;
         // A type or universal selector opens its compound.
         var started = false;
+        var pseudo: Pseudo = .none;
         var i: usize = 0;
         while (i < values.len) {
             const v = values[i];
@@ -227,6 +232,8 @@ const Parser = struct {
                 i += 1;
                 continue;
             }
+            // Nothing follows a pseudo-element.
+            if (pseudo != .none) return null;
             if (delim(v, '>') or delim(v, '+') or delim(v, '~')) {
                 if (!any or next != .descendant) return null;
                 next = if (delim(v, '>')) .child else if (delim(v, '+')) .next_sibling else .later_sibling;
@@ -241,6 +248,17 @@ const Parser = struct {
                 next = .descendant;
                 gap = false;
                 started = false;
+            }
+            if (pseudoElement(values[i..])) |found| {
+                if (p.depth != 0) return null;
+                // Alone, it belongs to any element.
+                if (!started) if (p.namespaces.default) |uri| try tests.append(p.a, .{ .namespace = uri });
+                pseudo = found[0];
+                i += found[1];
+                weight[2] += 1;
+                started = true;
+                any = true;
+                continue;
             }
             const bar = i + 1 < values.len and delim(values[i + 1], '|');
             if (ident(v) != null or delim(v, '*') or delim(v, '|')) {
@@ -309,7 +327,7 @@ const Parser = struct {
         // A combinator with nothing after it.
         if (!any or next != .descendant) return null;
         try compounds.append(p.a, .{ .tests = try tests.toOwnedSlice(p.a), .combinator = combinator });
-        return .{ .compounds = try compounds.toOwnedSlice(p.a), .specificity = pack(weight) };
+        return .{ .compounds = try compounds.toOwnedSlice(p.a), .specificity = pack(weight), .pseudo = pseudo };
     }
 
     /// A list of selectors in parentheses. A `forgiving` one drops what it
@@ -454,6 +472,31 @@ const Parser = struct {
         return if (at == n) out else null;
     }
 };
+
+/// `::name`, or the one colon that the four oldest may still be written with,
+/// and how many values it takes.
+fn pseudoElement(values: []const css.Value) ?struct { Pseudo, usize } {
+    const colon = struct {
+        fn f(v: css.Value) bool {
+            return v == .token and v.token.type == .colon;
+        }
+    }.f;
+    if (values.len < 2 or !colon(values[0])) return null;
+    const double = colon(values[1]);
+    const at: usize = if (double) 2 else 1;
+    if (at >= values.len) return null;
+    const name = ident(values[at]) orelse return null;
+    const names = [_]struct { []const u8, Pseudo }{
+        .{ "before", .before },         .{ "after", .after },   .{ "first-letter", .first_letter },
+        .{ "first-line", .first_line }, .{ "marker", .marker },
+    };
+    for (names) |n| {
+        if (!std.ascii.eqlIgnoreCase(name, n[0])) continue;
+        if (!double and n[1] == .marker) return null;
+        return .{ n[1], at + 1 };
+    }
+    return null;
+}
 
 /// The one value that is not white space.
 fn only(values: []const css.Value) ?css.Value {

@@ -61,12 +61,13 @@ Proposed order; nothing is scheduled.
 1. Combined MOBI+KF8 files: done 2026-12-07.
 2. Durable reading positions: done 2026-12-08 (`ebook.position`, decision
    0010). Left: the C interface, and exchange with other readers.
-3. **CSS that books use (M to L).** `@font-face`, `@media` and the selectors
-   the maintainer's books use: done 2026-12-08. `calc()` left out (1 of 268
-   books). Unread and common there: `text-decoration` (185 books),
-   `line-height` (169), `vertical-align` (139), `list-style-type` (81),
-   `font-variant` (51), and the `::first-letter` and `::first-line`
-   pseudo-elements. LibCSS (decision 0007) if this grows too far.
+3. **CSS (M left).** Done 2026-12-08, from the specifications rather than from
+   what any one collection uses: `@font-face`, media queries, selectors,
+   values (`calc()`, `var()`, colours), layout properties, nesting, layers,
+   `@supports`, pseudo-elements and counters. Left: `:has()`, logical
+   properties, `@page`, `@counter-style` and the other counter styles,
+   background and list images, `unicode-range`, `local()` fonts, flex and grid,
+   and a comparison with a browser. LibCSS (decision 0007) is not needed.
 4. **MOBI markup repair (S).** A `<p>` should close an open `<p>`, as in HTML.
 5. **DAISY (S).** NCX `navList`, distribution information, SMIL timing.
 6. **EPUB (M).** `bindings`, `collection`, and validation of the extension

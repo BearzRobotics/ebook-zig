@@ -495,6 +495,90 @@ test "nested rules and @supports" {
     }
 }
 
+test "generated content and counters" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<div><h2>One</h2><p data-x='!'>a <q>b <q>c</q></q></p><h2>Two</h2></div>" ++
+        "<ol><li>d<ol><li>e</li></ol></li></ol>",
+        \\div { counter-reset: part }
+        \\h2 { counter-increment: part }
+        \\h2::before { content: counter(part, upper-roman) ". " / "spoken" }
+        \\h2:last-of-type:after { content: " (" counter(part) " of " counter(never) ")"; display: block; font-style: italic }
+        \\p:after { content: attr(data-x) }
+        \\ol { counter-reset: n } li { counter-increment: n } li::marker { content: counters(n, ".") ")"; color: #010101 }
+    );
+    defer b.deinit();
+    try testing.expectEqualStrings("I. One", textOf(&b, 0));
+    try testing.expectEqualStrings("a \u{201C}b \u{2018}c\u{2019}\u{201D}!", textOf(&b, 1));
+    try testing.expectEqualStrings("II. Two", textOf(&b, 2));
+    try testing.expectEqualStrings("(2 of 0)", textOf(&b, 3));
+    try testing.expect(b.blocks[0].runs[0].generated);
+    try testing.expect(!b.blocks[0].runs[b.blocks[0].runs.len - 1].generated);
+    try testing.expect(b.blocks[3].runs[0].generated and b.blocks[3].runs[0].italic);
+    try testing.expectEqualStrings("1)", b.blocks[4].marker);
+    try testing.expectEqualStrings("1.1)", b.blocks[5].marker);
+    try testing.expectEqual(blocks.style.Color{ .r = 1, .g = 1, .b = 1 }, b.blocks[5].marker_style.?.color.?);
+}
+
+test "markers without a ::marker rule" {
+    var b = try blocksOf("", "<ul><li>a<p>b</p></li></ul><ol start='4'><li><p>c</p></li></ol>", "");
+    defer b.deinit();
+    try testing.expectEqualStrings("\u{2022}", b.blocks[0].marker);
+    try testing.expectEqualStrings("", b.blocks[1].marker);
+    try testing.expectEqualStrings("4.", b.blocks[2].marker);
+}
+
+test "first letters and lines" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<div class='c'><p>\u{201C}Once<em> upon</em></p><p>more</p></div><p class='c'>e</p>",
+        \\.c::first-letter { font-size: 3em; float: left; color: #020202 }
+        \\.c:first-line { text-transform: uppercase }
+    );
+    defer b.deinit();
+    const first = b.blocks[0];
+    // The quotation mark goes with the letter.
+    try testing.expectEqual(4, first.first_letter.?.end - first.start);
+    try testing.expectEqual(.left, first.first_letter.?.box.float);
+    try testing.expectEqual(3, first.runs[0].font_size);
+    try testing.expectEqual(first.first_letter.?.end, first.runs[0].end);
+    try testing.expectEqual(1, first.runs[1].font_size);
+    try testing.expectEqual(.uppercase, first.first_line.?.text_transform);
+    // Only the first block of the element.
+    try testing.expectEqual(null, b.blocks[1].first_letter);
+    try testing.expectEqual(null, b.blocks[1].first_line);
+    try testing.expectEqual(3, b.blocks[2].runs[0].font_size);
+}
+
+test "generated content is bounded" {
+    var sheet: std.ArrayList(u8) = .empty;
+    defer sheet.deinit(testing.allocator);
+    try sheet.appendSlice(testing.allocator, "p::before { content: '");
+    try sheet.appendNTimes(testing.allocator, 'x', 100_000);
+    try sheet.appendSlice(testing.allocator, "' }");
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    for (0..100) |_| try body.appendSlice(testing.allocator, "<p>a</p>");
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", body.items, sheet.items);
+    defer b.deinit();
+    try testing.expectEqual(100, b.blocks.len);
+    try testing.expect(b.text.len < 300_000);
+}
+
+test "saved positions leave generated text out" {
+    const position = @import("position.zig");
+    const bytes = try bookOf("<link rel='stylesheet' href='s.css'/>", "<h2>One</h2><p>two three</p>", "h2::before { content: 'Chapter ' } p::before { content: 'x ' }");
+    defer testing.allocator.free(bytes);
+    var p = try Publication.open(testing.allocator, bytes, .{}, null);
+    defer p.deinit();
+    var b = try p.blocks(testing.allocator, 0, null);
+    defer b.deinit();
+    const offset: u32 = @intCast(std.mem.indexOf(u8, b.text, "three").?);
+    var point = try position.capture(testing.allocator, &p, 0, &b, offset, .forward);
+    defer point.deinit(testing.allocator);
+    try testing.expectEqualStrings("Onetwo", point.before);
+    try testing.expectEqualStrings("three", point.after);
+    const found = (try position.resolve(testing.allocator, &p, point)).?;
+    try testing.expectEqual(offset, found.offset);
+    try testing.expectEqual(.exact, found.quality);
+}
+
 fn buildOnce(gpa: std.mem.Allocator, p: *Publication) !void {
     var b = try p.blocks(gpa, 0, null);
     b.deinit();

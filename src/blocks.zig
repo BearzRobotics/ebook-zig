@@ -69,6 +69,9 @@ pub const Run = struct {
     background: ?style.Color = null,
     no_wrap: bool = false,
     bidi: style.layout.UnicodeBidi = .normal,
+    /// From a style sheet (`::before`, `::after` or `<q>`'s quotation marks),
+    /// not from the book's own words.
+    generated: bool = false,
 };
 
 /// A font the book brings, from `@font-face`: `Publication.read` of
@@ -158,7 +161,20 @@ pub const Block = struct {
     lang: []const u8 = "",
     /// The note this block is part of, as an index into `Blocks.notes`.
     note: ?u32 = null,
+    /// What to put before a list item: a bullet or number, or what
+    /// `::marker` says. Not part of `text`.
+    marker: []const u8 = "",
+    /// The `::marker` style, where the book gives one.
+    marker_style: ?*const style.Computed = null,
+    /// The `::first-line` style: what fits on the first line is only known
+    /// once the text is laid out.
+    first_line: ?*const style.Computed = null,
+    /// A `::first-letter`: the runs before `end` already look it, and its box
+    /// says whether it is floated, as a drop capital is.
+    first_letter: ?FirstLetter = null,
 };
+
+pub const FirstLetter = struct { end: u32, box: style.Box };
 
 pub const Anchor = struct { id: []const u8, offset: u32 };
 
@@ -215,6 +231,9 @@ const max_sheet_bytes = 2 << 20;
 const max_sheet_read = 8 << 20;
 /// Linked sheets that fail to read; each may cost what it claims to hold.
 const max_sheet_failures = 4;
+/// Text the style sheets of one document may add.
+const max_generated = 1 << 18;
+const max_counters = 256;
 const OOM = mem.Allocator.Error;
 
 pub fn build(gpa: mem.Allocator, p: *Publication, resource: u32, diag: ?*Diagnostic) Error!Blocks {
@@ -268,6 +287,8 @@ const Shape = struct {
     made: ?*bool = null,
     interrupted: ?*bool = null,
     lang: []const u8 = "",
+    marker: []const u8 = "",
+    marker_style: ?*const style.Computed = null,
 };
 
 const Counter = struct {
@@ -275,6 +296,9 @@ const Counter = struct {
     /// `<ol reversed>`.
     down: bool = false,
 };
+
+/// A CSS counter, and how deep the element that made it is.
+const Instance = struct { name: []const u8, value: i64, depth: u32 };
 
 /// What an element hands to its children.
 const Context = struct {
@@ -333,6 +357,13 @@ const Builder = struct {
     cells: std.ArrayList(Cell) = .empty,
     notes: std.ArrayList(Note) = .empty,
     containers: std.ArrayList(Container) = .empty,
+    counters: std.ArrayList(Instance) = .empty,
+    quote_level: u32 = 0,
+    generated_bytes: usize = 0,
+    generating: bool = false,
+    /// `::first-letter` and `::first-line` waiting for text.
+    pending_letter: ?*const style.Computed = null,
+    pending_line: ?*const style.Computed = null,
     families: std.StringHashMapUnmanaged([]const u8) = .empty,
     fonts: std.ArrayList(Font) = .empty,
     /// The case-folded family of each of `fonts`.
@@ -597,6 +628,9 @@ const Builder = struct {
         }
         in.computed = computed;
         if (depth == 0) in.root_size = computed.font_size;
+        // What the children make is gone when this element ends.
+        defer b.leaveCounters(depth);
+        try b.count(computed, depth);
         if (computed.atomic) in.decoration = .{};
         in.decoration = in.decoration.with(computed);
         // On a cell it places the cell's content, not a run within the line.
@@ -697,11 +731,15 @@ const Builder = struct {
                     shape.ordinal = n.next;
                     n.next = if (n.down) n.next -| 1 else n.next +| 1;
                 }
+                if (shape.ordinal) |n| try b.setCounter("list-item", n, depth);
+                try b.listMarker(node, &shape, computed, in.root_size, depth);
             } else if (outer.shape.kind == .list_item) {
                 // The item's first block is the item.
                 shape.kind = .list_item;
                 shape.ordinal = outer.shape.ordinal;
                 shape.made = outer.shape.made;
+                shape.marker = outer.shape.marker;
+                shape.marker_style = outer.shape.marker_style;
             }
             if (mem.eql(u8, name, "tr")) {
                 shape.kind = .table_row;
@@ -740,6 +778,18 @@ const Builder = struct {
             in.note = @intCast(noted.?);
         };
 
+        // The element's own first letter and line, and what they stand in for.
+        var letter: ?*const style.Computed = null;
+        var line: ?*const style.Computed = null;
+        const letter_before = b.pending_letter;
+        const line_before = b.pending_line;
+        if (block) {
+            if (try b.sheets.computePseudo(b.gpa, node, .first_letter, computed, in.root_size)) |c| letter = try b.publish(c);
+            if (try b.sheets.computePseudo(b.gpa, node, .first_line, computed, in.root_size)) |c| line = try b.publish(c);
+            if (letter != null) b.pending_letter = letter;
+            if (line != null) b.pending_line = line;
+        }
+        try b.generate(node, .before, in, depth);
         const siblings = try b.elementsOf(el);
         var index: usize = 0;
         for (el.children) |child| switch (child) {
@@ -751,13 +801,304 @@ const Builder = struct {
             },
             else => {},
         };
+        try b.generate(node, .after, in, depth);
         if (cell) |i| b.cells.items[i].end = @intCast(b.text.items.len);
         if (block) {
             try b.close();
+            // With no text here, an outer one still waits; once text has
+            // taken this one, that was the outer one's first too.
+            if (letter != null) b.pending_letter = if (b.pending_letter == letter) letter_before else null;
+            if (line != null) b.pending_line = if (b.pending_line == line) line_before else null;
             if (computed.break_after == .page) b.page_break = true;
         }
         if (noted) |i| b.notes.items[i].end = @intCast(b.blocks.items.len);
         if (boxed) |i| b.containers.items[i].end = @intCast(b.blocks.items.len);
+    }
+
+    /// A computed style as it may be handed out.
+    fn plainStyle(b: *Builder, computed: style.Computed) OOM!style.Computed {
+        var out = computed;
+        out.font_family = try b.intern(out.font_family);
+        out.typography.list_style_string = try b.intern(out.typography.list_style_string);
+        out.custom = null;
+        out.quotes = null;
+        out.content = null;
+        out.counter_reset = null;
+        out.counter_set = null;
+        out.counter_increment = null;
+        return out;
+    }
+
+    fn publish(b: *Builder, computed: style.Computed) OOM!*const style.Computed {
+        const out = try b.a.create(style.Computed);
+        out.* = try b.plainStyle(computed);
+        return out;
+    }
+
+    // ------------------------------------------------------- counters
+
+    /// The counter of this name that is in force, if there is one.
+    fn counterNamed(b: *Builder, name: []const u8) ?*Instance {
+        var i = b.counters.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (mem.eql(u8, b.counters.items[i].name, name)) return &b.counters.items[i];
+        }
+        return null;
+    }
+
+    /// `counter-reset`: a new counter for the element, its descendants and the
+    /// siblings after it. One a sibling made is taken over.
+    fn resetCounter(b: *Builder, name: []const u8, value: i64, depth: u32) OOM!void {
+        if (b.counterNamed(name)) |found| if (found.depth == depth) {
+            found.value = value;
+            return;
+        };
+        if (b.counters.items.len >= max_counters) return;
+        try b.counters.append(b.temp, .{ .name = try b.temp.dupe(u8, name[0..@min(name.len, 64)]), .value = value, .depth = depth });
+    }
+
+    fn setCounter(b: *Builder, name: []const u8, value: i64, depth: u32) OOM!void {
+        if (b.counterNamed(name)) |found| found.value = value else try b.resetCounter(name, value, depth);
+    }
+
+    /// The names and numbers of a counter property; a name without one has
+    /// `otherwise`.
+    fn counterList(b: *Builder, value: ?[]const css.Value, otherwise: i64, comptime kind: enum { reset, set, increment }, depth: u32) OOM!void {
+        const list = value orelse return;
+        var name: ?[]const u8 = null;
+        for (0..list.len + 1) |i| {
+            const v: ?css.Value = if (i < list.len) list[i] else null;
+            if (v != null and v.? == .token and v.?.token.type == .whitespace) continue;
+            const number: ?i64 = if (v != null and v.? == .token and v.?.token.type == .number and v.?.token.integer) @intFromFloat(std.math.clamp(v.?.token.number, -1e9, 1e9)) else null;
+            if (name) |n| {
+                const amount = number orelse otherwise;
+                switch (kind) {
+                    .reset => try b.resetCounter(n, amount, depth),
+                    .set => try b.setCounter(n, amount, depth),
+                    .increment => {
+                        if (b.counterNamed(n) == null) try b.resetCounter(n, 0, depth);
+                        if (b.counterNamed(n)) |found| found.value +|= amount;
+                    },
+                }
+                name = null;
+                if (number != null) continue;
+            }
+            const word = v orelse break;
+            if (word != .token or word.token.type != .ident or std.ascii.eqlIgnoreCase(word.token.value, "none")) break;
+            name = word.token.value;
+        }
+    }
+
+    fn count(b: *Builder, computed: style.Computed, depth: u32) OOM!void {
+        try b.counterList(computed.counter_reset, 0, .reset, depth);
+        try b.counterList(computed.counter_increment, 1, .increment, depth);
+        try b.counterList(computed.counter_set, 0, .set, depth);
+    }
+
+    fn leaveCounters(b: *Builder, depth: u32) void {
+        while (b.counters.items.len != 0 and b.counters.items[b.counters.items.len - 1].depth > depth) _ = b.counters.pop();
+    }
+
+    // ------------------------------------------------ generated content
+
+    /// The quotation mark of a depth: from `quotes`, or the English pair.
+    fn quote(computed: style.Computed, level: u32, closing: bool) []const u8 {
+        const written = computed.quotes orelse {
+            if (level == 0) return if (closing) "\u{201D}" else "\u{201C}";
+            return if (closing) "\u{2019}" else "\u{2018}";
+        };
+        var pairs: usize = 0;
+        for (written) |v| {
+            if (v == .token and v.token.type == .string) pairs += 1;
+        }
+        pairs /= 2;
+        if (pairs == 0) return "";
+        var wanted = @min(level, pairs - 1) * 2 + @intFromBool(closing);
+        for (written) |v| {
+            if (v != .token or v.token.type != .string) continue;
+            if (wanted == 0) return v.token.value;
+            wanted -= 1;
+        }
+        return "";
+    }
+
+    /// The text `content` asks for; null for `none`, `normal` or nothing
+    /// that can be read.
+    fn contentText(b: *Builder, el: *const xmldoc.Element, computed: style.Computed) OOM!?[]const u8 {
+        const list = computed.content orelse return null;
+        var out: std.ArrayList(u8) = .empty;
+        var any = false;
+        for (list) |v| {
+            if (out.items.len >= max_generated) break;
+            switch (v) {
+                .token => |t| switch (t.type) {
+                    .string => {
+                        any = true;
+                        try out.appendSlice(b.temp, t.value[0..@min(t.value.len, max_generated)]);
+                    },
+                    .ident => {
+                        const open = std.ascii.eqlIgnoreCase(t.value, "open-quote");
+                        const close_ = std.ascii.eqlIgnoreCase(t.value, "close-quote");
+                        const silent_open = std.ascii.eqlIgnoreCase(t.value, "no-open-quote");
+                        const silent_close = std.ascii.eqlIgnoreCase(t.value, "no-close-quote");
+                        if (close_ or silent_close) b.quote_level -|= 1;
+                        if (open) try out.appendSlice(b.temp, quote(computed, b.quote_level, false));
+                        if (close_) try out.appendSlice(b.temp, quote(computed, b.quote_level, true));
+                        if (open or silent_open) b.quote_level +|= 1;
+                        if (open or close_ or silent_open or silent_close) any = true;
+                    },
+                    // What follows is a description for speech.
+                    .delim => if (mem.eql(u8, t.value, "/")) break,
+                    else => {},
+                },
+                .group => |g| {
+                    if (g.open != .function) continue;
+                    var parts: [3]css.Value = undefined;
+                    var n: usize = 0;
+                    for (g.values) |inner| {
+                        if (inner == .token and (inner.token.type == .whitespace or inner.token.type == .comma)) continue;
+                        if (n == parts.len) break;
+                        parts[n] = inner;
+                        n += 1;
+                    }
+                    if (n == 0 or parts[0] != .token) continue;
+                    const name = parts[0].token.value;
+                    if (std.ascii.eqlIgnoreCase(g.name, "attr")) {
+                        const value = el.attr(name) orelse "";
+                        any = true;
+                        try out.appendSlice(b.temp, value[0..@min(value.len, max_generated)]);
+                        continue;
+                    }
+                    const all = std.ascii.eqlIgnoreCase(g.name, "counters");
+                    if (!all and !std.ascii.eqlIgnoreCase(g.name, "counter")) continue;
+                    any = true;
+                    const style_at: usize = if (all) 2 else 1;
+                    const kind = if (n > style_at) style.layout.enumValue(style.layout.ListType, parts[style_at]) orelse .decimal else .decimal;
+                    const between_ = if (all and n > 1 and parts[1] == .token) parts[1].token.value else "";
+                    var buffer: [32]u8 = undefined;
+                    var written = false;
+                    if (all) {
+                        for (b.counters.items) |c| {
+                            if (!mem.eql(u8, c.name, name) or out.items.len >= max_generated) continue;
+                            if (written) try out.appendSlice(b.temp, between_[0..@min(between_.len, 64)]);
+                            try out.appendSlice(b.temp, style.layout.counter(&buffer, kind, c.value));
+                            written = true;
+                        }
+                    }
+                    // A counter that was never made counts from zero.
+                    if (!written) try out.appendSlice(b.temp, style.layout.counter(&buffer, kind, if (b.counterNamed(name)) |c| c.value else 0));
+                },
+            }
+        }
+        return if (any) out.items else null;
+    }
+
+    /// The text of `::before` or `::after`.
+    fn generate(b: *Builder, node: *const style.selector.Node, pseudo: style.selector.Pseudo, outer: Context, depth: u32) OOM!void {
+        const computed = try b.sheets.computePseudo(b.gpa, node, pseudo, outer.computed, outer.root_size) orelse return;
+        if (computed.display == .none) return;
+        // It counts as a child of the element.
+        defer b.leaveCounters(depth + 1);
+        try b.count(computed, depth + 1);
+        const whole = try b.contentText(node.element, computed) orelse return;
+        const text = whole[0..@min(whole.len, max_generated - b.generated_bytes)];
+        b.generated_bytes += text.len;
+        if (text.len == 0) return;
+
+        var in = outer;
+        in.computed = computed;
+        if (computed.atomic) in.decoration = .{};
+        in.decoration = in.decoration.with(computed);
+        const block = computed.display != .@"inline" and !in.in_row;
+        if (block) {
+            try b.close();
+            if (computed.break_before == .page) b.page_break = true;
+            in.shape = .{ .style = computed, .level = in.list_depth, .lang = in.lang };
+            in.vertical_align = .baseline;
+            in.script_level = 0;
+            in.background = null;
+        } else {
+            if (computed.vertical_align != .baseline) in.vertical_align = computed.vertical_align;
+            if (computed.box.background_color) |c| in.background = c;
+        }
+        b.generating = true;
+        defer b.generating = false;
+        try b.add(text, in);
+        if (block) {
+            try b.close();
+            if (computed.break_after == .page) b.page_break = true;
+        }
+    }
+
+    fn listMarker(b: *Builder, node: *const style.selector.Node, shape: *Shape, computed: style.Computed, root_size: f32, depth: u32) OOM!void {
+        const own = try b.sheets.computePseudo(b.gpa, node, .marker, computed, root_size);
+        var buffer: [32]u8 = undefined;
+        const typography = if (own) |c| c.typography else computed.typography;
+        var text: []const u8 = style.marker(&buffer, typography.list_style_type, typography.list_style_string, shape.ordinal);
+        if (own) |c| {
+            shape.marker_style = try b.publish(c);
+            defer b.leaveCounters(depth + 1);
+            try b.count(c, depth + 1);
+            if (c.content != null) text = try b.contentText(node.element, c) orelse "";
+        }
+        shape.marker = try b.intern(text[0..@min(text.len, 256)]);
+    }
+
+    /// Styles the first letter of the block about to be closed, with the
+    /// punctuation around it, by splitting its runs.
+    fn firstLetter(b: *Builder, block: *Block, computed: *const style.Computed) OOM!void {
+        const text = b.text.items[block.start..block.end];
+        var i: usize = 0;
+        var letter = false;
+        var end: usize = 0;
+        while (i < text.len) {
+            const from = i;
+            const cp = shown.decode(text, &i);
+            const punctuation = isPunctuation(cp);
+            const mark = cp >= 0x300 and cp <= 0x36f;
+            if (!letter) {
+                if (cp == ' ' or cp == '\n' or cp == '\t') {
+                    if (from == 0) continue;
+                    break;
+                }
+                if (!punctuation) letter = true;
+            } else if (!punctuation and !mark) break;
+            end = i;
+        }
+        if (!letter) return;
+        const split: u32 = block.start + @as(u32, @intCast(end));
+        block.first_letter = .{ .end = split, .box = computed.box };
+        var n: usize = 0;
+        while (n < b.runs.items.len and b.runs.items[n].start < split) : (n += 1) {}
+        if (n == 0) return;
+        if (b.runs.items[n - 1].end > split) {
+            var rest = b.runs.items[n - 1];
+            rest.start = split;
+            b.runs.items[n - 1].end = split;
+            try b.runs.insert(b.temp, n, rest);
+        }
+        const family = try b.intern(computed.font_family);
+        for (b.runs.items[0..n]) |*run| {
+            run.bold = computed.font_weight >= 600;
+            run.italic = computed.italic;
+            run.font_size = computed.font_size;
+            run.font_family = family;
+            run.font = try b.chooseFont(family, computed.font_weight, computed.italic);
+            run.color = computed.color;
+            run.transform = computed.text_transform;
+            run.typography = (try b.plainStyle(computed.*)).typography;
+            run.decoration = run.decoration.with(computed.*);
+            if (computed.box.background_color) |c| run.background = c;
+        }
+    }
+
+    fn isPunctuation(cp: u21) bool {
+        return switch (cp) {
+            '!'...'/', ':'...'@', '['...'`', '{'...'~' => true,
+            0xa1, 0xa7, 0xab, 0xb6, 0xb7, 0xbb, 0xbf, 0x2010...0x2027, 0x2030...0x205e, 0x3001...0x3003, 0x3008...0x3011 => true,
+            else => false,
+        };
     }
 
     /// Ids inside what is not shown still lead to the place, and notes there
@@ -881,19 +1222,21 @@ const Builder = struct {
             .runs = &.{},
             .lang = shape.lang,
             .note = in.note,
+            .marker = shape.marker,
+            .marker_style = shape.marker_style,
         };
         if (kind == .list_item) if (shape.made) |made| {
             if (made.*) {
                 out.kind = .paragraph;
                 out.ordinal = null;
+                out.marker = "";
+                out.marker_style = null;
             }
             made.* = true;
         };
         out.style.break_before = if (b.page_break) .page else if (shape.style.break_before == .page) .auto else shape.style.break_before;
         if (shape.style.break_after == .page) out.style.break_after = .auto;
-        out.style.font_family = try b.intern(out.style.font_family);
-        out.style.custom = null;
-        out.style.typography.list_style_string = try b.intern(out.style.typography.list_style_string);
+        out.style = try b.plainStyle(out.style);
         b.page_break = false;
         if (shape.interrupted) |i| i.* = false;
         return out;
@@ -928,6 +1271,14 @@ const Builder = struct {
         }
         while (b.runs.items.len != 0 and b.runs.items[b.runs.items.len - 1].start >= block.end) _ = b.runs.pop();
         if (b.runs.items.len != 0) b.runs.items[b.runs.items.len - 1].end = block.end;
+        if (b.pending_line) |line| {
+            block.first_line = line;
+            b.pending_line = null;
+        }
+        if (b.pending_letter) |letter| {
+            try b.firstLetter(&block, letter);
+            b.pending_letter = null;
+        }
         for (b.cells.items) |*c| {
             c.start = @min(c.start, block.end);
             c.end = @min(c.end, block.end);
@@ -981,7 +1332,8 @@ const Builder = struct {
                 if (last != '\n' and last != '\t' and last != ' ') {
                     // The space belongs to the run before it, unless that
                     // would stretch a link.
-                    if (b.runs.items[b.runs.items.len - 1].link != null) try b.style_(in);
+                    const previous = b.runs.items[b.runs.items.len - 1];
+                    if (previous.link != null or previous.generated != b.generating) try b.style_(in);
                     try b.text.append(b.a, ' ');
                     b.runs.items[b.runs.items.len - 1].end = @intCast(b.text.items.len);
                 }
@@ -1037,6 +1389,7 @@ const Builder = struct {
             .background = in.background,
             .no_wrap = c.no_wrap,
             .bidi = in.bidi,
+            .generated = b.generating,
         };
         if (b.runs.items.len != 0) {
             const last = b.runs.items[b.runs.items.len - 1];
@@ -1045,7 +1398,8 @@ const Builder = struct {
                 last.transform == run.transform and last.direction == run.direction and last.lang.ptr == run.lang.ptr and last.noteref == run.noteref and
                 last.script_level == run.script_level and std.meta.eql(last.vertical_align, run.vertical_align) and
                 std.meta.eql(last.decoration, run.decoration) and std.meta.eql(last.typography, run.typography) and
-                std.meta.eql(last.background, run.background) and last.no_wrap == run.no_wrap and last.bidi == run.bidi) return;
+                std.meta.eql(last.background, run.background) and last.no_wrap == run.no_wrap and last.bidi == run.bidi and
+                last.generated == run.generated) return;
         }
         try b.runs.append(b.temp, run);
     }

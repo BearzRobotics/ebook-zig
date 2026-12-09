@@ -42,3 +42,9 @@ Points made from the text rc.5 gives, resolved with the code of this
 decision, all came out `exact` and on the same words: 3,930 in 268 books of
 the maintainer's, 11,483 in 781 from Project Gutenberg, and 1,796 in 136 from
 MobileRead, 6 of which are now read from their KF8 half instead.
+
+## Generated text
+Since 2026-12-08, text that style sheets add (`::before`, `::after`, quotation
+marks) is left out of what a position records and matches, so that it does not
+move when the library learns more CSS. Positions made from rc.5's text were all
+still found on the same words (3930 of 3930, private library).

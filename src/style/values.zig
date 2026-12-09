@@ -388,12 +388,21 @@ pub fn angle(v: css.Value) ?f64 {
 
 /// A colour; null for what is not one. `currentcolor` is left to the caller.
 pub fn color(v: css.Value) ?Color {
+    return colorAt(v, 0);
+}
+
+/// Colours inside colours (mixes, relative colours) go this deep.
+const color_depth = 8;
+
+fn colorAt(v: css.Value, depth: u32) ?Color {
+    if (depth > color_depth) return null;
     switch (v) {
-        .group => |g| return colorFunction(g),
+        .group => |g| return colorFunctionAt(g, depth, false),
         .token => |t| {
             if (t.type == .hash) return hex(t.value);
             if (t.type != .ident or t.value.len > 32) return null;
             if (std.ascii.eqlIgnoreCase(t.value, "transparent")) return .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+            if (systemColor(t.value)) |sys| return sys;
             var buffer: [32]u8 = undefined;
             const name = std.ascii.lowerString(&buffer, t.value);
             const found = std.sort.binarySearch(@TypeOf(named[0]), &named, name, struct {
@@ -578,12 +587,29 @@ fn fromOklab(lab: [3]f64, alpha: f64) Color {
     return fromXyz(multiply(lms_to_xyz, lms), alpha);
 }
 
-fn colorFunction(g: *const css.Group) ?Color {
+fn colorFunctionAt(g: *const css.Group, depth: u32, from_origin: bool) ?Color {
     if (g.open != .function) return null;
+    var first: usize = 0;
+    while (first < g.values.len and g.values[first] == .token and g.values[first].token.type == .whitespace) first += 1;
+    const relative_form = !from_origin and first < g.values.len and isIdent(g.values[first], "from");
+    if (std.ascii.eqlIgnoreCase(g.name, "color-mix")) return colorMix(g, depth);
+    if (std.ascii.eqlIgnoreCase(g.name, "light-dark")) return lightDark(g, depth);
+    if (std.ascii.eqlIgnoreCase(g.name, "alpha")) return alphaOf(g, depth);
+    if (std.ascii.eqlIgnoreCase(g.name, "contrast-color")) return contrastColor(g, depth);
+    if (std.ascii.eqlIgnoreCase(g.name, "color")) return if (relative_form) relativeColor(g, .srgb, true, depth) else colorSpaceFunction(g);
     const Kind = enum { rgb, rgba, hsl, hsla, hwb, lab, lch, oklab, oklch };
     const kind: Kind = for (std.enums.values(Kind)) |k| {
         if (std.ascii.eqlIgnoreCase(g.name, @tagName(k))) break k;
     } else return null;
+    if (relative_form) return relativeColor(g, switch (kind) {
+        .rgb, .rgba => .srgb,
+        .hsl, .hsla => .hsl,
+        .hwb => .hwb,
+        .lab => .lab,
+        .lch => .lch,
+        .oklab => .oklab,
+        .oklch => .oklch,
+    }, false, depth);
     const c = channels(g, switch (kind) {
         .hsl, .hsla, .hwb => 0,
         .lch, .oklch => 2,
@@ -616,6 +642,598 @@ fn colorFunction(g: *const css.Group) ?Color {
             return if (ok) fromOklab(lab, alpha) else fromLab(lab, alpha);
         },
     }
+}
+
+// ------------------------------------------------- colour spaces and mixing
+
+const Space = enum { srgb, srgb_linear, display_p3, a98_rgb, prophoto_rgb, rec2020, xyz, xyz_d50, xyz_d65, lab, lch, oklab, oklch, hsl, hwb };
+
+const space_names = [_]struct { []const u8, Space }{
+    .{ "srgb", .srgb },                 .{ "srgb-linear", .srgb_linear }, .{ "display-p3", .display_p3 }, .{ "a98-rgb", .a98_rgb },
+    .{ "prophoto-rgb", .prophoto_rgb }, .{ "rec2020", .rec2020 },         .{ "xyz", .xyz },               .{ "xyz-d50", .xyz_d50 },
+    .{ "xyz-d65", .xyz_d65 },           .{ "lab", .lab },                 .{ "lch", .lch },               .{ "oklab", .oklab },
+    .{ "oklch", .oklch },               .{ "hsl", .hsl },                 .{ "hwb", .hwb },
+};
+
+fn spaceNamed(name: []const u8) ?Space {
+    for (space_names) |s| if (std.ascii.eqlIgnoreCase(name, s[0])) return s[1];
+    return null;
+}
+
+fn inverse(m: Matrix) Matrix {
+    const a = m[0][0];
+    const b = m[0][1];
+    const c = m[0][2];
+    const d = m[1][0];
+    const e = m[1][1];
+    const f = m[1][2];
+    const g = m[2][0];
+    const h = m[2][1];
+    const i = m[2][2];
+    const det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    return .{
+        .{ (e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det },
+        .{ (f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det },
+        .{ (d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det },
+    };
+}
+
+fn product(a: Matrix, b: Matrix) Matrix {
+    var out: Matrix = undefined;
+    for (0..3) |i| for (0..3) |j| {
+        out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+    };
+    return out;
+}
+
+// Linear light to XYZ with a D65 white, from CSS Color 4 §10.
+const srgb_to_xyz: Matrix = .{
+    .{ 0.41239079926595934, 0.357584339383878, 0.1804807884018343 },
+    .{ 0.21263900587151027, 0.715168678767756, 0.07219231536073371 },
+    .{ 0.01933081871559182, 0.11919477979462598, 0.9505321522496607 },
+};
+const p3_to_xyz: Matrix = .{
+    .{ 0.4865709486482162, 0.26566769316909306, 0.1982172852343625 },
+    .{ 0.2289745640697488, 0.6917385218365064, 0.079286914093745 },
+    .{ 0.0, 0.04511338185890264, 1.043944368900976 },
+};
+const a98_to_xyz: Matrix = .{
+    .{ 0.5766690429101305, 0.1855582379065463, 0.1882286462349947 },
+    .{ 0.29734497525053605, 0.6273635662554661, 0.0752914584939978 },
+    .{ 0.02703136138641234, 0.07068885253582723, 0.9913375368376388 },
+};
+const rec2020_to_xyz: Matrix = .{
+    .{ 0.6369580483012914, 0.14461690358620832, 0.1688809751641721 },
+    .{ 0.2627002120112671, 0.6779980715188708, 0.05930171646986196 },
+    .{ 0.0, 0.028072693049087428, 1.0609850577107909 },
+};
+// With a D50 white, to be adapted.
+const prophoto_to_xyz_d50: Matrix = .{
+    .{ 0.7977604896723027, 0.13518583717574031, 0.0313493495815248 },
+    .{ 0.2880711282292934, 0.7118432178101014, 0.00008565396060525902 },
+    .{ 0.0, 0.0, 0.8251046025104601 },
+};
+const d65_to_d50: Matrix = inverse(d50_to_d65);
+const xyz_to_oklms: Matrix = .{
+    .{ 0.8190224379967030, 0.3619062600528904, -0.1288737815209879 },
+    .{ 0.0329836539323885, 0.9292868615863434, 0.0361446663506424 },
+    .{ 0.0481771893596242, 0.2642395317527308, 0.6335478284694309 },
+};
+const lms_to_oklab: Matrix = .{
+    .{ 0.2104542683093140, 0.7936177747023054, -0.0040720430116193 },
+    .{ 1.9779985324311684, -2.4285922420485799, 0.4505937096174110 },
+    .{ 0.0259040424655478, 0.7827717124575296, -0.8086757549230774 },
+};
+
+fn rgbMatrix(space: Space) Matrix {
+    return switch (space) {
+        .display_p3 => p3_to_xyz,
+        .a98_rgb => a98_to_xyz,
+        .rec2020 => rec2020_to_xyz,
+        .prophoto_rgb => product(d50_to_d65, prophoto_to_xyz_d50),
+        else => srgb_to_xyz,
+    };
+}
+
+fn decode(space: Space, v: f64) f64 {
+    const m = @abs(v);
+    const out: f64 = switch (space) {
+        .srgb, .display_p3 => if (m <= 0.04045) m / 12.92 else std.math.pow(f64, (m + 0.055) / 1.055, 2.4),
+        .a98_rgb => std.math.pow(f64, m, 563.0 / 256.0),
+        .prophoto_rgb => if (m <= 16.0 / 512.0) m / 16 else std.math.pow(f64, m, 1.8),
+        .rec2020 => if (m < 0.018053968510807 * 4.5) m / 4.5 else std.math.pow(f64, (m + 0.09929682680944) / 1.09929682680944, 1.0 / 0.45),
+        else => m,
+    };
+    return if (v < 0) -out else out;
+}
+
+fn encode(space: Space, v: f64) f64 {
+    const m = @abs(v);
+    const out: f64 = switch (space) {
+        .srgb, .display_p3 => if (m > 0.0031308) 1.055 * std.math.pow(f64, m, 1.0 / 2.4) - 0.055 else 12.92 * m,
+        .a98_rgb => std.math.pow(f64, m, 256.0 / 563.0),
+        .prophoto_rgb => if (m >= 1.0 / 512.0) std.math.pow(f64, m, 1.0 / 1.8) else 16 * m,
+        .rec2020 => if (m >= 0.018053968510807) 1.09929682680944 * std.math.pow(f64, m, 0.45) - 0.09929682680944 else 4.5 * m,
+        else => m,
+    };
+    return if (v < 0) -out else out;
+}
+
+fn isRgb(space: Space) bool {
+    return switch (space) {
+        .srgb, .srgb_linear, .display_p3, .a98_rgb, .prophoto_rgb, .rec2020 => true,
+        else => false,
+    };
+}
+
+fn labToXyz(lab: [3]f64) [3]f64 {
+    const kappa = 24389.0 / 27.0;
+    const epsilon = 216.0 / 24389.0;
+    const f1 = (lab[0] + 16) / 116;
+    const f0 = f1 + lab[1] / 500;
+    const f2 = f1 - lab[2] / 200;
+    const x = if (f0 * f0 * f0 > epsilon) f0 * f0 * f0 else (116 * f0 - 16) / kappa;
+    const y = if (lab[0] > kappa * epsilon) f1 * f1 * f1 else lab[0] / kappa;
+    const z = if (f2 * f2 * f2 > epsilon) f2 * f2 * f2 else (116 * f2 - 16) / kappa;
+    return multiply(d50_to_d65, .{ x * d50[0], y * d50[1], z * d50[2] });
+}
+
+fn xyzToLab(xyz: [3]f64) [3]f64 {
+    const kappa = 24389.0 / 27.0;
+    const epsilon = 216.0 / 24389.0;
+    const d = multiply(d65_to_d50, xyz);
+    var f: [3]f64 = undefined;
+    for (&f, d, d50) |*o, v, white| {
+        const t = v / white;
+        o.* = if (t > epsilon) std.math.cbrt(t) else (kappa * t + 16) / 116;
+    }
+    return .{ 116 * f[1] - 16, 500 * (f[0] - f[1]), 200 * (f[1] - f[2]) };
+}
+
+fn oklabToXyz(lab: [3]f64) [3]f64 {
+    var lms = multiply(oklab_to_lms, lab);
+    for (&lms) |*c| c.* = c.* * c.* * c.*;
+    return multiply(lms_to_xyz, lms);
+}
+
+fn xyzToOklab(xyz: [3]f64) [3]f64 {
+    var lms = multiply(xyz_to_oklms, xyz);
+    for (&lms) |*c| c.* = std.math.cbrt(c.*);
+    return multiply(lms_to_oklab, lms);
+}
+
+fn polar(lab: [3]f64, powerless: f64) [3]f64 {
+    const chroma = @sqrt(lab[1] * lab[1] + lab[2] * lab[2]);
+    const hue = if (chroma < powerless) std.math.nan(f64) else @mod(std.math.atan2(lab[2], lab[1]) * 180.0 / std.math.pi, 360);
+    return .{ lab[0], chroma, hue };
+}
+
+fn cartesian(lch: [3]f64) [3]f64 {
+    const h = (if (std.math.isNan(lch[2])) 0 else lch[2]) * std.math.pi / 180.0;
+    return .{ lch[0], lch[1] * @cos(h), lch[1] * @sin(h) };
+}
+
+fn hslOf(rgb: [3]f64) [3]f64 {
+    const hi = @max(rgb[0], rgb[1], rgb[2]);
+    const lo = @min(rgb[0], rgb[1], rgb[2]);
+    const l = (hi + lo) / 2;
+    const d = hi - lo;
+    var h: f64 = std.math.nan(f64);
+    var s: f64 = 0;
+    if (d > 1e-9) {
+        const denominator = 1 - @abs(2 * l - 1);
+        s = if (denominator < 1e-12) 0 else d / denominator;
+        h = if (hi == rgb[0]) (rgb[1] - rgb[2]) / d + (if (rgb[1] < rgb[2]) @as(f64, 6) else 0) else if (hi == rgb[1]) (rgb[2] - rgb[0]) / d + 2 else (rgb[0] - rgb[1]) / d + 4;
+        h *= 60;
+    }
+    return .{ h, s * 100, l * 100 };
+}
+
+/// The coordinates of `xyz` (D65) in `space`; a hue that means nothing is NaN.
+fn fromXyzIn(space: Space, xyz: [3]f64) [3]f64 {
+    switch (space) {
+        .xyz, .xyz_d65 => return xyz,
+        .xyz_d50 => return multiply(d65_to_d50, xyz),
+        .lab => return xyzToLab(xyz),
+        .lch => return polar(xyzToLab(xyz), 0.0015 * 150),
+        .oklab => return xyzToOklab(xyz),
+        .oklch => return polar(xyzToOklab(xyz), 4e-6),
+        .hsl, .hwb => {
+            var rgb = multiply(inverse(srgb_to_xyz), xyz);
+            for (&rgb) |*c| c.* = encode(.srgb, c.*);
+            const hsl = hslOf(rgb);
+            if (space == .hsl) return hsl;
+            const white = @min(rgb[0], rgb[1], rgb[2]) * 100;
+            const black = (1 - @max(rgb[0], rgb[1], rgb[2])) * 100;
+            return .{ if (white + black >= 100 - 1e-6) std.math.nan(f64) else hsl[0], white, black };
+        },
+        else => {
+            var rgb = multiply(inverse(rgbMatrix(space)), xyz);
+            for (&rgb) |*c| c.* = encode(space, c.*);
+            return rgb;
+        },
+    }
+}
+
+/// The XYZ (D65) of coordinates in `space`.
+fn toXyzFrom(space: Space, c: [3]f64) [3]f64 {
+    const clean = [3]f64{ finite(c[0]), finite(c[1]), finite(c[2]) };
+    switch (space) {
+        .xyz, .xyz_d65 => return clean,
+        .xyz_d50 => return multiply(d50_to_d65, clean),
+        .lab => return labToXyz(clean),
+        .lch => return labToXyz(cartesian(clean)),
+        .oklab => return oklabToXyz(clean),
+        .oklch => return oklabToXyz(cartesian(clean)),
+        .hsl => return multiply(srgb_to_xyz, linearOf(hslToRgb(clean[0], clean[1] / 100, clean[2] / 100))),
+        .hwb => {
+            const white = clean[1] / 100;
+            const black = clean[2] / 100;
+            var rgb: [3]f64 = undefined;
+            if (white + black >= 1) {
+                rgb = @splat(white / (white + black));
+            } else {
+                rgb = hslToRgb(clean[0], 1, 0.5);
+                for (&rgb) |*x| x.* = x.* * (1 - white - black) + white;
+            }
+            return multiply(srgb_to_xyz, linearOf(rgb));
+        },
+        else => {
+            var rgb = clean;
+            for (&rgb) |*x| x.* = decode(space, x.*);
+            return multiply(rgbMatrix(space), rgb);
+        },
+    }
+}
+
+fn linearOf(rgb: [3]f64) [3]f64 {
+    var out = rgb;
+    for (&out) |*c| c.* = decode(.srgb, c.*);
+    return out;
+}
+
+fn coordinates(c: Color, space: Space) [3]f64 {
+    const rgb = [3]f64{ @as(f64, @floatFromInt(c.r)) / 255, @as(f64, @floatFromInt(c.g)) / 255, @as(f64, @floatFromInt(c.b)) / 255 };
+    if (space == .srgb) return rgb;
+    if (space == .hsl) return hslOf(rgb);
+    return fromXyzIn(space, multiply(srgb_to_xyz, linearOf(rgb)));
+}
+
+fn colorIn(space: Space, c: [3]f64, alpha: f64) Color {
+    if (space == .srgb) return fromUnit(.{ finite(c[0]), finite(c[1]), finite(c[2]) }, alpha);
+    return fromXyz(toXyzFrom(space, c), alpha);
+}
+
+const HueMethod = enum { shorter, longer, increasing, decreasing };
+
+fn hueIndex(space: Space) ?usize {
+    return switch (space) {
+        .hsl, .hwb => 0,
+        .lch, .oklch => 2,
+        else => null,
+    };
+}
+
+/// Premultiplied interpolation of two colours, `pa` and `pb` of the way.
+fn interpolate(space: Space, method: HueMethod, a: Color, pa: f64, b: Color, pb: f64, alpha_scale: f64) Color {
+    var ca = coordinates(a, space);
+    var cb = coordinates(b, space);
+    const aa = @as(f64, @floatFromInt(a.a)) / 255;
+    const ab = @as(f64, @floatFromInt(b.a)) / 255;
+    // A missing channel takes the other colour's.
+    for (&ca, &cb) |*x, *y| {
+        if (std.math.isNan(x.*) and !std.math.isNan(y.*)) x.* = y.*;
+        if (std.math.isNan(y.*) and !std.math.isNan(x.*)) y.* = x.*;
+    }
+    const alpha = aa * pa + ab * pb;
+    const hue = hueIndex(space);
+    if (hue) |h| if (!std.math.isNan(ca[h])) {
+        var x = @mod(ca[h], 360);
+        var y = @mod(cb[h], 360);
+        const d = y - x;
+        switch (method) {
+            .shorter => if (d > 180) {
+                x += 360;
+            } else if (d < -180) {
+                y += 360;
+            },
+            .longer => if (d > 0 and d < 180) {
+                x += 360;
+            } else if (d > -180 and d <= 0) {
+                y += 360;
+            },
+            .increasing => if (y < x) {
+                y += 360;
+            },
+            .decreasing => if (x < y) {
+                x += 360;
+            },
+        }
+        ca[h] = x;
+        cb[h] = y;
+    };
+    var out: [3]f64 = undefined;
+    for (0..3) |i| {
+        if (hue != null and hue.? == i) {
+            out[i] = ca[i] * pa + cb[i] * pb;
+        } else {
+            const sum = finite(ca[i]) * aa * pa + finite(cb[i]) * ab * pb;
+            out[i] = if (alpha == 0) 0 else sum / alpha;
+        }
+    }
+    return colorIn(space, out, alpha * alpha_scale);
+}
+
+/// The values of a function's argument list with white space dropped, up to
+/// `buffer.len` of them.
+fn nonBlank(values_: []const css.Value, buffer: []css.Value) ?[]const css.Value {
+    var n: usize = 0;
+    for (values_) |v| {
+        if (v == .token and v.token.type == .whitespace) continue;
+        if (n == buffer.len) return null;
+        buffer[n] = v;
+        n += 1;
+    }
+    return buffer[0..n];
+}
+
+fn isIdent(v: css.Value, name: []const u8) bool {
+    return v == .token and v.token.type == .ident and std.ascii.eqlIgnoreCase(v.token.value, name);
+}
+
+fn isComma(v: css.Value) bool {
+    return v == .token and v.token.type == .comma;
+}
+
+/// `color-mix(in <space> [<hue> hue], <colour> [<%>], <colour> [<%>])`.
+fn colorMix(g: *const css.Group, depth: u32) ?Color {
+    var starts: [3]usize = undefined;
+    var ends: [3]usize = undefined;
+    var n: usize = 0;
+    var from: usize = 0;
+    for (g.values, 0..) |v, i| {
+        if (!isComma(v)) continue;
+        if (n == 2) return null;
+        starts[n] = from;
+        ends[n] = i;
+        n += 1;
+        from = i + 1;
+    }
+    if (n != 2) return null;
+    starts[2] = from;
+    ends[2] = g.values.len;
+
+    var buffer: [4]css.Value = undefined;
+    const head = nonBlank(g.values[starts[0]..ends[0]], &buffer) orelse return null;
+    if (head.len != 2 and head.len != 4) return null;
+    if (!isIdent(head[0], "in") or head[1] != .token or head[1].token.type != .ident) return null;
+    const space = spaceNamed(head[1].token.value) orelse return null;
+    var method: HueMethod = .shorter;
+    if (head.len == 4) {
+        if (hueIndex(space) == null or !isIdent(head[3], "hue") or head[2] != .token or head[2].token.type != .ident) return null;
+        method = std.meta.stringToEnum(HueMethod, head[2].token.value) orelse return null;
+    }
+
+    var colors: [2]Color = undefined;
+    var percents: [2]?f64 = .{ null, null };
+    for (0..2) |k| {
+        var item: [3]css.Value = undefined;
+        const parts = nonBlank(g.values[starts[k + 1]..ends[k + 1]], &item) orelse return null;
+        if (parts.len == 0 or parts.len > 2) return null;
+        var found = false;
+        for (parts) |p| {
+            if (p == .token and p.token.type == .percentage) {
+                if (percents[k] != null or p.token.number < 0 or p.token.number > 100) return null;
+                percents[k] = p.token.number;
+            } else {
+                if (found) return null;
+                found = true;
+                colors[k] = colorAt(p, depth + 1) orelse return null;
+            }
+        }
+        if (!found) return null;
+    }
+    var p1: f64 = undefined;
+    var p2: f64 = undefined;
+    if (percents[0] == null and percents[1] == null) {
+        p1 = 50;
+        p2 = 50;
+    } else if (percents[0] == null) {
+        p2 = percents[1].?;
+        p1 = 100 - p2;
+    } else if (percents[1] == null) {
+        p1 = percents[0].?;
+        p2 = 100 - p1;
+    } else {
+        p1 = percents[0].?;
+        p2 = percents[1].?;
+    }
+    const sum = p1 + p2;
+    if (sum <= 0) return null;
+    return interpolate(space, method, colors[0], p1 / sum, colors[1], p2 / sum, if (sum < 100) sum / 100 else 1);
+}
+
+/// A colour component of `color()`: a number, or a percentage of 1.
+fn component(v: css.Value) ?f64 {
+    if (isIdent(v, "none")) return 0;
+    const q = quantity(v, .{}, 0) orelse return null;
+    if (q.angle) return null;
+    if (q.number) |x| return x;
+    if (q.has_percent and !q.has_em) return q.percent / 100;
+    return null;
+}
+
+/// `color(<space> c1 c2 c3 [/ alpha])`.
+fn colorSpaceFunction(g: *const css.Group) ?Color {
+    var buffer: [6]css.Value = undefined;
+    const parts = nonBlank(g.values, &buffer) orelse return null;
+    if (parts.len != 4 and parts.len != 6) return null;
+    if (parts[0] != .token or parts[0].token.type != .ident) return null;
+    const space = spaceNamed(parts[0].token.value) orelse return null;
+    if (!isRgb(space) and space != .xyz and space != .xyz_d50 and space != .xyz_d65) return null;
+    var c: [3]f64 = undefined;
+    for (&c, parts[1..4]) |*o, p| o.* = component(p) orelse return null;
+    var alpha: f64 = 1;
+    if (parts.len == 6) {
+        const slash = parts[4] == .token and parts[4].token.type == .delim and std.mem.eql(u8, parts[4].token.value, "/");
+        if (!slash) return null;
+        alpha = std.math.clamp(finite(component(parts[5]) orelse return null), 0, 1);
+    }
+    return fromXyz(toXyzFrom(space, c), alpha);
+}
+
+fn numberToken(x: f64) css.Value {
+    return .{ .token = .{ .type = .number, .start = 0, .end = 0, .number = x, .integer = @floor(x) == x and @abs(x) < 1e9 } };
+}
+
+/// `v` with the names of channels written as numbers, even inside functions.
+fn substitute(a: std.mem.Allocator, v: css.Value, names: []const []const u8, numbers: []const f64) ?css.Value {
+    switch (v) {
+        .token => |t| {
+            if (t.type == .ident) for (names, numbers) |name, x| {
+                if (std.ascii.eqlIgnoreCase(t.value, name)) return numberToken(x);
+            };
+            return v;
+        },
+        .group => |g| {
+            const out = a.alloc(css.Value, g.values.len) catch return null;
+            for (g.values, out) |item, *o| o.* = substitute(a, item, names, numbers) orelse return null;
+            const copy = a.create(css.Group) catch return null;
+            copy.* = .{ .open = g.open, .name = g.name, .values = out };
+            return .{ .group = copy };
+        },
+    }
+}
+
+/// `rgb(from <colour> r g b / alpha)` and the others: the origin colour's
+/// channels stand for their names (Color 5 §4).
+fn relativeColor(g: *const css.Group, space: Space, is_color: bool, depth: u32) ?Color {
+    var at: usize = 0;
+    while (at < g.values.len and g.values[at] == .token and g.values[at].token.type == .whitespace) at += 1;
+    at += 1; // `from`
+    while (at < g.values.len and g.values[at] == .token and g.values[at].token.type == .whitespace) at += 1;
+    if (at >= g.values.len) return null;
+    const origin = colorAt(g.values[at], depth + 1) orelse return null;
+    at += 1;
+    var target = space;
+    var kept: ?css.Value = null;
+    if (is_color) {
+        while (at < g.values.len and g.values[at] == .token and g.values[at].token.type == .whitespace) at += 1;
+        if (at >= g.values.len or g.values[at] != .token or g.values[at].token.type != .ident) return null;
+        target = spaceNamed(g.values[at].token.value) orelse return null;
+        if (!isRgb(target) and target != .xyz and target != .xyz_d50 and target != .xyz_d65) return null;
+        kept = g.values[at];
+        at += 1;
+    }
+    var names: [4][]const u8 = undefined;
+    var numbers: [4]f64 = undefined;
+    var c = coordinates(origin, target);
+    for (&c) |*x| x.* = finite(x.*);
+    if (!is_color and target == .srgb) for (&c) |*x| {
+        x.* *= 255;
+    };
+    names = switch (target) {
+        .hsl => .{ "h", "s", "l", "alpha" },
+        .hwb => .{ "h", "w", "b", "alpha" },
+        .lab, .oklab => .{ "l", "a", "b", "alpha" },
+        .lch, .oklch => .{ "l", "c", "h", "alpha" },
+        .xyz, .xyz_d50, .xyz_d65 => .{ "x", "y", "z", "alpha" },
+        else => .{ "r", "g", "b", "alpha" },
+    };
+    numbers = .{ c[0], c[1], c[2], @as(f64, @floatFromInt(origin.a)) / 255 };
+
+    var storage: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const a = fixed.allocator();
+    var list: std.ArrayList(css.Value) = .empty;
+    if (kept) |k| list.append(a, k) catch return null;
+    for (g.values[at..]) |v| list.append(a, substitute(a, v, &names, &numbers) orelse return null) catch return null;
+    const group: css.Group = .{ .open = .function, .name = g.name, .values = list.items };
+    return colorFunctionAt(&group, depth + 1, true);
+}
+
+/// `alpha(from <colour> [/ <alpha>])`: the colour with another opacity.
+fn alphaOf(g: *const css.Group, depth: u32) ?Color {
+    var buffer: [64]css.Value = undefined;
+    const parts = nonBlank(g.values, &buffer) orelse return null;
+    if (parts.len < 2 or !isIdent(parts[0], "from")) return null;
+    var out = colorAt(parts[1], depth + 1) orelse return null;
+    if (parts.len == 2) return out;
+    const slash = parts[2] == .token and parts[2].token.type == .delim and std.mem.eql(u8, parts[2].token.value, "/");
+    if (!slash or parts.len != 4) return null;
+    var storage: [1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const names = [_][]const u8{"alpha"};
+    const numbers = [_]f64{@as(f64, @floatFromInt(out.a)) / 255};
+    const given = substitute(fixed.allocator(), parts[3], &names, &numbers) orelse return null;
+    out.a = byte(std.math.clamp(finite(component(given) orelse return null), 0, 1) * 255);
+    return out;
+}
+
+fn luminance(c: Color) f64 {
+    const rgb = [3]f64{ @as(f64, @floatFromInt(c.r)) / 255, @as(f64, @floatFromInt(c.g)) / 255, @as(f64, @floatFromInt(c.b)) / 255 };
+    const lin = linearOf(rgb);
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+}
+
+/// `contrast-color(<colour>)`: white or black, whichever reads better on it.
+fn contrastColor(g: *const css.Group, depth: u32) ?Color {
+    var buffer: [2]css.Value = undefined;
+    const parts = nonBlank(g.values, &buffer) orelse return null;
+    if (parts.len != 1) return null;
+    const c = colorAt(parts[0], depth + 1) orelse return null;
+    const l = luminance(c);
+    const white = 1.05 / (l + 0.05);
+    const black = (l + 0.05) / 0.05;
+    return if (white > black) .{ .r = 255, .g = 255, .b = 255 } else .{ .r = 0, .g = 0, .b = 0 };
+}
+
+/// `light-dark(<light>, <dark>)`: pages are shown in the light scheme.
+fn lightDark(g: *const css.Group, depth: u32) ?Color {
+    var comma: ?usize = null;
+    for (g.values, 0..) |v, i| if (isComma(v)) {
+        if (comma != null) return null;
+        comma = i;
+    };
+    const at = comma orelse return null;
+    var left: [2]css.Value = undefined;
+    var right: [2]css.Value = undefined;
+    const l = nonBlank(g.values[0..at], &left) orelse return null;
+    const r = nonBlank(g.values[at + 1 ..], &right) orelse return null;
+    if (l.len != 1 or r.len != 1) return null;
+    const light = colorAt(l[0], depth + 1) orelse return null;
+    _ = colorAt(r[0], depth + 1) orelse return null;
+    return light;
+}
+
+/// The system colours, as a light page in a typical browser has them.
+const system_colors = [_]struct { []const u8, u24 }{
+    .{ "accentcolor", 0x0075ff },     .{ "accentcolortext", 0xffffff },     .{ "activetext", 0xff0000 },
+    .{ "buttonborder", 0x767676 },    .{ "buttonface", 0xefefef },          .{ "buttontext", 0x000000 },
+    .{ "canvas", 0xffffff },          .{ "canvastext", 0x000000 },          .{ "field", 0xffffff },
+    .{ "fieldtext", 0x000000 },       .{ "graytext", 0x808080 },            .{ "highlight", 0x3584e4 },
+    .{ "highlighttext", 0xffffff },   .{ "linktext", 0x0000ee },            .{ "mark", 0xffff00 },
+    .{ "marktext", 0x000000 },        .{ "selecteditem", 0x3584e4 },        .{ "selecteditemtext", 0xffffff },
+    .{ "visitedtext", 0x551a8b },
+    // Deprecated names, kept for old sheets.
+        .{ "activeborder", 0xb4b4b4 },        .{ "activecaption", 0x99b4d1 },
+    .{ "appworkspace", 0xababab },    .{ "background", 0x000000 },          .{ "buttonhighlight", 0xffffff },
+    .{ "buttonshadow", 0xa0a0a0 },    .{ "captiontext", 0x000000 },         .{ "inactiveborder", 0xf4f7fc },
+    .{ "inactivecaption", 0xbfcddb }, .{ "inactivecaptiontext", 0x434e54 }, .{ "infobackground", 0xffffe1 },
+    .{ "infotext", 0x000000 },        .{ "menu", 0xf0f0f0 },                .{ "menutext", 0x000000 },
+    .{ "scrollbar", 0xc8c8c8 },       .{ "threeddarkshadow", 0x696969 },    .{ "threedface", 0xf0f0f0 },
+    .{ "threedhighlight", 0xffffff }, .{ "threedlightshadow", 0xe3e3e3 },   .{ "threedshadow", 0xa0a0a0 },
+    .{ "window", 0xffffff },          .{ "windowframe", 0x646464 },         .{ "windowtext", 0x000000 },
+};
+
+fn systemColor(name: []const u8) ?Color {
+    var buffer: [24]u8 = undefined;
+    if (name.len > buffer.len) return null;
+    const lower = std.ascii.lowerString(&buffer, name);
+    for (system_colors) |s| if (std.mem.eql(u8, lower, s[0])) {
+        return .{ .r = @intCast(s[1] >> 16), .g = @intCast(s[1] >> 8 & 0xff), .b = @intCast(s[1] & 0xff) };
+    };
+    return null;
 }
 
 const testing = std.testing;
@@ -710,5 +1328,52 @@ test "colours" {
             std.debug.print("colour: {s}\n", .{case[0]});
             return err;
         };
+    }
+}
+
+test "colour functions: color(), color-mix(), relative colours and system colours" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const cases = [_]struct { []const u8, ?Color }{
+        .{ "color(srgb 1 0 0)", .{ .r = 255, .g = 0, .b = 0 } },
+        .{ "color(srgb 50% 0 0 / 50%)", .{ .r = 128, .g = 0, .b = 0, .a = 128 } },
+        .{ "color(srgb-linear 1 1 1)", .{ .r = 255, .g = 255, .b = 255 } },
+        .{ "color(display-p3 1 1 1)", .{ .r = 255, .g = 255, .b = 255 } },
+        .{ "color(xyz-d65 0.9505 1 1.089)", .{ .r = 255, .g = 255, .b = 255 } },
+        .{ "color(foo 1 0 0)", null },
+        .{ "color(srgb 1 0)", null },
+        .{ "color-mix(in srgb, red, blue)", .{ .r = 128, .g = 0, .b = 128 } },
+        .{ "color-mix(in srgb, red 30%, blue)", .{ .r = 77, .g = 0, .b = 179 } },
+        .{ "color-mix(in srgb, red 0%, blue)", .{ .r = 0, .g = 0, .b = 255 } },
+        .{ "color-mix(in srgb, red 20%, blue 20%)", .{ .r = 128, .g = 0, .b = 128, .a = 102 } },
+        .{ "color-mix(in oklab, white, black)", .{ .r = 99, .g = 99, .b = 99 } },
+        .{ "color-mix(in hsl longer hue, red, blue)", .{ .r = 0, .g = 255, .b = 0 } },
+        .{ "color-mix(in srgb longer hue, red, blue)", null },
+        .{ "color-mix(in srgb, red 120%, blue)", null },
+        .{ "color-mix(in srgb, red)", null },
+        .{ "rgb(from rgb(10 20 30) b g r)", .{ .r = 30, .g = 20, .b = 10 } },
+        .{ "rgb(from rgb(10 20 30) calc(r + 5) g b / 50%)", .{ .r = 15, .g = 20, .b = 30, .a = 128 } },
+        .{ "hsl(from red h s calc(l + 25))", .{ .r = 255, .g = 128, .b = 128 } },
+        .{ "color(from red srgb g r b)", .{ .r = 0, .g = 255, .b = 0 } },
+        .{ "rgb(from foo r g b)", null },
+        .{ "canvas", .{ .r = 255, .g = 255, .b = 255 } },
+        .{ "LinkText", .{ .r = 0, .g = 0, .b = 238 } },
+        .{ "light-dark(red, blue)", .{ .r = 255, .g = 0, .b = 0 } },
+        .{ "light-dark(red)", null },
+    };
+    for (cases) |case| {
+        const v = try testValue(&arena, case[0]);
+        const got = color(v);
+        if (case[1]) |want| {
+            errdefer std.debug.print("{s}: {any}\n", .{ case[0], got });
+            const c = got orelse return error.TestExpectedColor;
+            try testing.expectApproxEqAbs(@as(f64, @floatFromInt(want.r)), @as(f64, @floatFromInt(c.r)), 1);
+            try testing.expectApproxEqAbs(@as(f64, @floatFromInt(want.g)), @as(f64, @floatFromInt(c.g)), 1);
+            try testing.expectApproxEqAbs(@as(f64, @floatFromInt(want.b)), @as(f64, @floatFromInt(c.b)), 1);
+            try testing.expectApproxEqAbs(@as(f64, @floatFromInt(want.a)), @as(f64, @floatFromInt(c.a)), 1);
+        } else {
+            errdefer std.debug.print("{s}: {any}\n", .{ case[0], got });
+            try testing.expect(got == null);
+        }
     }
 }

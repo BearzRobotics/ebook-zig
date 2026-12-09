@@ -61,13 +61,16 @@ Proposed order; nothing is scheduled.
 1. Combined MOBI+KF8 files: done 2026-12-07.
 2. Durable reading positions: done 2026-12-08 (`ebook.position`, decision
    0010). Left: the C interface, and exchange with other readers.
-3. **CSS (M left).** Done 2026-12-08, from the specifications rather than from
-   what any one collection uses: `@font-face`, media queries, selectors,
-   values (`calc()`, `var()`, colours), layout properties, nesting, layers,
-   `@supports`, pseudo-elements and counters. Left: `:has()`, logical
-   properties, `@page`, `@counter-style` and the other counter styles,
-   background and list images, `unicode-range`, `local()` fonts, flex and grid,
-   and a comparison with a browser. LibCSS (decision 0007) is not needed.
+3. **CSS (S left).** Done 2026-12-09, from the specifications rather than from
+   what any one collection uses: `@font-face`, media queries, selectors
+   (`:has()`, states), values (`calc()`, `var()`, every colour function),
+   layout, positioning, flex, grid, columns and background properties and
+   their shorthands, logical properties, nesting, layers, `@supports`,
+   pseudo-elements, counters, `@counter-style`, `@page`. Left: the Armenian,
+   Georgian, Hebrew, Ethiopic, Chinese and Korean counter styles, `@page`
+   margin boxes, `@container`, transforms and animations, `unicode-range`,
+   `local()` fonts, and a comparison with a browser. LibCSS (decision 0007) is
+   not needed.
 4. **MOBI markup repair (S).** A `<p>` should close an open `<p>`, as in HTML.
 5. **DAISY (S).** NCX `navList`, distribution information, SMIL timing.
 6. **EPUB (M).** `bindings`, `collection`, and validation of the extension

@@ -11,7 +11,9 @@ const mem = std.mem;
 const css = @import("../css/parser.zig");
 const values = @import("values.zig");
 const layout = @import("layout.zig");
+const grammar = layout.grammar;
 const Property = @import("style.zig").Property;
+const shorthand = @import("shorthand.zig");
 const Viewport = @import("media.zig").Viewport;
 const Units = values.Units;
 
@@ -296,7 +298,63 @@ fn keywordOf(comptime E: type, v: css.Value) bool {
 }
 
 /// Whether `property` takes `value`, which has no white space at either end.
-pub fn valid(property: Property, value: []const css.Value, viewport: ?Viewport) bool {
+const Dummy = struct {
+    a: mem.Allocator,
+
+    fn keep(ctx: *anyopaque, bytes: []const u8) mem.Allocator.Error![]const u8 {
+        const d: *Dummy = @ptrCast(@alignCast(ctx));
+        const copy_ = try d.a.alignedAlloc(u8, .@"8", bytes.len);
+        @memcpy(copy_, bytes);
+        return copy_;
+    }
+};
+
+/// The properties judged here, rather than by reading them into a field.
+fn judgedHere(property: Property) bool {
+    return switch (property) {
+        .display, .font_family, .font_size, .font_weight, .font_style, .color, .text_align, .text_indent, .white_space, .visibility, .text_transform, .direction, .margin_top, .margin_right, .margin_bottom, .margin_left, .break_before, .break_after, .decoration_line, .decoration_style, .decoration_color, .decoration_thickness, .vertical_align, .quotes, .content, .counter_reset, .counter_set, .counter_increment => true,
+        .line_height, .letter_spacing, .word_spacing, .font_variant_caps, .font_stretch, .hyphens, .text_align_last, .word_break, .overflow_wrap, .line_break, .writing_mode, .text_orientation, .text_emphasis_style, .text_emphasis_color, .list_style_type, .list_style_position, .widows, .orphans, .tab_size, .border_collapse, .border_spacing, .caption_side => true,
+        .padding_top, .padding_right, .padding_bottom, .padding_left, .border_top_width, .border_right_width, .border_bottom_width, .border_left_width, .border_top_style, .border_right_style, .border_bottom_style, .border_left_style, .border_top_color, .border_right_color, .border_bottom_color, .border_left_color, .background_color, .width, .height, .min_width, .min_height, .max_width, .max_height, .box_sizing, .float, .clear, .break_inside, .unicode_bidi => true,
+        else => false,
+    };
+}
+
+/// Whether `property`, a field of `Typography` or `Box`, takes `value`: it is
+/// read into a copy.
+fn readable(property: Property, value: []const css.Value, units: Units, a: mem.Allocator) bool {
+    var dummy: Dummy = .{ .a = a };
+    const sink: layout.grammar.Sink = .{ .a = a, .ctx = &dummy, .keep_fn = Dummy.keep };
+    switch (property) {
+        inline else => |p| {
+            const name = @tagName(p);
+            if (@hasField(layout.Typography, name)) {
+                var t: layout.Typography = .{};
+                return layout.set(name, &t, value, units, sink) catch false;
+            } else if (@hasField(layout.Box, name)) {
+                var b: layout.Box = .{};
+                return layout.set(name, &b, value, units, sink) catch false;
+            }
+            return false;
+        },
+    }
+}
+
+pub fn valid(property: Property, value: []const css.Value, viewport: ?Viewport, a: mem.Allocator) bool {
+    // A logical property takes what its physical one does.
+    if (shorthand.standIn(property)) |stand| return valid(stand, value, viewport, a);
+    if (property == .white_space_collapse or property == .text_wrap_mode) {
+        if (value.len == 1 and isWide(value[0])) return true;
+        var one_buffer: [2]css.Value = undefined;
+        const parts = grammar.nonSpace(value, &one_buffer) orelse return false;
+        if (parts.len != 1) return false;
+        if (property == .text_wrap_mode) return word(parts[0], &.{ "wrap", "nowrap" });
+        return word(parts[0], &.{ "collapse", "preserve", "preserve-breaks", "break-spaces" });
+    }
+    if (!judgedHere(property)) {
+        if (value.len == 0) return false;
+        if (value.len == 1 and isWide(value[0])) return true;
+        return readable(property, value, .{ .viewport = viewport }, a);
+    }
     if (value.len == 0) return false;
     if (value.len == 1 and isWide(value[0])) return true;
     const units: Units = .{ .viewport = viewport };
@@ -322,6 +380,12 @@ pub fn valid(property: Property, value: []const css.Value, viewport: ?Viewport) 
     // Those that take more than one part.
     switch (property) {
         .display => return display(parts),
+        .vertical_align => {
+            if (n == 2 and word(v, &.{ "first", "last" })) return word(parts[1], &.{"baseline"});
+            if (n == 2 and word(v, &.{ "baseline", "alphabetic", "central", "center", "ideographic", "mathematical", "hanging" })) return length(parts[1], units, .any, true);
+            if (n != 1) return false;
+            return word(v, &.{ "baseline", "sub", "super", "text-top", "text-bottom", "middle", "top", "bottom", "-webkit-baseline-middle", "last", "alphabetic", "central", "center", "ideographic", "mathematical", "hanging" }) or length(v, units, .any, true);
+        },
         .font_style => return (n == 1 and word(v, &.{ "normal", "italic", "oblique", "left", "right" })) or
             (n == 2 and word(v, &.{"oblique"})),
         .text_indent => {
@@ -361,12 +425,12 @@ pub fn valid(property: Property, value: []const css.Value, viewport: ?Viewport) 
         .font_weight => word(v, &.{ "normal", "bold", "bolder", "lighter" }) or (number(v, units, 1, false) and (v != .token or v.token.number <= 1000)),
         .color, .decoration_color, .text_emphasis_color, .border_top_color, .border_right_color, .border_bottom_color, .border_left_color, .background_color => color(v),
         .text_align => word(v, &.{ "start", "end", "left", "right", "center", "justify", "match-parent", "justify-all", "-webkit-center", "-webkit-left", "-webkit-right", "-moz-center" }),
-        .white_space => word(v, &.{ "normal", "pre", "nowrap", "pre-wrap", "pre-line", "break-spaces", "-moz-pre-wrap", "-o-pre-wrap", "preserve", "collapse", "wrap" }),
+        .white_space => word(v, &.{ "normal", "pre", "nowrap", "pre-wrap", "pre-line", "break-spaces", "-moz-pre-wrap", "-o-pre-wrap" }),
         .visibility => word(v, &.{ "visible", "hidden", "collapse" }),
         .direction => word(v, &.{ "ltr", "rtl" }),
         .margin_top, .margin_right, .margin_bottom, .margin_left => word(v, &.{"auto"}) or length(v, units, .any, true),
         .break_before, .break_after => word(v, &.{ "auto", "avoid", "always", "all", "avoid-page", "page", "left", "right", "recto", "verso", "avoid-column", "column", "avoid-region", "region" }),
-        .vertical_align => word(v, &.{ "baseline", "sub", "super", "text-top", "text-bottom", "middle", "top", "bottom", "-webkit-baseline-middle" }) or length(v, units, .any, true),
+        .vertical_align => word(v, &.{ "baseline", "sub", "super", "text-top", "text-bottom", "middle", "top", "bottom", "-webkit-baseline-middle", "last", "alphabetic", "central", "center", "ideographic", "mathematical", "hanging" }) or length(v, units, .any, true),
         .decoration_style => word(v, &.{ "solid", "double", "dotted", "dashed", "wavy" }),
         .decoration_thickness => word(v, &.{ "auto", "from-font" }) or length(v, units, .any, true),
         .line_height => word(v, &.{"normal"}) or number(v, units, 0, false) or length(v, units, .not_negative, true),
@@ -396,5 +460,6 @@ pub fn valid(property: Property, value: []const css.Value, viewport: ?Viewport) 
         .break_inside => keywordOf(layout.BreakInside, v) or word(v, &.{"avoid-region"}),
         .unicode_bidi => keywordOf(layout.UnicodeBidi, v) or word(v, &.{ "-webkit-isolate", "-moz-isolate", "-webkit-isolate-override", "-webkit-plaintext" }),
         .display, .font_family, .font_style, .content, .counter_reset, .counter_set, .counter_increment, .quotes, .text_indent, .text_transform, .decoration_line, .text_emphasis_style, .border_spacing, .list_style_type => unreachable,
+        else => unreachable,
     };
 }

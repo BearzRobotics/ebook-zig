@@ -18,6 +18,7 @@ pub const Viewport = media.Viewport;
 pub const values = @import("values.zig");
 pub const layout = @import("layout.zig");
 const valid = @import("valid.zig");
+const shorthand = @import("shorthand.zig");
 pub const Typography = layout.Typography;
 pub const Box = layout.Box;
 pub const marker = layout.marker;
@@ -240,9 +241,130 @@ pub const Property = enum {
     clear,
     break_inside,
     unicode_bidi,
+    font_kerning,
+    font_variant_ligatures,
+    font_variant_numeric,
+    font_variant_east_asian,
+    font_variant_position,
+    font_variant_emoji,
+    font_feature_settings,
+    font_variation_settings,
+    font_synthesis,
+    font_size_adjust,
+    font_optical_sizing,
+    text_rendering,
+    text_justify,
+    text_wrap_style,
+    hanging_punctuation,
+    text_underline_offset,
+    text_underline_position,
+    text_decoration_skip_ink,
+    text_emphasis_position,
+    text_shadow,
+    hyphenate_character,
+    hyphenate_limit_chars,
+    text_combine_upright,
+    text_spacing_trim,
+    list_style_image,
+    position,
+    top,
+    right,
+    bottom,
+    left,
+    z_index,
+    opacity,
+    overflow_x,
+    overflow_y,
+    border_top_left_radius,
+    border_top_right_radius,
+    border_bottom_right_radius,
+    border_bottom_left_radius,
+    box_shadow,
+    outline_width,
+    outline_style,
+    outline_color,
+    outline_offset,
+    background_image,
+    background_position,
+    background_size,
+    background_repeat,
+    background_attachment,
+    background_clip,
+    background_origin,
+    object_fit,
+    object_position,
+    aspect_ratio,
+    flex_direction,
+    flex_wrap,
+    flex_grow,
+    flex_shrink,
+    flex_basis,
+    order,
+    justify_content,
+    justify_items,
+    justify_self,
+    align_content,
+    align_items,
+    align_self,
+    row_gap,
+    column_gap,
+    grid_template_columns,
+    grid_template_rows,
+    grid_template_areas,
+    grid_auto_columns,
+    grid_auto_rows,
+    grid_auto_flow,
+    grid_column_start,
+    grid_column_end,
+    grid_row_start,
+    grid_row_end,
+    column_count,
+    column_width,
+    column_rule_width,
+    column_rule_style,
+    column_rule_color,
+    column_fill,
+    column_span,
+    white_space_collapse,
+    text_wrap_mode,
+    // The logical properties, which stand for physical ones (see `shorthand`).
+    margin_block_start,
+    margin_block_end,
+    margin_inline_start,
+    margin_inline_end,
+    padding_block_start,
+    padding_block_end,
+    padding_inline_start,
+    padding_inline_end,
+    inset_block_start,
+    inset_block_end,
+    inset_inline_start,
+    inset_inline_end,
+    border_block_start_width,
+    border_block_end_width,
+    border_inline_start_width,
+    border_inline_end_width,
+    border_block_start_style,
+    border_block_end_style,
+    border_inline_start_style,
+    border_inline_end_style,
+    border_block_start_color,
+    border_block_end_color,
+    border_inline_start_color,
+    border_inline_end_color,
+    border_start_start_radius,
+    border_start_end_radius,
+    border_end_start_radius,
+    border_end_end_radius,
+    inline_size,
+    block_size,
+    min_inline_size,
+    min_block_size,
+    max_inline_size,
+    max_block_size,
 };
 
-const Declaration = struct {
+pub const Declaration = struct {
     property: Property,
     /// Without white space around it.
     value: []const css.Value,
@@ -773,6 +895,9 @@ pub const Sheets = struct {
         pending: ?[]const u8 = null,
         /// The value is in a sheet, and lives as long as the sheets.
         stable: bool = true,
+        /// The logical property this was written for, when it was moved to
+        /// the physical one it stands for.
+        logical: ?Property = null,
     };
 
     const CustomWinner = struct {
@@ -855,10 +980,29 @@ pub const Sheets = struct {
         // Other lengths in ems are measured in this.
         if (try s.winning(temp, cascade, .font_size, out.custom)) |v| fontSize(v, units, &out.font_size);
         units.em = out.font_size;
+        // Logical properties take the place of the physical ones they stand
+        // for, by which of them the cascade favours.
+        var mode = out.typography.writing_mode;
+        var rtl = out.direction == .rtl;
+        if (try s.winning(temp, cascade, .writing_mode, out.custom)) |v| {
+            if (layout.enumValue(layout.WritingMode, v[0])) |m| mode = m;
+        }
+        if (try s.winning(temp, cascade, .direction, out.custom)) |v| {
+            if (layout.enumValue(Direction, v[0])) |d| rtl = d == .rtl;
+        }
+        for (shorthand.logical) |l| {
+            const written = cascade.winners[@backingInt(l.tag)];
+            if (written.value == null) continue;
+            const target = &cascade.winners[@backingInt(shorthand.physical(l, mode, rtl))];
+            if (target.value == null or written.weight > target.weight) {
+                target.* = written;
+                target.logical = l.tag;
+            }
+        }
         for (std.enums.values(Property)) |property| {
             if (property == .font_size) continue;
             const v = try s.winning(temp, cascade, property, out.custom) orelse continue;
-            set(&out, property, v, parent, units);
+            try set(&out, property, v, parent, units, .{ .a = temp, .ctx = s, .keep_fn = keepBytes });
         }
         // These may point into a parse that ends with this call.
         if (out.font_family.ptr != parent.font_family.ptr) out.font_family = try s.keep(out.font_family);
@@ -894,8 +1038,18 @@ pub const Sheets = struct {
     /// One copy of a name, as long as the sheets.
     fn keep(s: *Sheets, name: []const u8) error{OutOfMemory}![]const u8 {
         const slot = try s.families.getOrPut(s.a, name);
-        if (!slot.found_existing) slot.key_ptr.* = try s.a.dupe(u8, name);
+        if (!slot.found_existing) {
+            // Lists of values are kept here too, and read in place.
+            const copy_ = try s.a.alignedAlloc(u8, .@"8", name.len);
+            @memcpy(copy_, name);
+            slot.key_ptr.* = copy_;
+        }
         return slot.key_ptr.*;
+    }
+
+    fn keepBytes(ctx: *anyopaque, bytes: []const u8) error{OutOfMemory}![]const u8 {
+        const s: *Sheets = @ptrCast(@alignCast(ctx));
+        return s.keep(bytes);
     }
 
     /// The value a property is set to, with any `var()` filled in.
@@ -913,7 +1067,8 @@ pub const Sheets = struct {
         if (!try s.substitute(temp, &filled, value, .{ .inherited = custom }, 0)) return unset;
         var declarations: std.ArrayList(Declaration) = .empty;
         try expand(temp, &declarations, .{ .name = name, .value = filled.items, .important = false }, s.viewport, false);
-        for (declarations.items) |d| if (d.property == property and d.pending == null) return d.value;
+        const wanted = winner.logical orelse property;
+        for (declarations.items) |d| if (d.property == wanted and d.pending == null) return d.value;
         return unset;
     }
 
@@ -1171,6 +1326,7 @@ const shorthands = [_]struct { []const u8, []const Property }{
     .{ "font", &.{ .font_style, .font_weight, .font_size, .font_family, .line_height } },
     .{ "text-decoration", &.{ .decoration_line, .decoration_style, .decoration_color, .decoration_thickness } },
     .{ "padding", &.{ .padding_top, .padding_right, .padding_bottom, .padding_left } },
+    .{ "inset", &.{ .top, .right, .bottom, .left } },
     .{ "border-width", &.{ .border_top_width, .border_right_width, .border_bottom_width, .border_left_width } },
     .{ "border-style", &.{ .border_top_style, .border_right_style, .border_bottom_style, .border_left_style } },
     .{ "border-color", &.{ .border_top_color, .border_right_color, .border_bottom_color, .border_left_color } },
@@ -1179,10 +1335,7 @@ const shorthands = [_]struct { []const u8, []const Property }{
     .{ "border-bottom", &.{ .border_bottom_width, .border_bottom_style, .border_bottom_color } },
     .{ "border-left", &.{ .border_left_width, .border_left_style, .border_left_color } },
     .{ "border", &.{ .border_top_width, .border_top_style, .border_top_color, .border_right_width, .border_right_style, .border_right_color, .border_bottom_width, .border_bottom_style, .border_bottom_color, .border_left_width, .border_left_style, .border_left_color } },
-    .{ "background", &.{.background_color} },
-    .{ "list-style", &.{ .list_style_type, .list_style_position } },
     .{ "text-emphasis", &.{ .text_emphasis_style, .text_emphasis_color } },
-    .{ "font-variant", &.{.font_variant_caps} },
 };
 
 /// Other names books use for a property.
@@ -1211,6 +1364,7 @@ const aliases = [_]struct { []const u8, []const u8 }{
 
 /// The CSS name of each property that is named as its field is.
 const named_as_fields = blk: {
+    @setEvalBranchQuota(1 << 20);
     const first = @backingInt(Property.line_height);
     const all = std.enums.values(Property)[first..];
     var out: [all.len]struct { []const u8, Property } = undefined;
@@ -1232,7 +1386,7 @@ fn expand(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Decl
     if (trusted) return;
     for (list.items[from..]) |one| {
         if (one.pending != null or one.value.ptr == initial_value.ptr) continue;
-        if (!valid.valid(one.property, one.value, viewport)) return list.shrinkRetainingCapacity(from);
+        if (!valid.valid(one.property, one.value, viewport, a)) return list.shrinkRetainingCapacity(from);
     }
 }
 
@@ -1244,21 +1398,21 @@ fn split(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Decla
     const value = trim(d.value);
     if (value.len == 0) return;
     const names = [_]struct { []const u8, Property }{
-        .{ "display", .display },                                .{ "font-family", .font_family },
-        .{ "font-size", .font_size },                            .{ "font-weight", .font_weight },
-        .{ "font-style", .font_style },                          .{ "color", .color },
-        .{ "text-align", .text_align },                          .{ "text-indent", .text_indent },
-        .{ "white-space", .white_space },                        .{ "margin-top", .margin_top },
-        .{ "visibility", .visibility },                          .{ "text-transform", .text_transform },
-        .{ "direction", .direction },                            .{ "margin-right", .margin_right },
-        .{ "margin-bottom", .margin_bottom },                    .{ "margin-left", .margin_left },
-        .{ "break-before", .break_before },                      .{ "break-after", .break_after },
-        .{ "page-break-before", .break_before },                 .{ "page-break-after", .break_after },
-        .{ "vertical-align", .vertical_align },                  .{ "text-decoration-line", .decoration_line },
-        .{ "text-decoration-style", .decoration_style },         .{ "text-decoration-color", .decoration_color },
-        .{ "text-decoration-thickness", .decoration_thickness }, .{ "quotes", .quotes },
-        .{ "content", .content },                                .{ "counter-reset", .counter_reset },
-        .{ "counter-set", .counter_set },                        .{ "counter-increment", .counter_increment },
+        .{ "display", .display },                        .{ "font-family", .font_family },
+        .{ "font-size", .font_size },                    .{ "font-weight", .font_weight },
+        .{ "font-style", .font_style },                  .{ "color", .color },
+        .{ "text-align", .text_align },                  .{ "text-indent", .text_indent },
+        .{ "margin-top", .margin_top },                  .{ "visibility", .visibility },
+        .{ "text-transform", .text_transform },          .{ "direction", .direction },
+        .{ "margin-right", .margin_right },              .{ "margin-bottom", .margin_bottom },
+        .{ "margin-left", .margin_left },                .{ "break-before", .break_before },
+        .{ "break-after", .break_after },                .{ "page-break-before", .break_before },
+        .{ "page-break-after", .break_after },           .{ "vertical-align", .vertical_align },
+        .{ "text-decoration-line", .decoration_line },   .{ "text-decoration-style", .decoration_style },
+        .{ "text-decoration-color", .decoration_color }, .{ "text-decoration-thickness", .decoration_thickness },
+        .{ "quotes", .quotes },                          .{ "content", .content },
+        .{ "counter-reset", .counter_reset },            .{ "counter-set", .counter_set },
+        .{ "counter-increment", .counter_increment },
     };
     if (hasVar(value, 0)) {
         if (!varsWellFormed(value, 0)) return;
@@ -1271,10 +1425,13 @@ fn split(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Decla
         for (shorthands) |short| if (std.ascii.eqlIgnoreCase(d.name, short[0])) {
             for (short[1]) |property| try list.append(a, .{ .property = property, .value = value, .important = d.important, .pending = short[0] });
         };
+        if (shorthand.tags(d.name)) |own| {
+            for (own) |property| try list.append(a, .{ .property = property, .value = value, .important = d.important, .pending = d.name });
+        }
         return;
     }
     for (names) |n| if (std.ascii.eqlIgnoreCase(d.name, n[0])) {
-        if (n[1] == .font_family and !valid.valid(.font_family, value, null)) return;
+        if (n[1] == .font_family and !valid.valid(.font_family, value, null, a)) return;
         const kept = if (n[1] == .font_family) try joinFamily(a, value) else value;
         return list.append(a, .{ .property = n[1], .value = kept, .important = d.important });
     };
@@ -1286,10 +1443,11 @@ fn split(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Decla
     var parts: std.ArrayList(usize) = .empty;
     for (value, 0..) |v, i| if (!isSpace(v)) try parts.append(a, i);
     if (std.ascii.eqlIgnoreCase(d.name, "text-decoration")) return decorationShorthand(a, list, value, parts.items, d.important);
+    if (try shorthand.split(a, list, d.name, value, parts.items, d.important)) return;
     for (shorthands) |short| {
         if (!std.ascii.eqlIgnoreCase(d.name, short[0])) continue;
         // One to four sides.
-        if (eqlAny(short[0], &.{ "margin", "padding", "border-width", "border-style", "border-color" })) {
+        if (eqlAny(short[0], &.{ "margin", "padding", "border-width", "border-style", "border-color", "inset" })) {
             const n = parts.items.len;
             if (n > 4) return;
             const pick = [4][4]usize{ .{ 0, 0, 0, 0 }, .{ 0, 1, 0, 1 }, .{ 0, 1, 2, 1 }, .{ 0, 1, 2, 3 } };
@@ -1301,7 +1459,7 @@ fn split(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Decla
         }
         if (mem.startsWith(u8, short[0], "border")) return borderShorthand(a, list, short[1], value, parts.items, d.important);
         if (std.ascii.eqlIgnoreCase(short[0], "font")) break;
-        return otherShorthand(a, list, short[0], value, parts.items, d.important);
+        return otherShorthand(a, list, value, parts.items, d.important);
     }
     if (std.ascii.eqlIgnoreCase(d.name, "font")) {
         // `[style || weight]* size [/ line-height] family`.
@@ -1329,7 +1487,7 @@ fn split(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Decla
             family += 2;
         }
         if (family >= parts.items.len) return;
-        if (!valid.valid(.font_family, value[parts.items[family]..], null)) return;
+        if (!valid.valid(.font_family, value[parts.items[family]..], null, a)) return;
         try list.append(a, .{ .property = .line_height, .value = line_height, .important = d.important });
         const at = parts.items[size.?];
         const normal = initial_value;
@@ -1340,7 +1498,8 @@ fn split(a: mem.Allocator, list: *std.ArrayList(Declaration), written: css.Decla
     }
 }
 
-const initial_value: []const css.Value = &.{.{ .token = .{ .type = .ident, .start = 0, .end = 0, .value = "initial" } }};
+pub const initial_value: []const css.Value = &.{.{ .token = .{ .type = .ident, .start = 0, .end = 0, .value = "initial" } }};
+pub const auto_value: []const css.Value = &.{.{ .token = .{ .type = .ident, .start = 0, .end = 0, .value = "auto" } }};
 
 fn isWide(k: []const u8) bool {
     return eqlAny(k, &.{ "inherit", "initial", "unset" });
@@ -1410,57 +1569,14 @@ fn borderShorthand(a: mem.Allocator, list: *std.ArrayList(Declaration), longhand
     for (longhands, 0..) |property, i| try list.append(a, .{ .property = property, .value = each[i % 3], .important = important });
 }
 
-/// `background`, `list-style`, `text-emphasis` and `font-variant`, of which
-/// only some of what they set is kept.
-fn otherShorthand(a: mem.Allocator, list: *std.ArrayList(Declaration), name: []const u8, value: []const css.Value, parts: []const usize, important: bool) error{OutOfMemory}!void {
+/// `text-emphasis`.
+fn otherShorthand(a: mem.Allocator, list: *std.ArrayList(Declaration), value: []const css.Value, parts: []const usize, important: bool) error{OutOfMemory}!void {
     const wide = parts.len == 1 and keyword(value[parts[0]]) != null and isWide(keyword(value[parts[0]]).?);
     const add = struct {
         fn one(al: mem.Allocator, out: *std.ArrayList(Declaration), property: Property, part: []const css.Value, flag: bool) error{OutOfMemory}!void {
             return out.append(al, .{ .property = property, .value = part, .important = flag });
         }
     }.one;
-    if (std.ascii.eqlIgnoreCase(name, "background")) {
-        var found = if (wide) value else initial_value;
-        for (parts) |at| {
-            if (values.color(value[at]) != null) found = value[at .. at + 1];
-        }
-        return add(a, list, .background_color, found, important);
-    }
-    if (std.ascii.eqlIgnoreCase(name, "font-variant")) {
-        var found = if (wide) value else initial_value;
-        for (parts) |at| {
-            if (layout.enumValue(layout.Caps, value[at]) != null) found = value[at .. at + 1];
-        }
-        return add(a, list, .font_variant_caps, found, important);
-    }
-    if (std.ascii.eqlIgnoreCase(name, "list-style")) {
-        var kind = if (wide) value else initial_value;
-        var position = kind;
-        var seen_position = false;
-        var seen_kind = false;
-        var nones: usize = 0;
-        if (!wide) for (parts) |at| {
-            const v = value[at];
-            if (layout.enumValue(layout.ListPosition, v) != null) {
-                if (seen_position) return;
-                seen_position = true;
-                position = value[at .. at + 1];
-            } else if (layout.enumValue(layout.ListType, v) == .none) {
-                // One for the type and one for the image.
-                nones += 1;
-                if (nones > 2) return;
-                if (!seen_kind) kind = value[at .. at + 1];
-            } else if (valid.valid(.list_style_type, value[at .. at + 1], null)) {
-                if (seen_kind) return;
-                seen_kind = true;
-                kind = value[at .. at + 1];
-            } else if (!(v == .group and image(v))) return;
-        };
-        // `none` says no image and, unless a type is given too, no marker.
-
-        try add(a, list, .list_style_type, kind, important);
-        return add(a, list, .list_style_position, position, important);
-    }
     // `text-emphasis`: the style may be two words; the colour is one value.
     var color = if (wide) value else initial_value;
     for (parts) |at| {
@@ -1473,12 +1589,6 @@ fn otherShorthand(a: mem.Allocator, list: *std.ArrayList(Declaration), name: []c
     }
     try add(a, list, .text_emphasis_style, if (wide) value else if (words.items.len == 0) initial_value else words.items, important);
     return add(a, list, .text_emphasis_color, color, important);
-}
-
-/// Whether `v` is an image function or `url()`.
-fn image(v: css.Value) bool {
-    if (v == .token) return v.token.type == .url;
-    return v.group.open == .function and (std.ascii.eqlIgnoreCase(v.group.name, "url") or mem.endsWith(u8, v.group.name, "gradient") or std.ascii.eqlIgnoreCase(v.group.name, "image-set"));
 }
 
 fn lineStyle(k: []const u8) ?LineStyle {
@@ -1501,7 +1611,22 @@ fn decorationLines(value: []const css.Value) ?Lines {
     return if (found) out else null;
 }
 
-fn verticalAlign(v: css.Value, units: Units) ?VerticalAlign {
+fn verticalAlign(value: []const css.Value, units: Units) ?VerticalAlign {
+    // `first baseline`, `last baseline`, and a baseline with a shift.
+    var buffer: [4]css.Value = undefined;
+    const parts = layout.grammar.nonSpace(value, &buffer) orelse return null;
+    if (parts.len == 2 and eqlAny(keyword(parts[0]) orelse "", &.{ "first", "last" }) and eqlAny(keyword(parts[1]) orelse "", &.{"baseline"})) return .baseline;
+    if (parts.len == 2 and eqlAny(keyword(parts[0]) orelse "", &.{ "baseline", "alphabetic", "central", "center", "ideographic", "mathematical", "hanging" })) {
+        return verticalAlignOne(parts[1], units);
+    }
+    if (parts.len != 1) return null;
+    if (keyword(parts[0])) |k| {
+        if (eqlAny(k, &.{ "last", "alphabetic", "central", "center", "ideographic", "mathematical", "hanging" })) return .baseline;
+    }
+    return verticalAlignOne(parts[0], units);
+}
+
+fn verticalAlignOne(v: css.Value, units: Units) ?VerticalAlign {
     if (keyword(v)) |k| {
         const words = [_]struct { []const u8, VerticalAlign }{
             .{ "baseline", .baseline },       .{ "sub", .sub },       .{ "super", .super }, .{ "text-top", .text_top },
@@ -1542,6 +1667,21 @@ fn setDisplay(out: *Computed, value: []const css.Value) void {
     const flows = in_line and !block;
     out.atomic = flows and (root or kind);
     out.display = if (item) .list_item else if (flows) .@"inline" else .block;
+    out.box.formatting = .flow;
+    for (value) |v| {
+        const k = keyword(v) orelse continue;
+        const kinds = [_]struct { []const u8, layout.types.Formatting }{
+            .{ "flex", .flex },                .{ "inline-flex", .flex },         .{ "-webkit-box", .flex }, .{ "-webkit-flex", .flex },
+            .{ "-webkit-inline-box", .flex },  .{ "-webkit-inline-flex", .flex }, .{ "grid", .grid },        .{ "inline-grid", .grid },
+            .{ "table", .table },              .{ "inline-table", .table },       .{ "table-row", .table },  .{ "table-row-group", .table },
+            .{ "table-header-group", .table }, .{ "table-footer-group", .table }, .{ "table-cell", .table }, .{ "table-column", .table },
+            .{ "table-column-group", .table }, .{ "table-caption", .table },      .{ "ruby", .ruby },        .{ "math", .math },
+            .{ "contents", .contents },
+        };
+        for (kinds) |kind_| if (std.ascii.eqlIgnoreCase(k, kind_[0])) {
+            out.box.formatting = kind_[1];
+        };
+    }
 }
 
 fn keyword(v: css.Value) ?[]const u8 {
@@ -1606,7 +1746,13 @@ fn copyProperty(out: *Computed, property: Property, from: Computed) void {
         .display => {
             out.display = from.display;
             out.atomic = from.atomic;
+            out.box.formatting = from.box.formatting;
         },
+        .white_space_collapse => {
+            out.preformatted = from.preformatted;
+            out.keep_lines = from.keep_lines;
+        },
+        .text_wrap_mode => out.no_wrap = from.no_wrap,
         // Worked out first, by `fontSize`.
         .font_size => {},
         .font_style => out.italic = from.italic,
@@ -1633,7 +1779,7 @@ fn copyProperty(out: *Computed, property: Property, from: Computed) void {
     }
 }
 
-fn set(out: *Computed, property: Property, value: []const css.Value, parent: Computed, units: Units) void {
+fn set(out: *Computed, property: Property, value: []const css.Value, parent: Computed, units: Units, sink: layout.grammar.Sink) error{OutOfMemory}!void {
     if (value.len == 0) return;
     const v = value[0];
     const initial: Computed = .{};
@@ -1663,10 +1809,19 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
         } else if (values.length(v, units)) |l| {
             out.decoration_thickness = l;
         },
-        .vertical_align => if (verticalAlign(v, units)) |x| {
+        .vertical_align => if (verticalAlign(value, units)) |x| {
             out.vertical_align = x;
         },
         .display => setDisplay(out, value),
+        .white_space_collapse => if (keyword(v)) |k| {
+            if (eqlAny(k, &.{ "collapse", "preserve", "preserve-breaks", "break-spaces" })) {
+                out.preformatted = eqlAny(k, &.{ "preserve", "break-spaces" });
+                out.keep_lines = std.ascii.eqlIgnoreCase(k, "preserve-breaks");
+            }
+        },
+        .text_wrap_mode => if (keyword(v)) |k| {
+            if (eqlAny(k, &.{ "wrap", "nowrap" })) out.no_wrap = std.ascii.eqlIgnoreCase(k, "nowrap");
+        },
         .font_family => {
             // Kept as text; the first name is enough to choose a face.
             // No real name is long, and every run looks at it.
@@ -1737,9 +1892,9 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
         inline else => |p| {
             const name = @tagName(p);
             if (@hasField(Typography, name)) {
-                layout.set(name, &out.typography, value, units);
+                _ = try layout.set(name, &out.typography, value, units, sink);
             } else if (@hasField(Box, name)) {
-                layout.set(name, &out.box, value, units);
+                _ = try layout.set(name, &out.box, value, units, sink);
             }
         },
     }

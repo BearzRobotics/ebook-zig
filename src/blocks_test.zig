@@ -390,7 +390,9 @@ test "boxes" {
         \\.i { width: 3em; float: left; border-style: solid none }
     );
     defer b.deinit();
-    try testing.expectEqual(1, b.containers.len);
+    // The box of the div, and the floated and sized paragraph in it.
+    try testing.expectEqual(2, b.containers.len);
+    try testing.expectEqual(.right, b.containers[1].box.float);
     const box = b.containers[0];
     try testing.expectEqual(0, box.first);
     try testing.expectEqual(2, box.end);

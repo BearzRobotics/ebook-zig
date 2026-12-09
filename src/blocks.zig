@@ -99,8 +99,8 @@ pub const Cell = struct {
     box: style.Box = .{},
 };
 
-/// A block element with a background, border or padding, and the blocks it
-/// holds. Draw boxes from this list: `Block.style.box` is only that of the
+/// A block element with a background, border or padding, or that takes part
+/// in flex, grid, column or positioned layout, and the blocks it holds. Draw boxes from this list: `Block.style.box` is only that of the
 /// innermost element.
 pub const Container = struct {
     /// Its blocks are `blocks[first..end]`.
@@ -365,6 +365,8 @@ const Builder = struct {
     pending_letter: ?*const style.Computed = null,
     pending_line: ?*const style.Computed = null,
     families: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Lists of values that repeat, one copy each, in what is returned.
+    lists: std.StringHashMapUnmanaged([]const u8) = .empty,
     fonts: std.ArrayList(Font) = .empty,
     /// The case-folded family of each of `fonts`.
     font_keys: std.ArrayList([]const u8) = .empty,
@@ -604,6 +606,7 @@ const Builder = struct {
         const el = node.element;
         const name = el.name.local;
         var computed = try b.sheets.compute(b.gpa, node, outer.computed, outer.root_size, try b.hints(el));
+        try b.lasting(&computed);
         const dtbook = mem.eql(u8, el.name.uri, content.dtbook_ns);
         if (dtbook and computed.display == .@"inline" and isDtbookBlock(name)) computed.display = if (mem.eql(u8, name, "li")) .list_item else .block;
 
@@ -752,7 +755,9 @@ const Builder = struct {
 
         // The index of the box this element is.
         var boxed: ?usize = null;
-        if (block and computed.box.visible()) {
+        // A child of a flex or grid container takes part in its layout.
+        const item = outer.computed.box.formatting == .flex or outer.computed.box.formatting == .grid;
+        if (block and (computed.box.significant() or item)) {
             boxed = b.containers.items.len;
             try b.containers.append(b.a, .{ .first = @intCast(b.blocks.items.len), .end = 0, .box = computed.box, .color = computed.color });
         }
@@ -996,7 +1001,8 @@ const Builder = struct {
 
     /// The text of `::before` or `::after`.
     fn generate(b: *Builder, node: *const style.selector.Node, pseudo: style.selector.Pseudo, outer: Context, depth: u32) OOM!void {
-        const computed = try b.sheets.computePseudo(b.gpa, node, pseudo, outer.computed, outer.root_size) orelse return;
+        var computed = try b.sheets.computePseudo(b.gpa, node, pseudo, outer.computed, outer.root_size) orelse return;
+        try b.lasting(&computed);
         if (computed.display == .none) return;
         // It counts as a child of the element.
         defer b.leaveCounters(depth + 1);
@@ -1032,7 +1038,8 @@ const Builder = struct {
     }
 
     fn listMarker(b: *Builder, node: *const style.selector.Node, shape: *Shape, computed: style.Computed, root_size: f32, depth: u32) OOM!void {
-        const own = try b.sheets.computePseudo(b.gpa, node, .marker, computed, root_size);
+        var own = try b.sheets.computePseudo(b.gpa, node, .marker, computed, root_size);
+        if (own) |*c| try b.lasting(c);
         var buffer: [32]u8 = undefined;
         const typography = if (own) |c| c.typography else computed.typography;
         var text: []const u8 = style.marker(&buffer, typography.list_style_type, typography.list_style_string, shape.ordinal);
@@ -1240,6 +1247,48 @@ const Builder = struct {
         b.page_break = false;
         if (shape.interrupted) |i| i.* = false;
         return out;
+    }
+
+    /// `items` in what is returned, once for equal lists.
+    fn lastingList(b: *Builder, comptime T: type, items: []const T) OOM![]const T {
+        if (items.len == 0) return &.{};
+        const key = mem.sliceAsBytes(items);
+        const slot = try b.lists.getOrPut(b.temp, key);
+        if (!slot.found_existing) {
+            const copy_ = try b.a.alignedAlloc(u8, .@"8", key.len);
+            @memcpy(copy_, key);
+            slot.key_ptr.* = copy_;
+            slot.value_ptr.* = copy_;
+        }
+        const pointer: [*]const T = @ptrCast(@alignCast(slot.value_ptr.*.ptr));
+        return pointer[0..items.len];
+    }
+
+    /// Makes what the lists and texts of a struct point to last as long as
+    /// what is returned.
+    fn lastingFields(b: *Builder, ptr: anytype) OOM!void {
+        const info = @typeInfo(@TypeOf(ptr.*)).@"struct";
+        inline for (info.field_names, info.field_types) |name, F| {
+            const field = &@field(ptr.*, name);
+            if (F == []const u8) {
+                field.* = try b.intern(field.*);
+            } else if (F == style.layout.types.Image) {
+                field.text = try b.intern(field.text);
+            } else if (@typeInfo(F) == .pointer and @typeInfo(F).pointer.size == .slice) {
+                const E = @typeInfo(F).pointer.child;
+                if (E == style.layout.types.Image) {
+                    const copy_ = try b.temp.alloc(E, field.len);
+                    for (field.*, copy_) |one, *out| out.* = .{ .kind = one.kind, .text = try b.intern(one.text) };
+                    field.* = try b.lastingList(E, copy_);
+                } else field.* = try b.lastingList(E, field.*);
+            }
+        }
+    }
+
+    /// Makes what a style points to last as long as what is returned.
+    fn lasting(b: *Builder, computed: *style.Computed) OOM!void {
+        try b.lastingFields(&computed.typography);
+        try b.lastingFields(&computed.box);
     }
 
     /// One copy, in what is returned, of a string that repeats.

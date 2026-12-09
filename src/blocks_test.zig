@@ -936,3 +936,26 @@ test "shorthands for flex, columns, overflow and logical properties" {
     try testing.expectEqual(3, a.column_count.?);
     try testing.expect(a.row_gap != null and a.column_gap != null);
 }
+
+test "@counter-style, the standard's other styles and symbols()" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<ol class='a'><li>x</li><li>y</li><li>z</li></ol><ol class='b'><li>x</li></ol>" ++
+        "<ol class='c'><li>x</li><li>y</li></ol><ol class='d'><li>x</li></ol><p class='n'>n</p>",
+        \\@counter-style bracket { system: numeric; symbols: "0" "1"; prefix: "["; suffix: "] " }
+        \\@counter-style bad { system: numeric; symbols: "0" }
+        \\.a { list-style-type: bracket }
+        \\.b { list-style: thai }
+        \\.c { list-style-type: symbols(cyclic "*" "+") }
+        \\.d { list-style-type: bad }
+        \\.n::before { content: counter(x, bracket) " " counter(x, hiragana) }
+        \\.n { counter-increment: x 3 }
+    );
+    defer b.deinit();
+    try testing.expectEqualStrings("[1] ", b.blocks[0].marker);
+    try testing.expectEqualStrings("[10] ", b.blocks[1].marker);
+    try testing.expectEqualStrings("[11] ", b.blocks[2].marker);
+    try testing.expectEqualStrings("๑.", b.blocks[3].marker);
+    try testing.expectEqualStrings("* ", b.blocks[4].marker);
+    try testing.expectEqualStrings("+ ", b.blocks[5].marker);
+    // A style that is not valid is no style: its name is written in decimal.
+    try testing.expectEqualStrings("1.", b.blocks[6].marker);
+}

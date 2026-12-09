@@ -11,6 +11,7 @@ const css = @import("../css/parser.zig");
 const values = @import("values.zig");
 pub const types = @import("types.zig");
 pub const grammar = @import("grammar.zig");
+const counters = @import("counters.zig");
 const Length = values.Length;
 const Color = values.Color;
 const Units = values.Units;
@@ -49,6 +50,10 @@ pub const ListType = enum {
     lower_greek,
     /// `Typography.list_style_string`, as written in the sheet.
     string,
+    /// A style a sheet may define, or the standard has beyond those above:
+    /// `Typography.list_style_string` is its name, or `symbols()` encoded by
+    /// `counters.encodeSymbols`.
+    named,
     none,
 };
 pub const ListPosition = enum { outside, inside };
@@ -483,13 +488,18 @@ pub fn set(comptime name: []const u8, out: anytype, list: []const css.Value, uni
         if (v == .token and v.token.type == .string) {
             out.list_style_type = .string;
             out.list_style_string = v.token.value;
+        } else if (v == .group and v.group.open == .function and std.ascii.eqlIgnoreCase(v.group.name, "symbols")) {
+            const encoded = (try counters.encodeSymbols(sink.a, v.group)) orelse return false;
+            out.list_style_type = .named;
+            out.list_style_string = encoded;
         } else if (enumValue(ListType, v)) |x| {
-            if (x == .string) return false;
+            if (x == .string or x == .named) return false;
             field.* = x;
-        } else {
-            // A name no style defines is written as decimal.
-            field.* = .decimal;
-        }
+        } else if (v == .token and v.token.type == .ident) {
+            // A name no style defines is written as decimal, by whoever writes it.
+            out.list_style_type = .named;
+            out.list_style_string = v.token.value;
+        } else return false;
     } else if (comptime eql(u8, name, "list_style_string")) {
         // Set together with the type.
         return false;

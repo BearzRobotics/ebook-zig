@@ -17,6 +17,7 @@ pub const media = @import("media.zig");
 pub const Viewport = media.Viewport;
 pub const values = @import("values.zig");
 pub const layout = @import("layout.zig");
+pub const counters = @import("counters.zig");
 const valid = @import("valid.zig");
 const shorthand = @import("shorthand.zig");
 pub const Typography = layout.Typography;
@@ -429,6 +430,7 @@ pub const Face = struct {
 };
 
 const max_faces = 256;
+const max_counter_styles = 256;
 const max_sources = 8;
 
 /// A family name from the start of `values`, up to a comma: one string, or
@@ -543,6 +545,8 @@ pub const Sheets = struct {
     class_seen: std.StringHashMapUnmanaged(u64) = .empty,
     element: u64 = 0,
     faces: std.ArrayList(Face) = .empty,
+    /// What `@counter-style` rules define, the last of a name winning.
+    counter_styles: std.ArrayList(counters.Named) = .empty,
     /// Recorded in the faces of the next sheet added.
     base: u32 = 0,
     /// For `@media` conditions on size; set before adding the book's sheets.
@@ -678,6 +682,23 @@ pub const Sheets = struct {
 
     /// A rule without both a family and a source it can use is ignored. Of a
     /// descriptor written twice, the last one counts.
+    fn addCounterStyle(s: *Sheets, rule: css.Rule) error{OutOfMemory}!void {
+        if (!rule.block or s.counter_styles.items.len >= max_counter_styles) return;
+        // One name, which is none of the words that mean something else.
+        var name: ?[]const u8 = null;
+        for (rule.prelude) |v| {
+            if (isSpace(v)) continue;
+            if (name != null or v != .token or v.token.type != .ident) return;
+            name = v.token.value;
+        }
+        const given = name orelse return;
+        for ([_][]const u8{ "none", "inherit", "initial", "unset", "default", "revert", "revert-layer" }) |reserved| {
+            if (std.ascii.eqlIgnoreCase(given, reserved)) return;
+        }
+        const defined = try counters.parse(s.a, rule.declarations) orelse return;
+        try s.counter_styles.append(s.a, .{ .name = try s.a.dupe(u8, given), .style = defined });
+    }
+
     fn addFace(s: *Sheets, declarations: []const css.Declaration) error{OutOfMemory}!void {
         if (s.faces.items.len >= max_faces) return;
         var face: Face = .{ .family = "", .weight_min = 400, .weight_max = 400, .slant = .normal, .sources = &.{}, .base = s.base };
@@ -764,6 +785,7 @@ pub const Sheets = struct {
         var inside = place;
         inside.depth += 1;
         if (std.ascii.eqlIgnoreCase(rule.name, "font-face")) return s.addFace(rule.declarations);
+        if (std.ascii.eqlIgnoreCase(rule.name, "counter-style")) return s.addCounterStyle(rule);
         if (std.ascii.eqlIgnoreCase(rule.name, "media")) {
             if (!media.matches(rule.prelude, s.viewport)) return;
         } else if (std.ascii.eqlIgnoreCase(rule.name, "supports")) {

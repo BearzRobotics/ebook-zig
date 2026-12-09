@@ -979,20 +979,19 @@ const Builder = struct {
                     if (!all and !std.ascii.eqlIgnoreCase(g.name, "counter")) continue;
                     any = true;
                     const style_at: usize = if (all) 2 else 1;
-                    const kind = if (n > style_at) style.layout.enumValue(style.layout.ListType, parts[style_at]) orelse .decimal else .decimal;
+                    const kind_value: ?css.Value = if (n > style_at) parts[style_at] else null;
                     const between_ = if (all and n > 1 and parts[1] == .token) parts[1].token.value else "";
-                    var buffer: [32]u8 = undefined;
                     var written = false;
                     if (all) {
                         for (b.counters.items) |c| {
                             if (!mem.eql(u8, c.name, name) or out.items.len >= max_generated) continue;
                             if (written) try out.appendSlice(b.temp, between_[0..@min(between_.len, 64)]);
-                            try out.appendSlice(b.temp, style.layout.counter(&buffer, kind, c.value));
+                            try b.counterText(&out, kind_value, c.value);
                             written = true;
                         }
                     }
                     // A counter that was never made counts from zero.
-                    if (!written) try out.appendSlice(b.temp, style.layout.counter(&buffer, kind, if (b.counterNamed(name)) |c| c.value else 0));
+                    if (!written) try b.counterText(&out, kind_value, if (b.counterNamed(name)) |c| c.value else 0);
                 },
             }
         }
@@ -1037,12 +1036,66 @@ const Builder = struct {
         }
     }
 
+    /// The style a name stands for when it is one a sheet defines or one the
+    /// standard has that `ListType` has not; null for the others.
+    fn counterStyle(b: *Builder, name: []const u8) ?style.counters.Style {
+        if (style.counters.find(b.sheets.counter_styles.items, name)) |found| {
+            // The sheets' own are always used; of the standard's, those that
+            // `ListType` has are written by `style.marker`.
+            for (b.sheets.counter_styles.items) |own| if (mem.eql(u8, own.name, name)) return found;
+            if (style.layout.enumValue(style.layout.ListType, .{ .token = .{ .type = .ident, .start = 0, .end = 0, .value = name } }) != null) return null;
+            return found;
+        }
+        return null;
+    }
+
+    /// `n` as a counter written in the style that `value` names.
+    fn counterText(b: *Builder, out: *std.ArrayList(u8), value: ?css.Value, n: i64) OOM!void {
+        if (value) |v| {
+            if (v == .group and v.group.open == .function and std.ascii.eqlIgnoreCase(v.group.name, "symbols")) {
+                if (try style.counters.fromSymbols(b.temp, v.group)) |anonymous| {
+                    return style.counters.write(b.temp, out, b.sheets.counter_styles.items, anonymous, n, 0);
+                }
+            } else if (v == .token and v.token.type == .ident) {
+                if (b.counterStyle(v.token.value)) |found| return style.counters.write(b.temp, out, b.sheets.counter_styles.items, found, n, 0);
+            }
+        }
+        var buffer: [32]u8 = undefined;
+        const kind: style.layout.ListType = if (value) |v| style.layout.enumValue(style.layout.ListType, v) orelse .decimal else .decimal;
+        try out.appendSlice(b.temp, style.layout.counter(&buffer, if (kind == .named) .decimal else kind, n));
+    }
+
+    /// The marker of a list item whose style is one that `ListType` names, a
+    /// style a sheet defines or `symbols()`.
+    fn markerText(b: *Builder, typography: style.layout.Typography, ordinal: ?u32) OOM!?[]const u8 {
+        const kind = typography.list_style_type;
+        var found: ?style.counters.Style = null;
+        if (kind == .named) {
+            const written = typography.list_style_string;
+            found = if (mem.startsWith(u8, written, style.counters.separator)) try style.counters.decodeSymbols(b.temp, written) else b.counterStyle(written) orelse style.counters.builtin(written);
+            // A name that no style defines is written in decimal.
+            if (found == null) found = style.counters.builtin("decimal");
+        } else if (kind != .string and kind != .none) {
+            var name: [24]u8 = undefined;
+            const tag = @tagName(kind);
+            if (tag.len > name.len) return null;
+            for (tag, name[0..tag.len]) |c, *o| o.* = if (c == '_') '-' else c;
+            for (b.sheets.counter_styles.items) |own| {
+                if (mem.eql(u8, own.name, name[0..tag.len])) found = own.style;
+            }
+        }
+        const chosen = found orelse return null;
+        var out: std.ArrayList(u8) = .empty;
+        try style.counters.marker(b.temp, &out, b.sheets.counter_styles.items, chosen, ordinal orelse 1);
+        return out.items;
+    }
+
     fn listMarker(b: *Builder, node: *const style.selector.Node, shape: *Shape, computed: style.Computed, root_size: f32, depth: u32) OOM!void {
         var own = try b.sheets.computePseudo(b.gpa, node, .marker, computed, root_size);
         if (own) |*c| try b.lasting(c);
         var buffer: [32]u8 = undefined;
         const typography = if (own) |c| c.typography else computed.typography;
-        var text: []const u8 = style.marker(&buffer, typography.list_style_type, typography.list_style_string, shape.ordinal);
+        var text: []const u8 = try b.markerText(typography, shape.ordinal) orelse style.marker(&buffer, typography.list_style_type, typography.list_style_string, shape.ordinal);
         if (own) |c| {
             shape.marker_style = try b.publish(c);
             defer b.leaveCounters(depth + 1);

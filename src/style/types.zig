@@ -109,6 +109,15 @@ pub const Synthesis = struct {
 pub const OpticalSizing = enum { auto, none };
 pub const TextRendering = enum { auto, optimize_speed, optimize_legibility, geometric_precision };
 pub const TextJustify = enum { auto, none, inter_word, inter_character, distribute };
+pub const DominantBaseline = enum { auto, text_bottom, alphabetic, ideographic, middle, central, mathematical, hanging, text_top };
+pub const AlignmentBaseline = enum { baseline, text_bottom, alphabetic, ideographic, middle, central, mathematical, text_top, top, center, bottom };
+/// `text-autospace`: `normal` and `auto` are the reader's choice. The
+/// combinations of `ideograph-alpha`, `ideograph-numeric` and `punctuation`
+/// are not read.
+pub const TextAutospace = enum { normal, auto, no_autospace, ideograph_alpha, ideograph_numeric, punctuation };
+pub const BoxDecorationBreak = enum { slice, clone };
+pub const ContainerType = enum { normal, size, inline_size, scroll_state };
+pub const InterpolateSize = enum { numeric_only, allow_keywords };
 pub const TextWrapStyle = enum { auto, balance, stable, pretty };
 pub const SkipInk = enum { auto, none, all };
 pub const SpacingTrim = enum { normal, space_all, space_first, trim_start };

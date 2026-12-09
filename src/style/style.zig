@@ -329,6 +329,12 @@ pub const Property = enum {
     column_rule_color,
     column_fill,
     column_span,
+    dominant_baseline,
+    text_autospace,
+    alignment_baseline,
+    box_decoration_break,
+    container_type,
+    interpolate_size,
     white_space_collapse,
     text_wrap_mode,
     // The logical properties, which stand for physical ones (see `shorthand`).

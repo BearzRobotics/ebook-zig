@@ -107,6 +107,8 @@ pub const Typography = struct {
     font_optical_sizing: types.OpticalSizing = .auto,
     text_rendering: types.TextRendering = .auto,
     text_justify: types.TextJustify = .auto,
+    dominant_baseline: types.DominantBaseline = .auto,
+    text_autospace: types.TextAutospace = .normal,
     text_wrap_style: types.TextWrapStyle = .auto,
     hanging_punctuation: types.Hanging = .{},
     /// Null for `auto`.
@@ -234,6 +236,10 @@ pub const Box = struct {
     column_rule_color: ?Color = null,
     column_fill: types.ColumnFill = .balance,
     column_span: types.ColumnSpan = .none,
+    alignment_baseline: types.AlignmentBaseline = .baseline,
+    box_decoration_break: types.BoxDecorationBreak = .slice,
+    container_type: types.ContainerType = .normal,
+    interpolate_size: types.InterpolateSize = .numeric_only,
 
     /// Whether the layout needs to know about the box: it draws something,
     /// takes part in flex, grid, column or positioned layout, has a size or

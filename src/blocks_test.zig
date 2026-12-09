@@ -1006,3 +1006,18 @@ test "the font shorthand sets and resets all it should" {
     // A declaration without a family is not one.
     try testing.expectEqual(700, b.blocks[3].style.font_weight);
 }
+
+test "baselines, container-type, box-decoration-break and text-autospace" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<p>a</p>",
+        \\p { dominant-baseline: central; alignment-baseline: text-top; box-decoration-break: clone; container-type: inline-size; text-autospace: no-autospace; interpolate-size: allow-keywords }
+        \\p { container-type: bogus; text-autospace: ideograph-alpha extra }
+    );
+    defer b.deinit();
+    const s = b.blocks[0].style;
+    try testing.expectEqual(.central, s.typography.dominant_baseline);
+    try testing.expectEqual(.text_top, s.box.alignment_baseline);
+    try testing.expectEqual(.clone, s.box.box_decoration_break);
+    try testing.expectEqual(.inline_size, s.box.container_type);
+    try testing.expectEqual(.no_autospace, s.typography.text_autospace);
+    try testing.expectEqual(.allow_keywords, s.box.interpolate_size);
+}

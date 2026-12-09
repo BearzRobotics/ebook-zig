@@ -2,9 +2,9 @@
 //! Counter styles (CSS Counter Styles 3): the ones the standard names, the
 //! ones `@counter-style` defines, and `symbols()`.
 //!
-//! The styles of the standard that need rules this file does not have (the
-//! Armenian, Georgian, Hebrew, Ethiopic, Chinese and Korean ones) are not
-//! here; a name that no style defines is written in decimal.
+//! Every style that CSS Counter Styles 3 §6 and §7 defines is here, the
+//! longhand East Asian ones and `ethiopic-numeric` by their own algorithms; a
+//! name that no style defines is written in decimal.
 
 const std = @import("std");
 const mem = std.mem;
@@ -12,7 +12,9 @@ const Allocator = mem.Allocator;
 
 const css = @import("../css/parser.zig");
 
-pub const System = enum { cyclic, numeric, alphabetic, symbolic, additive, fixed, extends };
+/// `chinese` and `ethiopic` are the algorithms of §7.1.3 and §7.2; a sheet
+/// cannot name them, only the standard's styles use them.
+pub const System = enum { cyclic, numeric, alphabetic, symbolic, additive, fixed, extends, chinese, ethiopic };
 pub const Tuple = struct { weight: u32, symbol: []const u8 };
 /// A null bound is infinite.
 pub const Bound = struct { lo: ?i64, hi: ?i64 };
@@ -23,6 +25,8 @@ pub const Style = struct {
     system: System = .symbolic,
     /// The first counter value of a `fixed` style.
     first: i64 = 1,
+    /// For `chinese`: the informal variant (§7.1.3).
+    informal: bool = false,
     extends: []const u8 = "",
     symbols: []const []const u8 = &.{},
     additive: []const Tuple = &.{},
@@ -298,6 +302,243 @@ const earthly_branch = [_]u21{ '子', '丑', '寅', '卯', '辰', '巳', '午', 
 const heavenly_stem = [_]u21{ '甲', '乙', '丙', '丁', '戊', '己', '庚', '辛', '壬', '癸' };
 const cjk_digits = [_]u21{ '〇', '一', '二', '三', '四', '五', '六', '七', '八', '九' };
 
+const armenian_range = [_]Bound{.{ .lo = 1, .hi = 9999 }};
+const armenian = [_]Tuple{
+    .{ .weight = 9000, .symbol = "Ք" },
+    .{ .weight = 8000, .symbol = "Փ" },
+    .{ .weight = 7000, .symbol = "Ւ" },
+    .{ .weight = 6000, .symbol = "Ց" },
+    .{ .weight = 5000, .symbol = "Ր" },
+    .{ .weight = 4000, .symbol = "Տ" },
+    .{ .weight = 3000, .symbol = "Վ" },
+    .{ .weight = 2000, .symbol = "Ս" },
+    .{ .weight = 1000, .symbol = "Ռ" },
+    .{ .weight = 900, .symbol = "Ջ" },
+    .{ .weight = 800, .symbol = "Պ" },
+    .{ .weight = 700, .symbol = "Չ" },
+    .{ .weight = 600, .symbol = "Ո" },
+    .{ .weight = 500, .symbol = "Շ" },
+    .{ .weight = 400, .symbol = "Ն" },
+    .{ .weight = 300, .symbol = "Յ" },
+    .{ .weight = 200, .symbol = "Մ" },
+    .{ .weight = 100, .symbol = "Ճ" },
+    .{ .weight = 90, .symbol = "Ղ" },
+    .{ .weight = 80, .symbol = "Ձ" },
+    .{ .weight = 70, .symbol = "Հ" },
+    .{ .weight = 60, .symbol = "Կ" },
+    .{ .weight = 50, .symbol = "Ծ" },
+    .{ .weight = 40, .symbol = "Խ" },
+    .{ .weight = 30, .symbol = "Լ" },
+    .{ .weight = 20, .symbol = "Ի" },
+    .{ .weight = 10, .symbol = "Ժ" },
+    .{ .weight = 9, .symbol = "Թ" },
+    .{ .weight = 8, .symbol = "Ը" },
+    .{ .weight = 7, .symbol = "Է" },
+    .{ .weight = 6, .symbol = "Զ" },
+    .{ .weight = 5, .symbol = "Ե" },
+    .{ .weight = 4, .symbol = "Դ" },
+    .{ .weight = 3, .symbol = "Գ" },
+    .{ .weight = 2, .symbol = "Բ" },
+    .{ .weight = 1, .symbol = "Ա" },
+};
+const lower_armenian_range = [_]Bound{.{ .lo = 1, .hi = 9999 }};
+const lower_armenian = [_]Tuple{
+    .{ .weight = 9000, .symbol = "ք" },
+    .{ .weight = 8000, .symbol = "փ" },
+    .{ .weight = 7000, .symbol = "ւ" },
+    .{ .weight = 6000, .symbol = "ց" },
+    .{ .weight = 5000, .symbol = "ր" },
+    .{ .weight = 4000, .symbol = "տ" },
+    .{ .weight = 3000, .symbol = "վ" },
+    .{ .weight = 2000, .symbol = "ս" },
+    .{ .weight = 1000, .symbol = "ռ" },
+    .{ .weight = 900, .symbol = "ջ" },
+    .{ .weight = 800, .symbol = "պ" },
+    .{ .weight = 700, .symbol = "չ" },
+    .{ .weight = 600, .symbol = "ո" },
+    .{ .weight = 500, .symbol = "շ" },
+    .{ .weight = 400, .symbol = "ն" },
+    .{ .weight = 300, .symbol = "յ" },
+    .{ .weight = 200, .symbol = "մ" },
+    .{ .weight = 100, .symbol = "ճ" },
+    .{ .weight = 90, .symbol = "ղ" },
+    .{ .weight = 80, .symbol = "ձ" },
+    .{ .weight = 70, .symbol = "հ" },
+    .{ .weight = 60, .symbol = "կ" },
+    .{ .weight = 50, .symbol = "ծ" },
+    .{ .weight = 40, .symbol = "խ" },
+    .{ .weight = 30, .symbol = "լ" },
+    .{ .weight = 20, .symbol = "ի" },
+    .{ .weight = 10, .symbol = "ժ" },
+    .{ .weight = 9, .symbol = "թ" },
+    .{ .weight = 8, .symbol = "ը" },
+    .{ .weight = 7, .symbol = "է" },
+    .{ .weight = 6, .symbol = "զ" },
+    .{ .weight = 5, .symbol = "ե" },
+    .{ .weight = 4, .symbol = "դ" },
+    .{ .weight = 3, .symbol = "գ" },
+    .{ .weight = 2, .symbol = "բ" },
+    .{ .weight = 1, .symbol = "ա" },
+};
+const georgian_range = [_]Bound{.{ .lo = 1, .hi = 19999 }};
+const georgian = [_]Tuple{
+    .{ .weight = 10000, .symbol = "ჵ" },
+    .{ .weight = 9000, .symbol = "ჰ" },
+    .{ .weight = 8000, .symbol = "ჯ" },
+    .{ .weight = 7000, .symbol = "ჴ" },
+    .{ .weight = 6000, .symbol = "ხ" },
+    .{ .weight = 5000, .symbol = "ჭ" },
+    .{ .weight = 4000, .symbol = "წ" },
+    .{ .weight = 3000, .symbol = "ძ" },
+    .{ .weight = 2000, .symbol = "ც" },
+    .{ .weight = 1000, .symbol = "ჩ" },
+    .{ .weight = 900, .symbol = "შ" },
+    .{ .weight = 800, .symbol = "ყ" },
+    .{ .weight = 700, .symbol = "ღ" },
+    .{ .weight = 600, .symbol = "ქ" },
+    .{ .weight = 500, .symbol = "ფ" },
+    .{ .weight = 400, .symbol = "ჳ" },
+    .{ .weight = 300, .symbol = "ტ" },
+    .{ .weight = 200, .symbol = "ს" },
+    .{ .weight = 100, .symbol = "რ" },
+    .{ .weight = 90, .symbol = "ჟ" },
+    .{ .weight = 80, .symbol = "პ" },
+    .{ .weight = 70, .symbol = "ო" },
+    .{ .weight = 60, .symbol = "ჲ" },
+    .{ .weight = 50, .symbol = "ნ" },
+    .{ .weight = 40, .symbol = "მ" },
+    .{ .weight = 30, .symbol = "ლ" },
+    .{ .weight = 20, .symbol = "კ" },
+    .{ .weight = 10, .symbol = "ი" },
+    .{ .weight = 9, .symbol = "თ" },
+    .{ .weight = 8, .symbol = "ჱ" },
+    .{ .weight = 7, .symbol = "ზ" },
+    .{ .weight = 6, .symbol = "ვ" },
+    .{ .weight = 5, .symbol = "ე" },
+    .{ .weight = 4, .symbol = "დ" },
+    .{ .weight = 3, .symbol = "გ" },
+    .{ .weight = 2, .symbol = "ბ" },
+    .{ .weight = 1, .symbol = "ა" },
+};
+const hebrew_range = [_]Bound{.{ .lo = 1, .hi = 10999 }};
+const hebrew = [_]Tuple{
+    .{ .weight = 10000, .symbol = "י׳" },
+    .{ .weight = 9000, .symbol = "ט׳" },
+    .{ .weight = 8000, .symbol = "ח׳" },
+    .{ .weight = 7000, .symbol = "ז׳" },
+    .{ .weight = 6000, .symbol = "ו׳" },
+    .{ .weight = 5000, .symbol = "ה׳" },
+    .{ .weight = 4000, .symbol = "ד׳" },
+    .{ .weight = 3000, .symbol = "ג׳" },
+    .{ .weight = 2000, .symbol = "ב׳" },
+    .{ .weight = 1000, .symbol = "א׳" },
+    .{ .weight = 400, .symbol = "ת" },
+    .{ .weight = 300, .symbol = "ש" },
+    .{ .weight = 200, .symbol = "ר" },
+    .{ .weight = 100, .symbol = "ק" },
+    .{ .weight = 90, .symbol = "צ" },
+    .{ .weight = 80, .symbol = "פ" },
+    .{ .weight = 70, .symbol = "ע" },
+    .{ .weight = 60, .symbol = "ס" },
+    .{ .weight = 50, .symbol = "נ" },
+    .{ .weight = 40, .symbol = "מ" },
+    .{ .weight = 30, .symbol = "ל" },
+    .{ .weight = 20, .symbol = "כ" },
+    .{ .weight = 19, .symbol = "יט" },
+    .{ .weight = 18, .symbol = "יח" },
+    .{ .weight = 17, .symbol = "יז" },
+    .{ .weight = 16, .symbol = "טז" },
+    .{ .weight = 15, .symbol = "טו" },
+    .{ .weight = 10, .symbol = "י" },
+    .{ .weight = 9, .symbol = "ט" },
+    .{ .weight = 8, .symbol = "ח" },
+    .{ .weight = 7, .symbol = "ז" },
+    .{ .weight = 6, .symbol = "ו" },
+    .{ .weight = 5, .symbol = "ה" },
+    .{ .weight = 4, .symbol = "ד" },
+    .{ .weight = 3, .symbol = "ג" },
+    .{ .weight = 2, .symbol = "ב" },
+    .{ .weight = 1, .symbol = "א" },
+};
+
+/// The additive tuples of a longhand East Asian style (§7.1.1, §7.1.2): the
+/// digit and the marker of each place from 9000 down to 1, and zero. The
+/// informal styles write a one before a marker as the marker alone.
+fn longhand(comptime digits: [10]u21, comptime markers: [3]u21, comptime informal: bool) []const Tuple {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        var out: [37]Tuple = undefined;
+        var n: usize = 0;
+        for (0..3) |place| {
+            const weight: u32 = switch (place) {
+                0 => 1000,
+                1 => 100,
+                else => 10,
+            };
+            var d: u32 = 9;
+            while (d >= 1) : (d -= 1) {
+                const mark = std.fmt.comptimePrint("{u}", .{markers[place]});
+                const lead = if (informal and d == 1) "" else std.fmt.comptimePrint("{u}", .{digits[d]});
+                out[n] = .{ .weight = d * weight, .symbol = lead ++ mark };
+                n += 1;
+            }
+        }
+        var d: u32 = 9;
+        while (d >= 1) : (d -= 1) {
+            out[n] = .{ .weight = d, .symbol = std.fmt.comptimePrint("{u}", .{digits[d]}) };
+            n += 1;
+        }
+        out[n] = .{ .weight = 0, .symbol = std.fmt.comptimePrint("{u}", .{digits[0]}) };
+        const done = out;
+        return &done;
+    }
+}
+
+fn longhandStyle(comptime digits: [10]u21, comptime markers: [3]u21, comptime informal: bool, comptime suffix: []const u8, comptime negative: []const u8, comptime fallback: ?[]const u8) Style {
+    return .{
+        .system = .additive,
+        .additive = longhand(digits, markers, informal),
+        .range = &longhand_range,
+        .suffix = suffix,
+        .negative = .{ negative, "" },
+        .fallback = fallback,
+    };
+}
+
+const ethiopic_range = [_]Bound{.{ .lo = 1, .hi = null }};
+const longhand_range = [_]Bound{.{ .lo = -9999, .hi = 9999 }};
+// Digits 0 to 9 and the markers of thousands, hundreds and tens.
+const japanese_informal_digits = [10]u21{ 0x3007, 0x4E00, 0x4E8C, 0x4E09, 0x56DB, 0x4E94, 0x516D, 0x4E03, 0x516B, 0x4E5D };
+const japanese_informal_marks = [3]u21{ 0x5343, 0x767E, 0x5341 };
+const japanese_formal_digits = [10]u21{ 0x96F6, 0x58F1, 0x5F10, 0x53C2, 0x56DB, 0x4F0D, 0x516D, 0x4E03, 0x516B, 0x4E5D };
+const japanese_formal_marks = [3]u21{ 0x9621, 0x767E, 0x62FE };
+const hangul_digits = [10]u21{ 0xC601, 0xC77C, 0xC774, 0xC0BC, 0xC0AC, 0xC624, 0xC721, 0xCE60, 0xD314, 0xAD6C };
+const hangul_marks = [3]u21{ 0xCC9C, 0xBC31, 0xC2ED };
+const hanja_informal_digits = [10]u21{ 0x96F6, 0x4E00, 0x4E8C, 0x4E09, 0x56DB, 0x4E94, 0x516D, 0x4E03, 0x516B, 0x4E5D };
+const hanja_informal_marks = [3]u21{ 0x5343, 0x767E, 0x5341 };
+const hanja_formal_digits = [10]u21{ 0x96F6, 0x58F9, 0x8CB3, 0x53C3, 0x56DB, 0x4E94, 0x516D, 0x4E03, 0x516B, 0x4E5D };
+const hanja_formal_marks = [3]u21{ 0x4EDF, 0x767E, 0x62FE };
+
+/// The characters of a Chinese style (§7.1.3 table): ten digits, the markers
+/// of tens, hundreds and thousands, and the sign.
+fn chinese(comptime digits: [10]u21, comptime marks: [3]u21, comptime negative: u21, comptime informal: bool) Style {
+    const symbols = listOf(&(digits ++ marks));
+    return .{
+        .system = .chinese,
+        .informal = informal,
+        .symbols = symbols,
+        .range = &longhand_range,
+        .suffix = "、",
+        .negative = .{ std.fmt.comptimePrint("{u}", .{negative}), "" },
+        .fallback = "cjk-decimal",
+    };
+}
+const simp_informal_digits = [10]u21{ 0x96F6, 0x4E00, 0x4E8C, 0x4E09, 0x56DB, 0x4E94, 0x516D, 0x4E03, 0x516B, 0x4E5D };
+const simp_formal_digits = [10]u21{ 0x96F6, 0x58F9, 0x8D30, 0x53C1, 0x8086, 0x4F0D, 0x9646, 0x67D2, 0x634C, 0x7396 };
+const trad_formal_digits = [10]u21{ 0x96F6, 0x58F9, 0x8CB3, 0x53C3, 0x8086, 0x4F0D, 0x9678, 0x67D2, 0x634C, 0x7396 };
+const informal_marks = [3]u21{ 0x5341, 0x767E, 0x5343 };
+const formal_marks = [3]u21{ 0x62FE, 0x4F70, 0x4EDF };
+
 const circle_symbol = [_][]const u8{"\u{25E6}"};
 const disc_symbol = [_][]const u8{"\u{2022}"};
 const square_symbol = [_][]const u8{"\u{25AA}"};
@@ -344,6 +585,22 @@ pub const builtins = [_]Named{
     .{ .name = "cjk-earthly-branch", .style = .{ .system = .fixed, .symbols = listOf(&earthly_branch), .suffix = "、" } },
     .{ .name = "cjk-heavenly-stem", .style = .{ .system = .fixed, .symbols = listOf(&heavenly_stem), .suffix = "、" } },
     .{ .name = "cjk-decimal", .style = .{ .system = .numeric, .symbols = listOf(&cjk_digits), .suffix = "、" } },
+    .{ .name = "armenian", .style = .{ .system = .additive, .additive = &armenian, .range = &armenian_range } },
+    .{ .name = "upper-armenian", .style = .{ .system = .additive, .additive = &armenian, .range = &armenian_range } },
+    .{ .name = "lower-armenian", .style = .{ .system = .additive, .additive = &lower_armenian, .range = &lower_armenian_range } },
+    .{ .name = "georgian", .style = .{ .system = .additive, .additive = &georgian, .range = &georgian_range } },
+    .{ .name = "hebrew", .style = .{ .system = .additive, .additive = &hebrew, .range = &hebrew_range } },
+    .{ .name = "japanese-informal", .style = longhandStyle(japanese_informal_digits, japanese_informal_marks, true, "、", "マイナス", "cjk-decimal") },
+    .{ .name = "japanese-formal", .style = longhandStyle(japanese_formal_digits, japanese_formal_marks, false, "、", "マイナス", "cjk-decimal") },
+    .{ .name = "korean-hangul-formal", .style = longhandStyle(hangul_digits, hangul_marks, false, ", ", "마이너스 ", null) },
+    .{ .name = "korean-hanja-informal", .style = longhandStyle(hanja_informal_digits, hanja_informal_marks, true, ", ", "마이너스 ", null) },
+    .{ .name = "korean-hanja-formal", .style = longhandStyle(hanja_formal_digits, hanja_formal_marks, false, ", ", "마이너스 ", null) },
+    .{ .name = "simp-chinese-informal", .style = chinese(simp_informal_digits, informal_marks, 0x8D1F, true) },
+    .{ .name = "simp-chinese-formal", .style = chinese(simp_formal_digits, formal_marks, 0x8D1F, false) },
+    .{ .name = "trad-chinese-informal", .style = chinese(simp_informal_digits, informal_marks, 0x8CA0, true) },
+    .{ .name = "cjk-ideographic", .style = chinese(simp_informal_digits, informal_marks, 0x8CA0, true) },
+    .{ .name = "trad-chinese-formal", .style = chinese(trad_formal_digits, formal_marks, 0x8CA0, false) },
+    .{ .name = "ethiopic-numeric", .style = .{ .system = .ethiopic, .range = &ethiopic_range, .suffix = "/ " } },
 };
 
 /// The standard's style of this name.
@@ -473,6 +730,59 @@ fn initial(a: Allocator, out: *std.ArrayList(u8), s: Style, n: i64) Allocator.Er
             }
             if (m != 0) return false;
         },
+        .chinese => {
+            if (s.symbols.len != 13 or magnitude > 9999) return false;
+            if (magnitude == 0) {
+                try out.appendSlice(a, s.symbols[0]);
+                return true;
+            }
+            // §7.1.3: a digit and the marker of its place; zeros collapse to one
+            // between digits and none at the end; ten to nineteen drop the
+            // tens digit of the informal styles.
+            const places = [4]u64{ magnitude / 1000, magnitude / 100 % 10, magnitude / 10 % 10, magnitude % 10 };
+            var zero = false;
+            var started = false;
+            for (places, 0..) |d, i| {
+                if (d == 0) {
+                    zero = started;
+                    continue;
+                }
+                if (zero) try out.appendSlice(a, s.symbols[0]);
+                zero = false;
+                started = true;
+                if (!(s.informal and i == 2 and d == 1 and magnitude < 20)) try out.appendSlice(a, s.symbols[@intCast(d)]);
+                if (i < 3) try out.appendSlice(a, s.symbols[12 - i]);
+            }
+        },
+        .ethiopic => {
+            if (magnitude == 0) return false;
+            if (magnitude == 1) {
+                try out.appendSlice(a, "\u{1369}");
+                return true;
+            }
+            // §7.2: groups of two decimal digits, from the least significant.
+            var groups: [10]u64 = undefined;
+            var count: usize = 0;
+            var m = magnitude;
+            while (m != 0) : (m /= 100) {
+                groups[count] = m % 100;
+                count += 1;
+            }
+            var g = count;
+            while (g != 0) {
+                g -= 1;
+                const v = groups[g];
+                const odd = g % 2 == 1;
+                const drops = v == 0 or (g == count - 1 and v == 1) or (odd and v == 1);
+                if (!drops) {
+                    var buf: [4]u8 = undefined;
+                    if (v >= 10) try out.appendSlice(a, buf[0 .. std.unicode.utf8Encode(@intCast(0x1372 + v / 10 - 1), &buf) catch unreachable]);
+                    if (v % 10 != 0) try out.appendSlice(a, buf[0 .. std.unicode.utf8Encode(@intCast(0x1369 + v % 10 - 1), &buf) catch unreachable]);
+                }
+                if (odd and v != 0) try out.appendSlice(a, "\u{137B}");
+                if (!odd and g != 0) try out.appendSlice(a, "\u{137C}");
+            }
+        },
         .extends => return false,
     }
     return true;
@@ -599,6 +909,7 @@ pub fn parse(a: Allocator, declarations: []const css.Declaration) Allocator.Erro
                     s.first = if (values.len == 2) (integerOf(values[1]) orelse continue) else 1;
                     s.system = .fixed;
                 },
+                .chinese, .ethiopic => continue,
                 .extends => {
                     if (values.len != 2 or values[1] != .token or values[1].token.type != .ident) continue;
                     if (isIdent(values[1], "none") or std.ascii.eqlIgnoreCase(values[1].token.value, "inherit")) continue;
@@ -697,6 +1008,7 @@ pub fn parse(a: Allocator, declarations: []const css.Declaration) Allocator.Erro
         .numeric, .alphabetic => if (!have_symbols or s.symbols.len < 2) return null,
         .additive => if (!have_additive) return null,
         .extends => {},
+        .chinese, .ethiopic => return null,
     }
     return s;
 }
@@ -709,7 +1021,7 @@ pub fn fromSymbols(a: Allocator, g: *const css.Group) Allocator.Error!?Style {
     if (values.len != 0 and values[0] == .token and values[0].token.type == .ident) {
         const word = std.meta.stringToEnum(System, std.ascii.lowerString(try a.alloc(u8, values[0].token.value.len), values[0].token.value));
         if (word) |w| {
-            if (w == .additive or w == .extends or w == .fixed and false) return null;
+            if (w == .additive or w == .extends or w == .chinese or w == .ethiopic) return null;
             s.system = w;
             from = 1;
         }
@@ -771,6 +1083,44 @@ test "the standard's styles" {
         .{ "hiragana", 1, "あ" },
         .{ "cjk-earthly-branch", 13, "13" },
         .{ "cjk-decimal", 42, "四二" },
+        .{ "armenian", 1994, "ՌՋՂԴ" },
+        .{ "lower-armenian", 14, "ժդ" },
+        .{ "armenian", 10000, "10000" },
+        .{ "georgian", 1994, "ჩშჟდ" },
+        .{ "hebrew", 15, "טו" },
+        .{ "hebrew", 16, "טז" },
+        .{ "hebrew", 5784, "ה׳תשפד" },
+        .{ "japanese-informal", 6001, "六千一" },
+        .{ "japanese-informal", 0, "〇" },
+        .{ "japanese-informal", -5, "マイナス五" },
+        .{ "japanese-formal", 6001, "六阡壱" },
+        .{ "japanese-formal", 10, "壱拾" },
+        .{ "korean-hangul-formal", 10, "일십" },
+        .{ "korean-hangul-formal", 6001, "육천일" },
+        .{ "korean-hanja-informal", 99, "九十九" },
+        .{ "korean-hanja-formal", 101, "壹百壹" },
+        .{ "korean-hanja-formal", -3, "마이너스 參" },
+        .{ "simp-chinese-informal", 10, "十" },
+        .{ "simp-chinese-informal", 11, "十一" },
+        .{ "simp-chinese-informal", 100, "一百" },
+        .{ "simp-chinese-informal", 101, "一百零一" },
+        .{ "simp-chinese-informal", 110, "一百一十" },
+        .{ "simp-chinese-informal", 6001, "六千零一" },
+        .{ "simp-chinese-informal", 1010, "一千零一十" },
+        .{ "simp-chinese-informal", 0, "零" },
+        .{ "simp-chinese-informal", -12, "负十二" },
+        .{ "simp-chinese-informal", 10000, "一〇〇〇〇" },
+        .{ "simp-chinese-formal", 6001, "陆仟零壹" },
+        .{ "simp-chinese-formal", 10, "壹拾" },
+        .{ "trad-chinese-formal", 6001, "陸仟零壹" },
+        .{ "trad-chinese-formal", -2, "負貳" },
+        .{ "trad-chinese-informal", -2, "負二" },
+        .{ "cjk-ideographic", 6001, "六千零一" },
+        .{ "ethiopic-numeric", 1, "፩" },
+        .{ "ethiopic-numeric", 100, "፻" },
+        .{ "ethiopic-numeric", 78010092, "፸፰፻፩፼፺፪" },
+        .{ "ethiopic-numeric", 780100000092, "፸፰፻፩፼፼፺፪" },
+        .{ "ethiopic-numeric", 0, "0" },
         .{ "disc", 5, "\u{2022}" },
     };
     for (cases) |case| {
@@ -827,4 +1177,18 @@ test "hostile styles are bounded" {
     const bars = try shown(&.{}, add, 100_000);
     defer testing.allocator.free(bars);
     try testing.expectEqualStrings("100000", bars);
+}
+
+test "a sheet cannot name the algorithms of the longhand styles" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parsed = try css.parse(.block_contents, a, "system: chinese; symbols: 'a' 'b'", "", .{}, null);
+    var declarations: std.ArrayList(css.Declaration) = .empty;
+    for (parsed.value) |item| switch (item) {
+        .declaration => |d| try declarations.append(a, d),
+        else => {},
+    };
+    // The declaration is dropped, as an invalid one is; the default stands.
+    try testing.expectEqual(System.symbolic, (try parse(a, declarations.items)).?.system);
 }

@@ -266,3 +266,40 @@ test "every allocation failure is clean" {
     defer testing.allocator.free(file);
     try testing.checkAllAllocationFailures(testing.allocator, run, .{file});
 }
+
+test "region-based navigation" {
+    const opf =
+        \\<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="u">
+        \\<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="u">i</dc:identifier><dc:title>T</dc:title><dc:language>en</dc:language>
+        \\<meta property="dcterms:modified">2026-01-01T00:00:00Z</meta></metadata>
+        \\<manifest><item id="n" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+        \\<item id="p" href="page.xhtml" media-type="application/xhtml+xml"/>
+        \\<item id="d" href="data.xhtml" media-type="application/xhtml+xml" properties="data-nav"/></manifest>
+        \\<spine><itemref idref="n"/><itemref idref="p" properties="rendition:layout-pre-paginated"/></spine></package>
+    ;
+    const page_ = "<html xmlns='http://www.w3.org/1999/xhtml'><head><title>P</title><meta name='viewport' content='width=10,height=10'/></head><body><p id='r'>x</p></body></html>";
+    const head = "<html xmlns='http://www.w3.org/1999/xhtml' xmlns:epub='http://www.idpf.org/2007/ops'><head><title>D</title></head><body>";
+    const cases = [_]struct { []const u8, bool }{
+        .{ "<nav epub:type='region-based'><ol><li><a href='page.xhtml#xywh=percent:5,5,15,15'></a><ol><li><a href='page.xhtml#xyr=50,50,25'></a></li></ol></li>" ++
+            "<li><span><a href='page.xhtml#xyn=percent:0,50,50,0,100,50'></a><a href='page.xhtml#id=r'></a></span></li></ol></nav><nav epub:type='other'><p>y</p></nav>", true },
+        .{ "<nav><ol/></nav>", false },
+        .{ "<nav epub:type='region-based'><ol/><ol/></nav>", false },
+        .{ "<nav epub:type='region-based'><ol><li/></ol></nav>", false },
+        .{ "<nav epub:type='region-based'><ol><li><a></a></li></ol></nav>", false },
+        .{ "<nav epub:type='region-based'><ol><li><span><a href='page.xhtml'></a></span></li></ol></nav>", false },
+        .{ "<nav epub:type='region-based'><ol><li><a href='page.xhtml#xywh=1,2,3'></a></li></ol></nav>", false },
+        .{ "<nav epub:type='region-based'><ol><li><a href='page.xhtml#xyn=1,2,3,4,5'></a></li></ol></nav>", false },
+        .{ "<nav epub:type='region-based'><ol><li><a href='nav.xhtml'></a></li></ol></nav>", false },
+    };
+    for (cases) |case| {
+        const data = try std.fmt.allocPrint(testing.allocator, "{s}{s}</body></html>", .{ head, case[0] });
+        defer testing.allocator.free(data);
+        var r = try report(opf, good_nav, &.{ .{ .name = "page.xhtml", .data = page_ }, .{ .name = "data.xhtml", .data = data } });
+        defer r.deinit();
+        testing.expectEqual(case[1], r.findings.len == 0) catch |err| {
+            std.debug.print("{s}\n", .{case[0]});
+            for (r.findings) |f| std.debug.print("{f}\n", .{f});
+            return err;
+        };
+    }
+}

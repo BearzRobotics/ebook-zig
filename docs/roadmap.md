@@ -79,7 +79,8 @@ Proposed order; nothing is scheduled.
    element of §5.8.1 (role, content model; `EBZ-VAL-035`). The roles of the
    extension specifications are checked too (Indexes 1.0 §2.3.2.2,
    Dictionaries 1.0 §2.5.1.3, Manifest Role §2.2, Previews 1.0 §3.4). Region-Based
-   Navigation does not use package collections; its `nav` is not checked yet.
+   Navigation does not use package collections; its data navigation document and `nav`
+   are checked (§2 and §3, `EBZ-VAL` navigation document findings), 2026-12-10.
 7. **Samples.** Still none with HUFF/CDIC; one DAISY 3 book.
 8. A review of the code by a person, and longer coverage-guided fuzzing.
 

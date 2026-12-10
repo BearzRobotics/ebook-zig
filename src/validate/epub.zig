@@ -49,6 +49,7 @@ pub fn check(gpa: mem.Allocator, c: *Collector, bytes: []const u8, limits: Limit
     try k.documents();
     try k.remoteItems();
     try k.navigation();
+    try k.dataNavigation();
     try k.reachability();
     try k.overlays();
 }
@@ -1043,11 +1044,14 @@ const Checker = struct {
         const d = k.parsed.get(item) orelse return;
         if (ref.fragment.len == 0) return;
         // Not element ids: CFI, media fragments and SVG views.
-        for ([_][]const u8{ "epubcfi(", "svgView(", "t=", "xywh=", "xyn=", "xpointer(" }) |p| {
+        for ([_][]const u8{ "epubcfi(", "svgView(", "t=", "xywh=", "xyn=", "xyr=", "xpointer(" }) |p| {
             if (mem.startsWith(u8, ref.fragment, p)) return;
         }
         const decoded = std.Uri.percentDecodeInPlace(try k.a.dupe(u8, ref.fragment));
-        if (!d.ids.contains(decoded)) try k.add(.missing_fragment, from, ref.href);
+        // `id=` is the media fragment's way of naming an element.
+        if (d.ids.contains(decoded)) return;
+        if (mem.startsWith(u8, decoded, "id=") and d.ids.contains(decoded[3..])) return;
+        try k.add(.missing_fragment, from, ref.href);
     }
 
     /// A page outside the linear order must be reachable by a link.
@@ -1081,6 +1085,114 @@ const Checker = struct {
             try k.labels(rule, n.toc);
         }
         try k.ncxDocument();
+    }
+
+    /// The data navigation document and its region-based navigation
+    /// (EPUB Region-Based Navigation 1.0 §2 and §3).
+    fn dataNavigation(k: *Checker) Error!void {
+        var found: usize = 0;
+        for (k.pkg.items) |*item| {
+            if (!item.hasProperty("data-nav")) continue;
+            found += 1;
+            const path = k.pkg.path;
+            if (found == 2) try k.add(.navigation_document, path, "more than one data-nav item");
+            if (!mem.eql(u8, item.media_type, "application/xhtml+xml")) {
+                try k.add(.navigation_document, path, "the data-nav item is not XHTML");
+                continue;
+            }
+            const bytes = try k.read(item) orelse continue;
+            defer k.gpa.free(bytes);
+            var diag: Diagnostic = .{};
+            // A fault of the XML is reported with the other documents'.
+            var parsed = content.parse(k.gpa, bytes, item.location.archive, k.limits, &diag) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            defer parsed.deinit();
+            try k.dataNavs(parsed.document.root, item.location.archive, parsed.references);
+        }
+    }
+
+    fn dataNavs(k: *Checker, el: *const xmldoc.Element, path: []const u8, references: []const content.Reference) OOM!void {
+        if (el.name.is(content.xhtml_ns, "nav")) {
+            const types = el.attrNs(ops_ns, "type") orelse return k.add(.navigation_document, path, "a data nav has no epub:type");
+            var tokens = mem.tokenizeAny(u8, types, " \t\r\n");
+            while (tokens.next()) |token| {
+                if (!mem.eql(u8, token, "region-based")) continue;
+                var children = el.elements();
+                const list = children.next();
+                if (list == null or !list.?.name.is(content.xhtml_ns, "ol") or children.next() != null)
+                    return k.add(.navigation_document, path, "a region-based nav holds one ol");
+                return k.regions(list.?, path, references);
+            }
+            // Components of other types are for whoever defines them.
+            return;
+        }
+        var it = el.elements();
+        while (it.next()) |child| try k.dataNavs(child, path, references);
+    }
+
+    fn regions(k: *Checker, list: *const xmldoc.Element, path: []const u8, references: []const content.Reference) OOM!void {
+        const broken = "an item of a region-based nav is an a, or a span of two, and then perhaps an ol";
+        var items = list.elements();
+        while (items.next()) |li| {
+            if (!li.name.is(content.xhtml_ns, "li")) {
+                try k.add(.navigation_document, path, broken);
+                continue;
+            }
+            var children = li.elements();
+            const first = children.next() orelse {
+                try k.add(.navigation_document, path, broken);
+                continue;
+            };
+            if (first.name.is(content.xhtml_ns, "a")) {
+                try k.region(first, path, references);
+            } else if (first.name.is(content.xhtml_ns, "span")) {
+                var halves = first.elements();
+                var n: usize = 0;
+                while (halves.next()) |a| {
+                    if (!a.name.is(content.xhtml_ns, "a")) break try k.add(.navigation_document, path, broken);
+                    try k.region(a, path, references);
+                    n += 1;
+                }
+                if (n != 2) try k.add(.navigation_document, path, broken);
+            } else try k.add(.navigation_document, path, broken);
+            const inner = children.next() orelse continue;
+            if (!inner.name.is(content.xhtml_ns, "ol") or children.next() != null) {
+                try k.add(.navigation_document, path, broken);
+            } else try k.regions(inner, path, references);
+        }
+    }
+
+    /// The link of one region: into a fixed-layout document, with a fragment
+    /// of the forms of §3.5 if it is one of theirs.
+    fn region(k: *Checker, a: *const xmldoc.Element, path: []const u8, references: []const content.Reference) OOM!void {
+        const href = mem.trim(u8, a.attr("href") orelse return k.add(.navigation_document, path, "a region has no href"), " \t\r\n");
+        const target, const fragment_ = for (references) |ref| {
+            if (ref.kind == .link and ref.location == .archive and mem.eql(u8, ref.href, href)) break .{ ref.location.archive, ref.fragment };
+        } else return;
+        if (!regionSyntax(fragment_)) try k.add(.navigation_document, path, href);
+        // A missing or unlisted file is reported as any link to one is.
+        const i = k.items.get(try k.norm(target)) orelse return;
+        if (!k.fixedLayout(i)) try k.print(.navigation_document, path, "{s} is not in a fixed-layout document", .{shortened(href)});
+    }
+
+    /// Whether the item is in the spine and pre-paginated there.
+    fn fixedLayout(k: *Checker, item: u32) bool {
+        const rendition = "http://www.idpf.org/vocab/rendition/#";
+        var all = k.pkg.statements(rendition, "layout");
+        const global = if (all.next()) |value| mem.eql(u8, value, "pre-paginated") else false;
+        for (k.pkg.spine) |ref| {
+            if (ref.item != item) continue;
+            var tokens = mem.tokenizeAny(u8, ref.properties, " \t\r\n");
+            while (tokens.next()) |token| {
+                const name = k.pkg.referenceIn(token, rendition) orelse token;
+                if (mem.eql(u8, name, "layout-pre-paginated")) return true;
+                if (mem.eql(u8, name, "layout-reflowable")) return false;
+            }
+            return global;
+        }
+        return false;
     }
 
     /// The NCX, also when a navigation document takes its place for reading.
@@ -1242,6 +1354,32 @@ const Checker = struct {
 /// The core media types of EPUB 3.3 §3.2, and what EPUBCheck 5.4's tests also
 /// accept: AVIF, JPEG XL, `text/ecmascript`, and AAC or Opus in MP4.
 /// A collection role: an NMTOKEN, or an absolute URL with a fragment.
+/// `xywh=`, `xyr=` and `xyn=` fragments: an optional unit, then integers.
+/// Other fragments are not looked at.
+fn regionSyntax(fragment: []const u8) bool {
+    const eq = mem.indexOfScalar(u8, fragment, '=') orelse return true;
+    const kind = fragment[0..eq];
+    const wywh = mem.eql(u8, kind, "xywh");
+    const circle = mem.eql(u8, kind, "xyr");
+    if (!wywh and !circle and !mem.eql(u8, kind, "xyn")) return true;
+    var rest = fragment[eq + 1 ..];
+    for ([_][]const u8{ "pixel:", "percent:" }) |unit| {
+        if (mem.startsWith(u8, rest, unit)) {
+            rest = rest[unit.len..];
+            break;
+        }
+    }
+    var n: usize = 0;
+    var numbers = mem.splitScalar(u8, rest, ',');
+    while (numbers.next()) |number| : (n += 1) {
+        if (number.len == 0) return false;
+        for (number) |c| if (!std.ascii.isDigit(c)) return false;
+    }
+    if (wywh) return n == 4;
+    if (circle) return n == 3;
+    return n >= 4 and n % 2 == 0;
+}
+
 fn collectionRole(role: []const u8) bool {
     var token = true;
     for (role) |ch| {

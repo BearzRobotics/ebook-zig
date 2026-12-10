@@ -58,6 +58,7 @@ pub const Rule = enum {
     css,
     doctype,
     container_file,
+    collection,
 
     pub const Info = struct {
         id: []const u8,
@@ -104,6 +105,7 @@ pub const Rule = enum {
             .css => .{ .id = "EBZ-VAL-032", .severity = e, .category = .invalid_publication, .message = "style sheet breaks a rule", .remedy = "see the detail" },
             .doctype => .{ .id = "EBZ-VAL-033", .severity = e, .category = .invalid_publication, .message = "document type declaration is not allowed", .remedy = "remove the external identifier or entity declaration" },
             .container_file => .{ .id = "EBZ-VAL-034", .severity = e, .category = .invalid_publication, .message = "a file in META-INF breaks a rule", .remedy = "see the detail" },
+            .collection => .{ .id = "EBZ-VAL-035", .severity = e, .category = .invalid_publication, .message = "a collection breaks a rule", .remedy = "see the detail" },
         };
     }
 };

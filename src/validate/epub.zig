@@ -44,6 +44,7 @@ pub fn check(gpa: mem.Allocator, c: *Collector, bytes: []const u8, limits: Limit
     try k.metadata();
     try k.manifest();
     try k.spine();
+    try k.collections();
     try k.layoutAndPrefixes();
     try k.documents();
     try k.remoteItems();
@@ -411,6 +412,29 @@ const Checker = struct {
             if (current == item) break;
         }
         try k.add(.fallback, k.pkg.path, item.id);
+    }
+
+    /// §5.8.1: every `collection` has a role of NMTOKENs or absolute URLs with
+    /// a fragment, and holds collections, links, or both in that order. What a
+    /// role asks of its links is for the specification of that role.
+    fn collections(k: *Checker) OOM!void {
+        if (!k.epub3()) return;
+        try k.collectionList(k.pkg.collections, 0);
+    }
+
+    fn collectionList(k: *Checker, list: []const package.Collection, depth: u32) OOM!void {
+        if (depth > 16) return;
+        const path = k.pkg.path;
+        for (list) |c| {
+            var roles = mem.tokenizeAny(u8, c.role, " \t\r\n");
+            if (roles.peek() == null) try k.add(.collection, path, "has no role");
+            while (roles.next()) |role| {
+                if (!collectionRole(role)) try k.print(.collection, path, "role '{s}' is not an NMTOKEN or an absolute URL with a fragment", .{shortened(role)});
+            }
+            if (!c.well_formed) try k.print(.collection, path, "'{s}' does not hold collections and then links, one or more", .{shortened(c.role)});
+            for (c.links) |href| if (href.len == 0) try k.add(.collection, path, "a link has no href");
+            try k.collectionList(c.children, depth + 1);
+        }
     }
 
     fn spine(k: *Checker) OOM!void {
@@ -1124,6 +1148,21 @@ const Checker = struct {
 
 /// The core media types of EPUB 3.3 §3.2, and what EPUBCheck 5.4's tests also
 /// accept: AVIF, JPEG XL, `text/ecmascript`, and AAC or Opus in MP4.
+/// A collection role: an NMTOKEN, or an absolute URL with a fragment.
+fn collectionRole(role: []const u8) bool {
+    var token = true;
+    for (role) |ch| {
+        if (!(std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '-' or ch == '_' or ch == ':' or ch >= 0x80)) token = false;
+    }
+    if (token) return true;
+    // `scheme:...#fragment`, with no white space (the caller split on it).
+    if (!std.ascii.isAlphabetic(role[0])) return false;
+    const colon = mem.indexOfScalar(u8, role, ':') orelse return false;
+    for (role[0..colon]) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '+' or ch == '-' or ch == '.')) return false;
+    const hash = mem.indexOfScalar(u8, role, '#') orelse return false;
+    return hash > colon and hash + 1 < role.len;
+}
+
 fn isCore(media_type: []const u8) bool {
     const semicolon = mem.indexOfScalar(u8, media_type, ';');
     const essence = mem.trim(u8, media_type[0 .. semicolon orelse media_type.len], " ");

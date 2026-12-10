@@ -211,6 +211,9 @@ pub const Collection = struct {
     /// The `href`s of its `link` elements, as written.
     links: []const []const u8,
     children: []const Collection,
+    /// Whether its content follows §5.8.1: at most one `metadata`, first, then
+    /// collections, then links, and at least one of those.
+    well_formed: bool = true,
 };
 
 /// A `guide/reference` of an EPUB 2 package (deprecated in EPUB 3).
@@ -403,12 +406,26 @@ pub const Package = struct {
             var links: std.ArrayList([]const u8) = .empty;
             var title: []const u8 = "";
             var parts = el.elements();
+            var well_formed = true;
+            var metadata_seen = false;
+            var others: usize = 0;
             while (parts.next()) |part| {
                 if (part.name.is(opf_ns, "link")) {
                     if (budget.* == 0) return null;
                     budget.* -= 1;
+                    others += 1;
                     try links.append(a, try a.dupe(u8, part.attr("href") orelse ""));
-                } else if (part.name.is(opf_ns, "metadata") and title.len == 0) {
+                } else if (part.name.is(opf_ns, "collection")) {
+                    // Collections come before links.
+                    if (links.items.len != 0) well_formed = false;
+                    others += 1;
+                } else if (!part.name.is(opf_ns, "metadata")) {
+                    well_formed = false;
+                } else if (metadata_seen or others != 0) {
+                    well_formed = false;
+                }
+                if (part.name.is(opf_ns, "metadata")) metadata_seen = true;
+                if (part.name.is(opf_ns, "metadata") and title.len == 0) {
                     var meta = part.elements();
                     while (meta.next()) |m| {
                         if (mem.eql(u8, m.name.uri, dc_ns) and mem.eql(u8, m.name.local, "title")) {
@@ -424,6 +441,7 @@ pub const Package = struct {
                 .title = title,
                 .links = links.items,
                 .children = try readCollections(a, el, budget) orelse return null,
+                .well_formed = well_formed and others != 0,
             });
         }
         return out.items;

@@ -75,8 +75,10 @@ Proposed order; nothing is scheduled.
 5. **DAISY (S).** NCX `navList`: done 2026-12-09 (`Publication.nav_lists`). Distribution
    information (§11) and the `end` values of §7.8: done 2026-12-09. Left: nothing known but samples.
 6. **EPUB (M).** `bindings` and `collection`: read into `Package`, 2026-12-09.
-   `Publication.collections` too. Left: validation of the extension
-   specifications.
+   `Publication.collections` too. The validator checks the collection
+   element of §5.8.1 (role, content model; `EBZ-VAL-035`). Left: what each
+   extension specification (indexes, dictionaries, previews, region-based
+   navigation) asks of its collection, which needs those specifications.
 7. **Samples.** Still none with HUFF/CDIC; one DAISY 3 book.
 8. A review of the code by a person, and longer coverage-guided fuzzing.
 

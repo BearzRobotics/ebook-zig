@@ -71,6 +71,33 @@ test "faults are found" {
     try testing.expect(r.count(.@"error") > r.count(.warning));
 }
 
+test "collections follow their content model" {
+    const good = good_opf[0..std.mem.indexOf(u8, good_opf, "</package>").?];
+    const fine = try std.fmt.allocPrint(testing.allocator, "{s}<collection role='index preview http://example.org/r#x'><metadata xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:title>I</dc:title></metadata><collection role='index'><link href='nav.xhtml'/></collection><link href='nav.xhtml'/></collection></package>", .{good});
+    defer testing.allocator.free(fine);
+    var ok = try report(fine, good_nav, &.{});
+    defer ok.deinit();
+    try testing.expectEqual(0, ok.findings.len);
+    for ([_][]const u8{
+        "<collection><link href='nav.xhtml'/></collection>",
+        "<collection role='a b!'><link href='nav.xhtml'/></collection>",
+        "<collection role='index'/>",
+        "<collection role='index'><link href='nav.xhtml'/><collection role='x'><link href='nav.xhtml'/></collection></collection>",
+        "<collection role='index'><link href=''/></collection>",
+        "<collection role='index'><metadata/><metadata/><link href='nav.xhtml'/></collection>",
+        "<collection role='index'><link href='nav.xhtml'/><metadata/></collection>",
+    }) |bad| {
+        const opf = try std.fmt.allocPrint(testing.allocator, "{s}{s}</package>", .{ good, bad });
+        defer testing.allocator.free(opf);
+        var r = try report(opf, good_nav, &.{});
+        defer r.deinit();
+        testing.expect(r.has(.collection)) catch |err| {
+            std.debug.print("not found: {s}\n", .{bad});
+            return err;
+        };
+    }
+}
+
 test "META-INF files, remote and overlay faults" {
     const opf =
         \\<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="u">

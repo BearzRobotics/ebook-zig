@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 # Downloads the public test corpus into tests/corpus/ (ignored by git). Sources
 # and licenses are listed in tests/corpus/README.md.
-#   tests/fetch-corpus.sh [gutenberg|idpf|w3c|epubcheck|daisy ...]   (default: all)
+#   tests/fetch-corpus.sh [gutenberg|idpf|w3c|epubcheck|daisy|libmobi ...]   (default: all)
 # Needs rsync, curl, jq, git and zip. Re-running skips what is already there.
 set -eu
 corpus=$(cd "$(dirname "$0")/corpus" && pwd)
@@ -85,7 +85,16 @@ daisy() {
   done
 }
 
-[ $# -gt 0 ] || set -- gutenberg idpf w3c epubcheck daisy
+# Two of libmobi's test books: the same text compressed with HUFF/CDIC and not
+# compressed. LGPL-3.0, so they are fetched and never committed.
+libmobi() {
+  mkdir -p "$public/libmobi"
+  for f in sample-unicode-huffdic.mobi sample-unicode-uncompressed.mobi; do
+    get "https://raw.githubusercontent.com/bfabiszewski/libmobi/906274205c11944b628da1c553b255acb1af7c55/tests/samples/$f" "$public/libmobi/$f"
+  done
+}
+
+[ $# -gt 0 ] || set -- gutenberg idpf w3c epubcheck daisy libmobi
 for source in "$@"; do
   echo "fetching $source"
   "$source"

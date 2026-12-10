@@ -157,7 +157,9 @@ pub const Mobi = struct {
             .extra_flags = field(hdr, 224),
             .ncx_index = recordIndex(hdr, 228),
             // Before KF8 these places hold other things.
-            .fdst_index = if (field(hdr, 20) == 8) recordIndex(hdr, 176) else null,
+            // With a count of 1 or less the number can be anything (libmobi
+            // and KindleUnpack ignore it): the text is then one flow.
+            .fdst_index = if (field(hdr, 20) == 8 and field(hdr, 180) > 1) recordIndex(hdr, 176) else null,
             .skeleton_index = if (field(hdr, 20) == 8) recordIndex(hdr, 236) else null,
             .fragment_index = if (field(hdr, 20) == 8) recordIndex(hdr, 232) else null,
             .guide_index = if (field(hdr, 20) == 8) recordIndex(hdr, 244) else null,

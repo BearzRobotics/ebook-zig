@@ -108,7 +108,7 @@ pub fn read(gpa: mem.Allocator, m: *const Mobi, diag: ?*Diagnostic) Error!Book {
     for (b.raw_parts, parts, 0..) |raw, *file, i| file.* = .{
         .name = try partName(b.a, i),
         .media_type = "application/xhtml+xml",
-        .bytes = try b.rewrite(raw, @intCast(i), flows),
+        .bytes = try xmlDoctype(b.a, try b.rewrite(raw, @intCast(i), flows)),
     };
     const other = try b.a.alloc(File, flows.len - 1);
     for (flows[1..], other, 1..) |raw, *file, i| {
@@ -128,6 +128,16 @@ pub fn read(gpa: mem.Allocator, m: *const Mobi, diag: ?*Diagnostic) Error!Book {
         .landmarks = b.landmarks.items,
         .index_damaged = damaged,
     };
+}
+
+/// A part is served as XHTML, and some are written with HTML's `<!doctype`,
+/// which XML does not allow. Only the case changes, so no position moves.
+fn xmlDoctype(a: mem.Allocator, part: []const u8) mem.Allocator.Error![]const u8 {
+    // The declaration comes before the root element.
+    const at = mem.indexOf(u8, part[0..@min(part.len, 256)], "<!doctype") orelse return part;
+    const out = try a.dupe(u8, part);
+    @memcpy(out[at..][0..9], "<!DOCTYPE");
+    return out;
 }
 
 fn partName(a: mem.Allocator, i: usize) ![]const u8 {
@@ -653,6 +663,7 @@ pub fn testBook(gpa: mem.Allocator) ![]u8 {
     const image_at = fdst_at + 1;
     put(r0, 108, image_at);
     put(r0, 192, fdst_at);
+    put(r0, 196, 2); // flows
     put(r0, 244, ncx_at);
     put(r0, 248, fragment_at);
     put(r0, 252, skeleton_at);
@@ -701,6 +712,20 @@ test "assemble, rewrite links, contents and font" {
     try testing.checkAllAllocationFailures(testing.allocator, readAndFree, .{file});
 }
 
+test "a flow table number is ignored when the count says one flow" {
+    const file = try testBook(testing.allocator);
+    defer testing.allocator.free(file);
+    // Record 0 starts after the list of records; its offset is the first entry.
+    const r0 = mem.readInt(u32, file[palmdb.header_len..][0..4], .big);
+    mem.writeInt(u32, file[r0 + 192 ..][0..4], 0x0001_0027, .big);
+    mem.writeInt(u32, file[r0 + 196 ..][0..4], 1, .big);
+    var m = try Mobi.open(testing.allocator, file, .{}, null);
+    defer m.deinit();
+    var book = try read(testing.allocator, &m, null);
+    defer book.deinit();
+    try testing.expectEqual(0, book.flows.len);
+}
+
 test "damage anywhere is an error or a result, never a crash" {
     const file = try testBook(testing.allocator);
     defer testing.allocator.free(file);
@@ -712,6 +737,13 @@ test "damage anywhere is an error or a result, never a crash" {
             readAndFree(testing.allocator, file) catch {};
         }
     }
+}
+
+test "a lowercase doctype becomes the XML one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("<!DOCTYPE html><html/>", try xmlDoctype(arena.allocator(), "<!doctype html><html/>"));
+    try testing.expectEqualStrings("<html/>", try xmlDoctype(arena.allocator(), "<html/>"));
 }
 
 test "base 32 and attributes" {

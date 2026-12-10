@@ -109,7 +109,7 @@ Project Gutenberg MOBI and KF8 (partial download, 2026-12-06): 138 MOBI and 138 
 
 MobileRead (2026-12-07): 160 MOBI, PRC and AZW3 files all open, and all 3775 content documents give blocks. None uses HUFF/CDIC; 6 are combined MOBI+KF8.
 
-libmobi test books (2026-12-09): `sample-unicode-huffdic.mobi` (HUFF/CDIC) and its uncompressed twin, both combined files, open with no findings, and the text read from each is identical.
+libmobi test books (2026-12-09): `sample-unicode-huffdic.mobi` (HUFF/CDIC) and its uncompressed twin, both combined files, open with no findings, and the documents read from each differ only in one `<meta charset>` value, which is the files' own.
 
 Common publication model (2026-12-06): `Publication.open` opened 268 private,
 723 Gutenberg, 45 IDPF, 209 W3C and 9 DAISY-corpus publications. MOBI and AZW3

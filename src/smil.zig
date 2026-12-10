@@ -59,7 +59,57 @@ pub const Container = struct {
     textref: []const u8,
     /// `end`, which marks escapable structures and pauses in DAISY 3.
     end: []const u8,
+
+    /// What `end` says (§7.8); nothing, if it is not one of the allowed values.
+    pub fn endValues(c: Container) EndValues {
+        return parseEnd(c.end);
+    }
 };
+
+/// The `end` of a `seq` in DAISY 3 (Z39.86-2005 §7.8.1):
+/// `DTBuserEscape;childId.end`, `DTBuserResume(;childId.end + clock)?` or both.
+pub const EndValues = struct {
+    /// The structure can be escaped by the reader.
+    escapable: bool = false,
+    /// A producer pause: playback stops at the end of the structure until the
+    /// reader resumes.
+    pause: bool = false,
+    /// The id of the last child of the `seq`, which the pause follows; "" for
+    /// none.
+    child: []const u8 = "",
+    /// How long a producer pause lasts, if it is timed.
+    pause_us: ?u64 = null,
+};
+
+/// Reads an `end` attribute as §7.8.1 allows it. A value that is not one of
+/// those gives no escape and no pause. The result points into `text`.
+pub fn parseEnd(text: []const u8) EndValues {
+    var out: EndValues = .{};
+    var items = mem.splitScalar(u8, text, ';');
+    var count: usize = 0;
+    while (items.next()) |raw| {
+        const item = mem.trim(u8, raw, " \t\r\n");
+        count += 1;
+        if (count > 3) return .{};
+        if (mem.eql(u8, item, "DTBuserEscape")) {
+            if (out.escapable) return .{};
+            out.escapable = true;
+        } else if (mem.eql(u8, item, "DTBuserResume")) {
+            if (out.pause) return .{};
+            out.pause = true;
+        } else if (mem.indexOf(u8, item, ".end")) |dot| {
+            // `childId.end` or `childId.end + clock`, after an escape or a resume.
+            if ((!out.pause and !out.escapable) or out.child.len != 0 or dot == 0) return .{};
+            out.child = mem.trim(u8, item[0..dot], " \t");
+            const rest = mem.trim(u8, item[dot + ".end".len ..], " \t");
+            if (rest.len != 0) {
+                if (rest[0] != '+') return .{};
+                out.pause_us = parseClock(mem.trim(u8, rest[1..], " \t")) orelse return .{};
+            }
+        } else return .{};
+    }
+    return out;
+}
 
 /// A DAISY 3 `customTest`: a kind of structure the reader can turn off.
 pub const CustomTest = struct {
@@ -370,6 +420,24 @@ fn parseDecimalUs(text: []const u8) ?u64 {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+
+test "end values of a sequence" {
+    const none: EndValues = .{};
+    try testing.expectEqual(none, parseEnd(""));
+    const escape = parseEnd("DTBuserEscape;list1_c.end");
+    try testing.expect(escape.escapable and !escape.pause);
+    try testing.expectEqualStrings("list1_c", escape.child);
+    const pause = parseEnd("DTBuserResume;p3.end + 00:00:02.5");
+    try testing.expect(pause.pause and !pause.escapable);
+    try testing.expectEqualStrings("p3", pause.child);
+    try testing.expectEqual(2_500_000, pause.pause_us.?);
+    const both = parseEnd("DTBuserEscape; DTBuserResume;x.end");
+    try testing.expect(both.escapable and both.pause);
+    try testing.expectEqual(null, both.pause_us);
+    try testing.expectEqual(none, parseEnd("click"));
+    try testing.expectEqual(none, parseEnd("DTBuserResume;x.end + bogus"));
+    try testing.expectEqual(none, parseEnd("DTBuserEscape;DTBuserEscape"));
+}
 
 test "clock values" {
     const cases = [_]struct { []const u8, ?u64 }{

@@ -522,14 +522,14 @@ pub fn split(a: mem.Allocator, list: *List, name: []const u8, value: []const css
         if (parts.len == 0 or parts.len > 3) return true;
         const keyword_only = parts.len == 1 and ident(value[parts[0]]) != null;
         if (keyword_only and word(value[parts[0]], &.{"none"})) {
-            try append(a, list, .flex_grow, &.{numberValue(0)}, important);
-            try append(a, list, .flex_shrink, &.{numberValue(0)}, important);
+            try append(a, list, .flex_grow, comptime &.{numberValue(0)}, important);
+            try append(a, list, .flex_shrink, comptime &.{numberValue(0)}, important);
             try append(a, list, .flex_basis, style.auto_value, important);
             return true;
         }
         if (keyword_only and word(value[parts[0]], &.{"auto"})) {
-            try append(a, list, .flex_grow, &.{numberValue(1)}, important);
-            try append(a, list, .flex_shrink, &.{numberValue(1)}, important);
+            try append(a, list, .flex_grow, comptime &.{numberValue(1)}, important);
+            try append(a, list, .flex_shrink, comptime &.{numberValue(1)}, important);
             try append(a, list, .flex_basis, style.auto_value, important);
             return true;
         }
@@ -548,9 +548,9 @@ pub fn split(a: mem.Allocator, list: *List, name: []const u8, value: []const css
             }
         }
         if (n == 0 and basis == null) return true;
-        try append(a, list, .flex_grow, if (n > 0) numbers[0] else &.{numberValue(1)}, important);
-        try append(a, list, .flex_shrink, if (n > 1) numbers[1] else &.{numberValue(1)}, important);
-        try append(a, list, .flex_basis, basis orelse &.{percentValue(0)}, important);
+        try append(a, list, .flex_grow, if (n > 0) numbers[0] else comptime &.{numberValue(1)}, important);
+        try append(a, list, .flex_shrink, if (n > 1) numbers[1] else comptime &.{numberValue(1)}, important);
+        try append(a, list, .flex_basis, basis orelse comptime &.{percentValue(0)}, important);
         return true;
     }
 
@@ -560,8 +560,8 @@ pub fn split(a: mem.Allocator, list: *List, name: []const u8, value: []const css
             try append(a, list, .text_wrap_style, w, important);
             return true;
         }
-        var mode: []const css.Value = &.{identValue("wrap")};
-        var kind: []const css.Value = &.{identValue("auto")};
+        var mode: []const css.Value = comptime &.{identValue("wrap")};
+        var kind: []const css.Value = comptime &.{identValue("auto")};
         var seen_mode = false;
         var seen_style = false;
         if (parts.len == 0 or parts.len > 2) return true;
@@ -588,8 +588,8 @@ pub fn split(a: mem.Allocator, list: *List, name: []const u8, value: []const css
             try append(a, list, .flex_wrap, w, important);
             return true;
         }
-        var direction: []const css.Value = &.{identValue("row")};
-        var wrap_: []const css.Value = &.{identValue("nowrap")};
+        var direction: []const css.Value = comptime &.{identValue("row")};
+        var wrap_: []const css.Value = comptime &.{identValue("nowrap")};
         var seen_direction = false;
         var seen_wrap = false;
         if (parts.len == 0 or parts.len > 2) return true;
@@ -616,8 +616,8 @@ pub fn split(a: mem.Allocator, list: *List, name: []const u8, value: []const css
             try append(a, list, .white_space, value, important);
             return true;
         }
-        var collapse: []const css.Value = &.{identValue("collapse")};
-        var wrap_: []const css.Value = &.{identValue("wrap")};
+        var collapse: []const css.Value = comptime &.{identValue("collapse")};
+        var wrap_: []const css.Value = comptime &.{identValue("wrap")};
         var seen_collapse = false;
         var seen_wrap = false;
         if (parts.len == 0 or parts.len > 3) return true;
@@ -882,13 +882,13 @@ fn background(a: mem.Allocator, list: *List, value: []const css.Value, important
     }
     if (layers.items.len == 0) return true;
     var defaults: [7][]const css.Value = .{
-        &.{identValue("none")},
-        &.{ identValue("left"), identValue("top") },
-        &.{identValue("auto")},
-        &.{identValue("repeat")},
-        &.{identValue("scroll")},
-        &.{identValue("padding-box")},
-        &.{identValue("border-box")},
+        comptime &.{identValue("none")},
+        comptime &.{ identValue("left"), identValue("top") },
+        comptime &.{identValue("auto")},
+        comptime &.{identValue("repeat")},
+        comptime &.{identValue("scroll")},
+        comptime &.{identValue("padding-box")},
+        comptime &.{identValue("border-box")},
     };
     _ = &defaults;
     inline for (.{ "image", "position", "size", "repeat", "attachment", "origin", "clip" }, 0..) |field, i| {

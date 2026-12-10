@@ -59,7 +59,7 @@ pub const Decorations = struct {
 
     /// With the lines `computed` draws itself. Of two of a kind the inner one
     /// is kept.
-    pub fn with(outer: Decorations, computed: Computed) Decorations {
+    pub fn with(outer: Decorations, computed: *const Computed) Decorations {
         // The line's colour is that of the element that draws it.
         const line: Line = .{ .style = computed.decoration_style, .color = computed.decoration_color orelse computed.color, .thickness = computed.decoration_thickness };
         var out = outer;
@@ -1226,20 +1226,21 @@ pub const Sheets = struct {
     /// element, for `rem`. `hints` are what presentation attributes ask for,
     /// below anything a sheet says. `gpa` is for parsing those and the `style`
     /// attribute, and gets it all back.
-    pub fn compute(s: *Sheets, gpa: mem.Allocator, node: *const selector.Node, parent: Computed, root_size: f32, hints: []const u8) error{OutOfMemory}!Computed {
+    pub fn compute(s: *Sheets, gpa: mem.Allocator, node: *const selector.Node, parent: *const Computed, root_size: f32, hints: []const u8) error{OutOfMemory}!Computed {
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
         const temp = scratch.allocator();
-        var cascade: Cascade = .{};
+        const cascade = try temp.create(Cascade);
+        cascade.* = .{};
 
-        var hinted = if (hints.len != 0) try s.inline_(gpa, temp, hints, 1, &cascade) else null;
+        var hinted = if (hints.len != 0) try s.inline_(gpa, temp, hints, 1, cascade) else null;
         defer if (hinted) |*parsed| parsed.deinit();
         const el = node.element;
-        try s.collect(temp, node, &cascade);
-        var styled = if (el.attr("style")) |style| try s.inline_(gpa, temp, style, 3, &cascade) else null;
+        try s.collect(temp, node, cascade);
+        var styled = if (el.attr("style")) |style| try s.inline_(gpa, temp, style, 3, cascade) else null;
         defer if (styled) |*parsed| parsed.deinit();
 
-        return s.finish(temp, &cascade, parent, root_size);
+        return s.finish(temp, cascade, parent.*, root_size);
     }
 
     /// The style and the `content` of a margin box, as the book's rules make
@@ -1249,11 +1250,12 @@ pub const Sheets = struct {
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
         const temp = scratch.allocator();
-        var cascade: Cascade = .{};
+        const cascade = try temp.create(Cascade);
+        cascade.* = .{};
         for (box.declarations, 0..) |d, i| {
             take(&cascade.winners[@backingInt(d.property)], weight(d.important, 1, 0, 0, @intCast(i)), d);
         }
-        var out = try s.finish(temp, &cascade, .{}, root_size);
+        var out = try s.finish(temp, cascade, .{}, root_size);
         var content: []const u8 = "";
         if (out.content) |list| content = try layout.grammar.text(.{ .a = temp, .ctx = s, .keep_fn = keepBytes }, list);
         out.content = null;
@@ -1262,15 +1264,16 @@ pub const Sheets = struct {
 
     /// The style of `::before` and the like of `node`, whose own style is
     /// `own`; null if no rule is for it.
-    pub fn computePseudo(s: *Sheets, gpa: mem.Allocator, node: *const selector.Node, pseudo: selector.Pseudo, own: Computed, root_size: f32) error{OutOfMemory}!?Computed {
+    pub fn computePseudo(s: *Sheets, gpa: mem.Allocator, node: *const selector.Node, pseudo: selector.Pseudo, own: *const Computed, root_size: f32) error{OutOfMemory}!?Computed {
         if (!s.pseudos.contains(pseudo)) return null;
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
         const temp = scratch.allocator();
-        var cascade: Cascade = .{ .pseudo = pseudo };
-        try s.collect(temp, node, &cascade);
+        const cascade = try temp.create(Cascade);
+        cascade.* = .{ .pseudo = pseudo };
+        try s.collect(temp, node, cascade);
         if (!cascade.matched) return null;
-        return try s.finish(temp, &cascade, own, root_size);
+        return try s.finish(temp, cascade, own.*, root_size);
     }
 
     /// Puts what the sheets' rules say of `node` into `cascade`.

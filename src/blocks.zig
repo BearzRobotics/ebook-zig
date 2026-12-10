@@ -333,11 +333,11 @@ pub fn build(gpa: mem.Allocator, p: *Publication, resource: u32, diag: ?*Diagnos
         try b.pages.append(b.a, own);
         for (page.margin_boxes) |box| {
             const made = try b.sheets.marginBox(b.gpa, box, 1);
-            try b.page_boxes.append(b.a, .{ .page = @intCast(b.pages.items.len - 1), .kind = box.kind, .style = try b.publish(made.style), .content = try b.a.dupe(u8, made.content) });
+            try b.page_boxes.append(b.a, .{ .page = @intCast(b.pages.items.len - 1), .kind = box.kind, .style = try b.publish(&made.style), .content = try b.a.dupe(u8, made.content) });
         }
     }
     const root: style.selector.Node = .{ .element = parsed.document.root, .parent = null };
-    try b.element(&root, .{ .computed = .{} }, 0);
+    try b.element(&root, &.{ .computed = .{} }, 0);
     try b.close();
     try b.placeAnchors();
 
@@ -675,11 +675,15 @@ const Builder = struct {
 
     // ---------------------------------------------------------- walk
 
-    fn element(b: *Builder, node: *const style.selector.Node, outer: Context, depth: u32) OOM!void {
+    fn element(b: *Builder, node: *const style.selector.Node, outer: *const Context, depth: u32) OOM!void {
         const el = node.element;
         const name = el.name.local;
-        var computed = try b.sheets.compute(b.gpa, node, outer.computed, outer.root_size, try b.hints(el));
-        try b.lasting(&computed);
+        // The style and the context are large and this recurses, so they are
+        // not on the stack.
+        const computed = try b.gpa.create(style.Computed);
+        defer b.gpa.destroy(computed);
+        computed.* = try b.sheets.compute(b.gpa, node, &outer.computed, outer.root_size, try b.hints(el));
+        try b.lasting(computed);
         const dtbook = mem.eql(u8, el.name.uri, content.dtbook_ns);
         if (dtbook and computed.display == .@"inline" and isDtbookBlock(name)) computed.display = if (mem.eql(u8, name, "li")) .list_item else .block;
 
@@ -688,7 +692,9 @@ const Builder = struct {
         if (id) |v| try b.addAnchor(v);
         if (mem.eql(u8, name, "a")) if (el.attr("name")) |v| try b.addAnchor(v);
 
-        var in = outer;
+        const in = try b.gpa.create(Context);
+        defer b.gpa.destroy(in);
+        in.* = outer.*;
         if (el.attrNs(xmldoc.xml_namespace, "lang") orelse el.attr("lang")) |v| in.lang = try b.intern(v);
         var concealed = false;
         if (note != null and !outer.in_row and depth <= max_depth) {
@@ -698,11 +704,11 @@ const Builder = struct {
             if (concealed) computed.invisible = false;
             in.concealed = false;
         } else if (computed.display == .none or outer.concealed or depth > max_depth) {
-            in.computed = computed;
+            in.computed = computed.*;
             in.concealed = true;
             return b.hidden(node, in, depth);
         }
-        in.computed = computed;
+        in.computed = computed.*;
         if (depth == 0) in.root_size = computed.font_size;
         // What the children make is gone when this element ends.
         defer b.leaveCounters(depth);
@@ -788,7 +794,8 @@ const Builder = struct {
                 .em => |e| e,
                 .percent, .mixed => 0,
             };
-            var shape: Shape = .{ .style = computed, .interrupted = &interrupted, .level = in.list_depth, .lang = in.lang };
+            const shape = &in.shape;
+            shape.* = .{ .style = computed.*, .interrupted = &interrupted, .level = in.list_depth, .lang = in.lang };
             if (computed.margin_left == .em) shape.style.margin_left = .{ .em = in.margin_left };
             if (computed.margin_right == .em) shape.style.margin_right = .{ .em = in.margin_right };
             if (headingLevel(name, dtbook, in.section)) |level| {
@@ -808,7 +815,7 @@ const Builder = struct {
                     n.next = if (n.down) n.next -| 1 else n.next +| 1;
                 }
                 if (shape.ordinal) |n| try b.setCounter("list-item", n, depth);
-                try b.listMarker(node, &shape, computed, in.root_size, depth);
+                try b.listMarker(node, shape, computed, in.root_size, depth);
             } else if (outer.shape.kind == .list_item) {
                 // The item's first block is the item.
                 shape.kind = .list_item;
@@ -822,7 +829,6 @@ const Builder = struct {
                 in.in_row = true;
             }
             if (mem.eql(u8, name, "blockquote")) in.quote_depth +|= 1;
-            in.shape = shape;
         }
         if (mem.eql(u8, name, "hr")) return b.rule(in);
 
@@ -862,8 +868,8 @@ const Builder = struct {
         const letter_before = b.pending_letter;
         const line_before = b.pending_line;
         if (block) {
-            if (try b.sheets.computePseudo(b.gpa, node, .first_letter, computed, in.root_size)) |c| letter = try b.publish(c);
-            if (try b.sheets.computePseudo(b.gpa, node, .first_line, computed, in.root_size)) |c| line = try b.publish(c);
+            letter = try b.pseudoStyle(node, .first_letter, computed, in.root_size);
+            line = try b.pseudoStyle(node, .first_line, computed, in.root_size);
             if (letter != null) b.pending_letter = letter;
             if (line != null) b.pending_line = line;
         }
@@ -893,9 +899,16 @@ const Builder = struct {
         if (boxed) |i| b.containers.items[i].end = @intCast(b.blocks.items.len);
     }
 
+    /// The published style of a pseudo-element; its own function to keep the
+    /// copies off `element`'s frame.
+    noinline fn pseudoStyle(b: *Builder, node: *const style.selector.Node, pseudo: style.selector.Pseudo, own: *const style.Computed, root_size: f32) OOM!?*const style.Computed {
+        const computed = try b.sheets.computePseudo(b.gpa, node, pseudo, own, root_size) orelse return null;
+        return try b.publish(&computed);
+    }
+
     /// A computed style as it may be handed out.
-    fn plainStyle(b: *Builder, computed: style.Computed) OOM!style.Computed {
-        var out = computed;
+    fn plainStyle(b: *Builder, computed: *const style.Computed) OOM!style.Computed {
+        var out = computed.*;
         out.font_family = try b.intern(out.font_family);
         out.page = try b.intern(out.page);
         out.typography.list_style_string = try b.intern(out.typography.list_style_string);
@@ -908,7 +921,7 @@ const Builder = struct {
         return out;
     }
 
-    fn publish(b: *Builder, computed: style.Computed) OOM!*const style.Computed {
+    fn publish(b: *Builder, computed: *const style.Computed) OOM!*const style.Computed {
         const out = try b.a.create(style.Computed);
         out.* = try b.plainStyle(computed);
         return out;
@@ -969,7 +982,7 @@ const Builder = struct {
         }
     }
 
-    fn count(b: *Builder, computed: style.Computed, depth: u32) OOM!void {
+    fn count(b: *Builder, computed: *const style.Computed, depth: u32) OOM!void {
         try b.counterList(computed.counter_reset, 0, .reset, depth);
         try b.counterList(computed.counter_increment, 1, .increment, depth);
         try b.counterList(computed.counter_set, 0, .set, depth);
@@ -982,7 +995,7 @@ const Builder = struct {
     // ------------------------------------------------ generated content
 
     /// The quotation mark of a depth: from `quotes`, or the English pair.
-    fn quote(computed: style.Computed, level: u32, closing: bool) []const u8 {
+    fn quote(computed: *const style.Computed, level: u32, closing: bool) []const u8 {
         const written = computed.quotes orelse {
             if (level == 0) return if (closing) "\u{201D}" else "\u{201C}";
             return if (closing) "\u{2019}" else "\u{2018}";
@@ -1004,7 +1017,7 @@ const Builder = struct {
 
     /// The text `content` asks for; null for `none`, `normal` or nothing
     /// that can be read.
-    fn contentText(b: *Builder, el: *const xmldoc.Element, computed: style.Computed) OOM!?[]const u8 {
+    fn contentText(b: *Builder, el: *const xmldoc.Element, computed: *const style.Computed) OOM!?[]const u8 {
         const list = computed.content orelse return null;
         var out: std.ArrayList(u8) = .empty;
         var any = false;
@@ -1073,22 +1086,22 @@ const Builder = struct {
     }
 
     /// The text of `::before` or `::after`.
-    fn generate(b: *Builder, node: *const style.selector.Node, pseudo: style.selector.Pseudo, outer: Context, depth: u32) OOM!void {
-        var computed = try b.sheets.computePseudo(b.gpa, node, pseudo, outer.computed, outer.root_size) orelse return;
+    fn generate(b: *Builder, node: *const style.selector.Node, pseudo: style.selector.Pseudo, outer: *const Context, depth: u32) OOM!void {
+        var computed = try b.sheets.computePseudo(b.gpa, node, pseudo, &outer.computed, outer.root_size) orelse return;
         try b.lasting(&computed);
         if (computed.display == .none) return;
         // It counts as a child of the element.
         defer b.leaveCounters(depth + 1);
-        try b.count(computed, depth + 1);
-        const whole = try b.contentText(node.element, computed) orelse return;
+        try b.count(&computed, depth + 1);
+        const whole = try b.contentText(node.element, &computed) orelse return;
         const text = whole[0..@min(whole.len, max_generated - b.generated_bytes)];
         b.generated_bytes += text.len;
         if (text.len == 0) return;
 
-        var in = outer;
+        var in = outer.*;
         in.computed = computed;
         if (computed.atomic) in.decoration = .{};
-        in.decoration = in.decoration.with(computed);
+        in.decoration = in.decoration.with(&computed);
         const block = computed.display != .@"inline" and !in.in_row;
         if (block) {
             try b.close();
@@ -1103,7 +1116,7 @@ const Builder = struct {
         }
         b.generating = true;
         defer b.generating = false;
-        try b.add(text, in);
+        try b.add(text, &in);
         if (block) {
             try b.close();
             if (computed.break_after == .page) b.page_break = true;
@@ -1164,17 +1177,17 @@ const Builder = struct {
         return out.items;
     }
 
-    fn listMarker(b: *Builder, node: *const style.selector.Node, shape: *Shape, computed: style.Computed, root_size: f32, depth: u32) OOM!void {
+    fn listMarker(b: *Builder, node: *const style.selector.Node, shape: *Shape, computed: *const style.Computed, root_size: f32, depth: u32) OOM!void {
         var own = try b.sheets.computePseudo(b.gpa, node, .marker, computed, root_size);
         if (own) |*c| try b.lasting(c);
         var buffer: [32]u8 = undefined;
         const typography = if (own) |c| c.typography else computed.typography;
         var text: []const u8 = try b.markerText(typography, shape.ordinal) orelse style.marker(&buffer, typography.list_style_type, typography.list_style_string, shape.ordinal);
         if (own) |c| {
-            shape.marker_style = try b.publish(c);
+            shape.marker_style = try b.publish(&c);
             defer b.leaveCounters(depth + 1);
-            try b.count(c, depth + 1);
-            if (c.content != null) text = try b.contentText(node.element, c) orelse "";
+            try b.count(&c, depth + 1);
+            if (c.content != null) text = try b.contentText(node.element, &c) orelse "";
         }
         shape.marker = try b.intern(text[0..@min(text.len, 256)]);
     }
@@ -1221,8 +1234,8 @@ const Builder = struct {
             run.font = try b.chooseFont(family, computed.font_weight, computed.italic);
             run.color = computed.color;
             run.transform = computed.text_transform;
-            run.typography = (try b.plainStyle(computed.*)).typography;
-            run.decoration = run.decoration.with(computed.*);
+            run.typography = (try b.plainStyle(computed)).typography;
+            run.decoration = run.decoration.with(computed);
             if (computed.box.background_color) |c| run.background = c;
         }
     }
@@ -1237,7 +1250,7 @@ const Builder = struct {
 
     /// Ids inside what is not shown still lead to the place, and notes there
     /// still come out.
-    fn hidden(b: *Builder, node: *const style.selector.Node, in: Context, depth: u32) OOM!void {
+    fn hidden(b: *Builder, node: *const style.selector.Node, in: *const Context, depth: u32) OOM!void {
         if (depth > max_depth) return;
         const siblings = try b.elementsOf(node.element);
         for (siblings, 0..) |child, index| {
@@ -1281,7 +1294,7 @@ const Builder = struct {
 
     /// The pictures and words of inline SVG, as in a cover or a fixed page.
     /// Each `text` element is a paragraph, in document order.
-    fn svg(b: *Builder, el: *const xmldoc.Element, in: Context, depth: u32) OOM!void {
+    fn svg(b: *Builder, el: *const xmldoc.Element, in: *const Context, depth: u32) OOM!void {
         if (depth > max_depth) return;
         var it = el.elements();
         while (it.next()) |child| {
@@ -1289,11 +1302,11 @@ const Builder = struct {
             if (child.name.is(content.svg_ns, "image") and !in.in_row) {
                 try b.image(child.attr("href") orelse child.attrNs(xlink_ns, "href"), "", child, in);
             } else if (child.name.is(content.svg_ns, "text")) {
-                var words = in;
+                var words = in.*;
                 words.computed.preformatted = false;
                 // In a table row they are words of the cell.
                 if (in.in_row) b.space = true else try b.close();
-                try b.add(try child.textContent(b.temp), words);
+                try b.add(try child.textContent(b.temp), &words);
                 if (in.in_row) b.space = true else try b.close();
             } else try b.svg(child, in, depth + 1);
         }
@@ -1340,7 +1353,7 @@ const Builder = struct {
         b.waiting = 0;
     }
 
-    fn start(b: *Builder, in: Context, kind: Kind) OOM!Block {
+    fn start(b: *Builder, in: *const Context, kind: Kind) OOM!Block {
         if (b.text.items.len != 0 or b.blocks.items.len != 0) try b.text.append(b.a, '\n');
         const shape = in.shape;
         var out: Block = .{
@@ -1370,7 +1383,7 @@ const Builder = struct {
         };
         out.style.break_before = if (b.page_break) .page else if (shape.style.break_before == .page) .auto else shape.style.break_before;
         if (shape.style.break_after == .page) out.style.break_after = .auto;
-        out.style = try b.plainStyle(out.style);
+        out.style = try b.plainStyle(&out.style);
         b.page_break = false;
         if (shape.interrupted) |i| i.* = false;
         return out;
@@ -1474,7 +1487,7 @@ const Builder = struct {
         }
     }
 
-    fn add(b: *Builder, raw: []const u8, in: Context) OOM!void {
+    fn add(b: *Builder, raw: []const u8, in: *const Context) OOM!void {
         // What is inside may be made visible again.
         if (in.computed.invisible) return;
         const keep = in.computed.preformatted;
@@ -1536,7 +1549,7 @@ const Builder = struct {
     }
 
     /// Starts a run where the look or the link changes.
-    fn style_(b: *Builder, in: Context) OOM!void {
+    fn style_(b: *Builder, in: *const Context) OOM!void {
         const c = in.computed;
         const family = try b.intern(c.font_family);
         const run: Run = .{
@@ -1599,7 +1612,7 @@ const Builder = struct {
 
     /// Starts a cell, and the row's block with its first, so that empty cells
     /// keep their column. A row with no words is dropped by `close`.
-    fn openCell(b: *Builder, el: *const xmldoc.Element, in: Context) OOM!usize {
+    fn openCell(b: *Builder, el: *const xmldoc.Element, in: *const Context) OOM!usize {
         if (b.open == null) b.open = try b.start(in, in.shape.kind);
         if (b.cells.items.len != 0) {
             b.cells.items[b.cells.items.len - 1].end = @intCast(b.text.items.len);
@@ -1621,7 +1634,7 @@ const Builder = struct {
         return b.cells.items.len - 1;
     }
 
-    fn image(b: *Builder, src: ?[]const u8, alt: []const u8, el: *const xmldoc.Element, in: Context) OOM!void {
+    fn image(b: *Builder, src: ?[]const u8, alt: []const u8, el: *const xmldoc.Element, in: *const Context) OOM!void {
         if (in.computed.invisible) return;
         const interrupted = b.open != null;
         try b.close();
@@ -1658,7 +1671,7 @@ const Builder = struct {
         return std.fmt.parseInt(u32, value orelse return null, 10) catch null;
     }
 
-    fn rule(b: *Builder, in: Context) OOM!void {
+    fn rule(b: *Builder, in: *const Context) OOM!void {
         if (in.computed.invisible) return;
         if (in.in_row) {
             b.space = true;

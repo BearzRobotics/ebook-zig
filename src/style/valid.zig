@@ -324,14 +324,15 @@ fn judgedHere(property: Property) bool {
 fn readable(property: Property, value: []const css.Value, units: Units, a: mem.Allocator) bool {
     var dummy: Dummy = .{ .a = a };
     const sink: layout.grammar.Sink = .{ .a = a, .ctx = &dummy, .keep_fn = Dummy.keep };
+    // One of each, not one per property: they are large, and so is the list.
+    var t: layout.Typography = .{};
+    var b: layout.Box = .{};
     switch (property) {
         inline else => |p| {
             const name = @tagName(p);
             if (@hasField(layout.Typography, name)) {
-                var t: layout.Typography = .{};
                 return layout.set(name, &t, value, units, sink) catch false;
             } else if (@hasField(layout.Box, name)) {
-                var b: layout.Box = .{};
                 return layout.set(name, &b, value, units, sink) catch false;
             }
             return false;

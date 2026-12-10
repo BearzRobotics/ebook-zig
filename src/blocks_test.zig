@@ -1101,3 +1101,41 @@ test "@page margin boxes" {
     try testing.expect(b.page_boxes[2].style.box.background_color != null);
     try testing.expectEqual(1, b.page_boxes[3].page);
 }
+
+test "values a shorthand makes outlive the shorthand" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>",
+        \\<div class="a">a</div><div class="b">b</div><div class="c">c</div><div class="d">d</div>
+    , "div { border: 1px solid } .a { flex: auto } .b { flex: 3 } .c { flex: 10px; flex-flow: column; white-space: preserve; text-wrap: balance; background: url(i.png) } .d { flex: none }");
+    defer b.deinit();
+    var found: usize = 0;
+    for (b.containers) |c| {
+        if (c.box.flex_grow == 0 and c.box.flex_shrink == 0) found += 1;
+        if (c.box.flex_grow == 3) {
+            try testing.expectEqual(1, c.box.flex_shrink);
+            try testing.expectEqual(0, c.box.flex_basis.?.percent);
+            found += 1;
+        }
+        if (c.box.flex_grow == 1 and c.box.flex_direction == .column) found += 1;
+    }
+    try testing.expectEqual(3, found);
+}
+
+fn nestedBook(failed: *bool) void {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    for (0..200) |_| body.appendSlice(testing.allocator, "<div style='flex: 1'>") catch return;
+    body.appendSlice(testing.allocator, "<p class='q'>deep</p>") catch return;
+    for (0..200) |_| body.appendSlice(testing.allocator, "</div>") catch return;
+    var b = blocksOf("<link rel='stylesheet' href='s.css'/>", body.items, ".q::first-letter { color: red } div::before { content: 'x' }") catch {
+        failed.* = true;
+        return;
+    };
+    b.deinit();
+}
+
+test "deeply nested elements fit an ordinary thread's stack" {
+    var failed = false;
+    const thread = try std.Thread.spawn(.{ .stack_size = 8 << 20 }, nestedBook, .{&failed});
+    thread.join();
+    try testing.expect(!failed);
+}

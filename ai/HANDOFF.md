@@ -1,4 +1,4 @@
-# ebook-zig handoff (2026-12-08)
+# ebook-zig handoff (2026-12-09)
 
 Read `ai/AGENT.md`, `ai/AGENTS.md`, `ai/SPEC.md`, then this file.
 `docs/standards.md` is the coverage matrix; `docs/architecture.md` the module
@@ -6,7 +6,7 @@ map; `docs/roadmap.md` what is next.
 
 ## State
 
-0.1.0-rc.6 is a GitHub pre-release on `main`, made for dkde's PDF reader and
+0.1.0-rc.7 is a GitHub pre-release on `main`, made for dkde's PDF reader and
 util-terminal's document viewer. rc.2 added `Publication.cover`, `resolve` and
 `blocks` with basic styling (decision 0007); rc.3 added notes, table cells,
 direction and language; rc.4 the fixes from a second security review (its
@@ -20,12 +20,12 @@ handle the new `Format` cases (`fb2`, `cbz`, `cbr`) and `Source` cases (`fb2`,
 `comic`). CBR brings in C code and libc by default on Linux (`-Dcbr`, decision
 0009).
 
-Branch `css` (local, not pushed or released) adds embedded fonts and much more
-CSS (`docs/roadmap.md`, item 3; the maintainer asked on 2026-12-08 for support
-well beyond what their own books use). Consumers must note for the next
-release: `Length` has a new `mixed` case; runs and blocks have new fields
-(`generated` text, markers, decorations, typography); `Publication.viewport` is
-new.
+rc.7 adds the computed-style CSS work, `Publication.viewport`, `nav_lists` and
+`collections`, DAISY distribution information, collection validation and the
+KF8 fixes. Consumers must note: `style.Length` has a `mixed` case,
+`validate.Rule` has `collection`, runs and blocks have new fields (`generated`
+text, markers, decorations, typography). Both consumers pin the release
+pdfrender-zig uses, so pdfrender-zig moves first.
 
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.
@@ -34,14 +34,14 @@ No format is complete in the sense of SPEC §13.
 
 ## Waiting for the maintainer
 
-- Feedback from dkde and util-terminal on rc.6.
+- Feedback from dkde and util-terminal on rc.7.
 - Standard Ebooks is not in the test corpus: its robots.txt bars Claude.
 - No HTML parser; lexbor and Gumbo are Apache-2.0 and need an explicit yes.
 
 ## Unverified
 
-HUFF/CDIC and plain-text PalmDOC have only constructed test data. There is one
-DAISY 3 sample. Only Linux x86-64 has been tried. The security review was done
+Plain-text PalmDOC has only constructed test data; HUFF/CDIC has one real book
+(libmobi's). There is one DAISY 3 sample. Only Linux x86-64 has been tried. The security review was done
 by a model, not a person.
 
 ## Elsewhere

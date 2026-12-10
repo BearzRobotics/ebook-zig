@@ -76,9 +76,10 @@ Proposed order; nothing is scheduled.
    information (§11) and the `end` values of §7.8: done 2026-12-09. Left: nothing known but samples.
 6. **EPUB (M).** `bindings` and `collection`: read into `Package`, 2026-12-09.
    `Publication.collections` too. The validator checks the collection
-   element of §5.8.1 (role, content model; `EBZ-VAL-035`). Left: what each
-   extension specification (indexes, dictionaries, previews, region-based
-   navigation) asks of its collection, which needs those specifications.
+   element of §5.8.1 (role, content model; `EBZ-VAL-035`). The roles of the
+   extension specifications are checked too (Indexes 1.0 §2.3.2.2,
+   Dictionaries 1.0 §2.5.1.3, Manifest Role §2.2, Previews 1.0 §3.4). Region-Based
+   Navigation does not use package collections; its `nav` is not checked yet.
 7. **Samples.** Still none with HUFF/CDIC; one DAISY 3 book.
 8. A review of the code by a person, and longer coverage-guided fuzzing.
 

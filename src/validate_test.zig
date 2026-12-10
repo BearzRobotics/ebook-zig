@@ -73,7 +73,7 @@ test "faults are found" {
 
 test "collections follow their content model" {
     const good = good_opf[0..std.mem.indexOf(u8, good_opf, "</package>").?];
-    const fine = try std.fmt.allocPrint(testing.allocator, "{s}<collection role='index preview http://example.org/r#x'><metadata xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:title>I</dc:title></metadata><collection role='index'><link href='nav.xhtml'/></collection><link href='nav.xhtml'/></collection></package>", .{good});
+    const fine = try std.fmt.allocPrint(testing.allocator, "{s}<collection role='shelf http://example.org/r#x'><metadata xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:title>I</dc:title></metadata><collection role='shelf'><link href='nav.xhtml'/></collection><link href='nav.xhtml'/></collection></package>", .{good});
     defer testing.allocator.free(fine);
     var ok = try report(fine, good_nav, &.{});
     defer ok.deinit();
@@ -86,6 +86,40 @@ test "collections follow their content model" {
         "<collection role='index'><link href=''/></collection>",
         "<collection role='index'><metadata/><metadata/><link href='nav.xhtml'/></collection>",
         "<collection role='index'><link href='nav.xhtml'/><metadata/></collection>",
+    }) |bad| {
+        const opf = try std.fmt.allocPrint(testing.allocator, "{s}{s}</package>", .{ good, bad });
+        defer testing.allocator.free(opf);
+        var r = try report(opf, good_nav, &.{});
+        defer r.deinit();
+        testing.expect(r.has(.collection)) catch |err| {
+            std.debug.print("not found: {s}\n", .{bad});
+            return err;
+        };
+    }
+}
+
+test "the collection roles of the extension specifications" {
+    const good = good_opf[0..std.mem.indexOf(u8, good_opf, "</package>").?];
+    const fine = try std.fmt.allocPrint(testing.allocator, "{s}" ++
+        "<collection role='index'><collection role='index-group'><link href='nav.xhtml#a'/></collection><link href='nav.xhtml'/></collection>" ++
+        "<collection role='preview'><collection role='manifest'><link href='nav.xhtml'/></collection><link href='nav.xhtml#h'/></collection></package>", .{good});
+    defer testing.allocator.free(fine);
+    var ok = try report(fine, good_nav, &.{});
+    defer ok.deinit();
+    for (ok.findings) |f| std.debug.print("{f}\n", .{f});
+    try testing.expectEqual(0, ok.findings.len);
+    for ([_][]const u8{
+        "<collection role='index'><collection role='other'><link href='nav.xhtml'/></collection></collection>",
+        "<collection role='index-group'><link href='nav.xhtml'/></collection>",
+        "<collection role='index'><collection role='index-group'><collection role='index-group'><link href='nav.xhtml'/></collection></collection></collection>",
+        "<collection role='manifest'><link href='nav.xhtml'/></collection>",
+        "<collection role='x'><collection role='manifest'><link href='nav.xhtml'/></collection><collection role='manifest'><link href='nav.xhtml'/></collection></collection>",
+        "<collection role='x'><collection role='manifest'><link href='gone.css'/></collection></collection>",
+        "<collection role='preview'><link href='nav.xhtml'/></collection>",
+        "<collection role='preview'><collection role='manifest'><link href='nav.xhtml'/></collection><link href='nav.xhtml#epubcfi(/6/2)'/></collection>",
+        "<collection role='preview'><collection role='manifest'><link href='nav.xhtml'/></collection><link href='elsewhere.xhtml'/></collection>",
+        "<collection role='dictionary'><link href='nav.xhtml'/></collection>",
+        "<collection role='dictionary'><collection role='x'><link href='nav.xhtml'/></collection><link href='nav.xhtml'/></collection>",
     }) |bad| {
         const opf = try std.fmt.allocPrint(testing.allocator, "{s}{s}</package>", .{ good, bad });
         defer testing.allocator.free(opf);

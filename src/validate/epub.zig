@@ -419,10 +419,103 @@ const Checker = struct {
     /// role asks of its links is for the specification of that role.
     fn collections(k: *Checker) OOM!void {
         if (!k.epub3()) return;
-        try k.collectionList(k.pkg.collections, 0);
+        try k.collectionBasic(k.pkg.collections, 0);
+        try k.collectionList(k.pkg.collections);
     }
 
-    fn collectionList(k: *Checker, list: []const package.Collection, depth: u32) OOM!void {
+    fn collectionList(k: *Checker, list: []const package.Collection) OOM!void {
+        var keys: std.StringHashMapUnmanaged(void) = .empty;
+        try k.collectionLevel(list, null, 0, &keys);
+    }
+
+    /// Whether the role attribute names `role` among its tokens.
+    fn hasRole(c: package.Collection, role: []const u8) bool {
+        var roles = mem.tokenizeAny(u8, c.role, " \t\r\n");
+        while (roles.next()) |r| if (mem.eql(u8, r, role)) return true;
+        return false;
+    }
+
+    /// The manifest item a collection `link` names, if it names one in the
+    /// publication.
+    fn linkItem(k: *Checker, href: []const u8) OOM!?u32 {
+        const where = try package.resolveHref(k.a, k.pkg.dir, href);
+        return switch (where) {
+            .archive => |t| k.items.get(try k.norm(t)),
+            else => null,
+        };
+    }
+
+    fn isContentDocument(k: *Checker, i: u32) bool {
+        const t = k.pkg.items[i].media_type;
+        return mem.eql(u8, t, "application/xhtml+xml") or mem.eql(u8, t, "image/svg+xml");
+    }
+
+    /// The rules the extension specifications put on the roles they define:
+    /// EPUB Indexes 1.0 §2.3.2.2 (`index`, `index-group`), EPUB Dictionaries
+    /// and Search Key Maps 1.0 §2.5.1.3 (`dictionary`), EPUB Manifest Role
+    /// §2.2 (`manifest`) and EPUB Previews 1.0 §3.4 (`preview`).
+    fn collectionLevel(k: *Checker, list: []const package.Collection, parent: ?package.Collection, depth: u32, search_maps: *std.StringHashMapUnmanaged(void)) OOM!void {
+        if (depth > 16) return;
+        const path = k.pkg.path;
+        var manifests: usize = 0;
+        for (list) |c| {
+            if (hasRole(c, "manifest")) manifests += 1;
+        }
+        if (manifests > 1) try k.add(.collection, path, "a collection holds more than one manifest collection");
+        for (list) |c| {
+            if (parent == null and hasRole(c, "manifest")) try k.add(.collection, path, "a manifest collection is not inside another collection");
+            if (hasRole(c, "index-group") and (parent == null or !hasRole(parent.?, "index"))) try k.add(.collection, path, "an index-group is not inside an index collection");
+            if (hasRole(c, "index")) {
+                for (c.children) |child| if (!hasRole(child, "index-group")) try k.add(.collection, path, "a collection inside an index must have the role index-group");
+            }
+            if (hasRole(c, "index-group") and c.children.len != 0) try k.add(.collection, path, "an index-group holds a collection");
+            if (hasRole(c, "index") or hasRole(c, "index-group")) {
+                for (c.links) |href| {
+                    const i = try k.linkItem(href) orelse continue;
+                    if (!k.isContentDocument(i)) try k.print(.collection, path, "link '{s}' of an index is not a content document", .{shortened(href)});
+                }
+            }
+            if (hasRole(c, "dictionary")) {
+                if (c.children.len != 0) try k.add(.collection, path, "a dictionary collection holds a collection");
+                var maps: usize = 0;
+                for (c.links) |href| {
+                    const i = try k.linkItem(href) orelse continue;
+                    const item = k.pkg.items[i];
+                    if (mem.eql(u8, item.media_type, "application/vnd.epub.search-key-map+xml")) {
+                        maps += 1;
+                        if (!item.hasProperty("search-key-map") or !item.hasProperty("dictionary")) try k.print(.collection, path, "search key map '{s}' lacks the properties search-key-map and dictionary", .{shortened(href)});
+                        if ((try search_maps.getOrPut(k.a, try k.a.dupe(u8, item.href))).found_existing) try k.print(.collection, path, "search key map '{s}' is in two dictionaries", .{shortened(href)});
+                    } else if (!k.isContentDocument(i)) {
+                        try k.print(.collection, path, "link '{s}' of a dictionary is neither a content document nor its search key map", .{shortened(href)});
+                    }
+                }
+                if (maps != 1) try k.add(.collection, path, "a dictionary collection needs exactly one search key map link");
+            }
+            if (hasRole(c, "manifest")) {
+                if (c.children.len != 0) try k.add(.collection, path, "a manifest collection holds a collection");
+                if (c.links.len == 0) try k.add(.collection, path, "a manifest collection has no link");
+                for (c.links) |href| if ((try k.linkItem(href)) == null) try k.print(.collection, path, "manifest link '{s}' names no resource of the publication", .{shortened(href)});
+            }
+            if (hasRole(c, "preview")) {
+                var has_manifest = false;
+                for (c.children) |child| if (hasRole(child, "manifest")) {
+                    has_manifest = true;
+                };
+                if (!has_manifest) try k.add(.collection, path, "a preview collection has no manifest collection");
+                for (c.links) |href| {
+                    if (mem.indexOf(u8, href, "#epubcfi(") != null) try k.print(.collection, path, "preview link '{s}' uses a canonical fragment identifier", .{shortened(href)});
+                    const i = try k.linkItem(href) orelse {
+                        try k.print(.collection, path, "preview link '{s}' names no resource of the publication", .{shortened(href)});
+                        continue;
+                    };
+                    if (!k.isContentDocument(i)) try k.print(.collection, path, "preview link '{s}' is not a content document", .{shortened(href)});
+                }
+            }
+            try k.collectionLevel(c.children, c, depth + 1, search_maps);
+        }
+    }
+
+    fn collectionBasic(k: *Checker, list: []const package.Collection, depth: u32) OOM!void {
         if (depth > 16) return;
         const path = k.pkg.path;
         for (list) |c| {
@@ -433,7 +526,7 @@ const Checker = struct {
             }
             if (!c.well_formed) try k.print(.collection, path, "'{s}' does not hold collections and then links, one or more", .{shortened(c.role)});
             for (c.links) |href| if (href.len == 0) try k.add(.collection, path, "a link has no href");
-            try k.collectionList(c.children, depth + 1);
+            try k.collectionBasic(c.children, depth + 1);
         }
     }
 

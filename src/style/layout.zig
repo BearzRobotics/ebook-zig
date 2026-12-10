@@ -203,6 +203,17 @@ pub const Box = struct {
     background_attachment: []const types.Attachment = &.{},
     background_clip: []const types.BackgroundBox = &.{},
     background_origin: []const types.BackgroundBox = &.{},
+    /// The mask layers (CSS Masking 1 §7), as lists like the background's;
+    /// those with keywords only are kept as text.
+    mask_image: []const types.Image = &.{},
+    mask_position: []const types.BackgroundPosition = &.{},
+    mask_size: []const types.BackgroundSize = &.{},
+    mask_repeat: []const types.BackgroundRepeat = &.{},
+    mask_mode: []const u8 = "",
+    mask_clip: []const u8 = "",
+    mask_origin: []const u8 = "",
+    mask_composite: []const u8 = "",
+    mask_type: []const u8 = "",
     object_fit: types.ObjectFit = .fill,
     object_position: types.BackgroundPosition = .{ .x = .{ .percent = 50 }, .y = .{ .percent = 50 } },
     /// Null for `auto`.
@@ -457,22 +468,22 @@ pub fn set(comptime name: []const u8, out: anytype, list: []const css.Value, uni
     } else if (comptime eql(u8, name, "font_feature_settings") or eql(u8, name, "font_variation_settings")) {
         field.* = try grammar.fontSettings(list, sink, comptime eql(u8, name, "font_variation_settings")) orelse return false;
         return true;
-    } else if (comptime eql(u8, name, "background_image")) {
+    } else if (comptime eql(u8, name, "background_image") or eql(u8, name, "mask_image")) {
         field.* = try grammar.images(list, sink) orelse return false;
         return true;
     } else if (comptime eql(u8, name, "list_style_image")) {
         field.* = try grammar.image(list, sink) orelse return false;
         return true;
-    } else if (comptime eql(u8, name, "background_position")) {
+    } else if (comptime eql(u8, name, "background_position") or eql(u8, name, "mask_position")) {
         field.* = try grammar.positions(list, units, sink) orelse return false;
         return true;
     } else if (comptime eql(u8, name, "object_position")) {
         field.* = grammar.position(parts orelse return false, units) orelse return false;
         return true;
-    } else if (comptime eql(u8, name, "background_size")) {
+    } else if (comptime eql(u8, name, "background_size") or eql(u8, name, "mask_size")) {
         field.* = try grammar.sizes(list, units, sink) orelse return false;
         return true;
-    } else if (comptime eql(u8, name, "background_repeat")) {
+    } else if (comptime eql(u8, name, "background_repeat") or eql(u8, name, "mask_repeat")) {
         field.* = try grammar.repeats(list, sink) orelse return false;
         return true;
     } else if (comptime eql(u8, name, "background_attachment")) {

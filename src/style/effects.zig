@@ -38,6 +38,8 @@ const names = [_][]const u8{
     "animation_timing_function", "animation_iteration_count", "animation_direction", "animation_fill_mode",
     "animation_play_state",      "animation_composition",     "animation_timeline",  "font_palette",
     "font_variant_alternates",   "cursor",                    "pointer_events",      "user_select",
+    "mask_mode",                 "mask_clip",                 "mask_origin",         "mask_composite",
+    "mask_type",
 };
 
 pub fn handles(comptime name: []const u8) bool {
@@ -492,6 +494,9 @@ fn commaList(list: []const css.Value, words: []const []const u8) bool {
 
 // ------------------------------------------------------ the rest
 
+/// `<geometry-box>` of CSS Masking 1.
+const mask_boxes = [_][]const u8{ "border-box", "padding-box", "content-box", "margin-box", "fill-box", "stroke-box", "view-box" };
+
 /// `will-change: auto | <animateable-feature>#`.
 fn willChange(list: []const css.Value) bool {
     var out: [max_items][]const css.Value = undefined;
@@ -670,10 +675,15 @@ pub fn valid(comptime name: []const u8, list: []const css.Value, units: Units) b
     if (comptime eql(u8, name, "animation_fill_mode")) return commaList(list, &.{ "none", "forwards", "backwards", "both" });
     if (comptime eql(u8, name, "animation_play_state")) return commaList(list, &.{ "running", "paused" });
     if (comptime eql(u8, name, "animation_composition")) return commaList(list, &.{ "replace", "add", "accumulate" });
+    if (comptime eql(u8, name, "mask_mode")) return commaList(list, &.{ "alpha", "luminance", "match-source" });
+    if (comptime eql(u8, name, "mask_composite")) return commaList(list, &.{ "add", "subtract", "intersect", "exclude" });
+    if (comptime eql(u8, name, "mask_clip")) return commaList(list, &(mask_boxes ++ .{"no-clip"}));
+    if (comptime eql(u8, name, "mask_origin")) return commaList(list, &mask_boxes);
     // The single keyword properties.
     const p = compact(list, &p_buffer) orelse return false;
     if (p.len != 1) return false;
     const v = p[0];
+    if (comptime eql(u8, name, "mask_type")) return word(v, &.{ "luminance", "alpha" });
     if (comptime eql(u8, name, "transform_box")) return word(v, &.{ "content-box", "border-box", "fill-box", "stroke-box", "view-box" });
     if (comptime eql(u8, name, "transform_style")) return word(v, &.{ "flat", "preserve-3d" });
     if (comptime eql(u8, name, "backface_visibility")) return word(v, &.{ "visible", "hidden" });
@@ -741,6 +751,12 @@ test "the other properties of effects" {
         .{ "contain", "layout paint", true },
         .{ "contain", "size inline-size", false },
         .{ "will_change", "transform, opacity", true },
+        .{ "mask_mode", "alpha, match-source", true },
+        .{ "mask_mode", "alpha luminance", false },
+        .{ "mask_clip", "fill-box, no-clip", true },
+        .{ "mask_origin", "no-clip", false },
+        .{ "mask_composite", "exclude, add", true },
+        .{ "mask_type", "alpha, alpha", false },
         .{ "will_change", "none", false },
         .{ "margin_trim", "block-start inline-end", true },
         .{ "margin_trim", "block inline-start", false },

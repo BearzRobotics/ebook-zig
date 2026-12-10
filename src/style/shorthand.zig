@@ -105,6 +105,7 @@ const others = [_]struct { []const u8, []const Property }{
     .{ "grid-column", &.{ .grid_column_start, .grid_column_end } },
     .{ "grid-area", &.{ .grid_row_start, .grid_column_start, .grid_row_end, .grid_column_end } },
     .{ "list-style", &.{ .list_style_type, .list_style_position, .list_style_image } },
+    .{ "mask", &.{ .mask_image, .mask_position, .mask_size, .mask_repeat, .mask_origin, .mask_clip, .mask_composite, .mask_mode } },
 };
 
 /// What a shorthand of this file sets, for one whose value holds `var()`.
@@ -713,6 +714,7 @@ pub fn split(a: mem.Allocator, list: *List, name: []const u8, value: []const css
 
     if (eql(name, "font-variant")) return fontVariant(a, list, value, parts, important);
     if (eql(name, "background")) return background(a, list, value, important);
+    if (eql(name, "mask")) return mask(a, list, value, parts, important);
     return false;
 }
 
@@ -902,5 +904,136 @@ fn background(a: mem.Allocator, list: *List, value: []const css.Value, important
     }
     const color = layers.items[layers.items.len - 1].color;
     try append(a, list, .background_color, color orelse style.initial_value, important);
+    return true;
+}
+
+// ---------------------------------------------------------------- mask
+
+/// One layer of `mask`, its parts in any order (CSS Masking 1 §7.9). The
+/// fields are in the order of the longhands.
+const MaskLayer = struct {
+    image: []const css.Value = &.{},
+    position: []const css.Value = &.{},
+    size: []const css.Value = &.{},
+    repeat: []const css.Value = &.{},
+    origin: []const css.Value = &.{},
+    clip: []const css.Value = &.{},
+    composite: []const css.Value = &.{},
+    mode: []const css.Value = &.{},
+};
+
+fn isDelimiter(v: css.Value, c: u8) bool {
+    return v == .token and v.token.type == .delim and v.token.value.len == 1 and v.token.value[0] == c;
+}
+
+fn maskLayer(item: []const css.Value) ?MaskLayer {
+    const units: values.Units = .{ .viewport = .{ .width = 1, .height = 1 } };
+    const boxes = [_][]const u8{ "border-box", "padding-box", "content-box", "margin-box", "fill-box", "stroke-box", "view-box" };
+    const repeats = [_][]const u8{ "repeat", "no-repeat", "space", "round" };
+    var out: MaskLayer = .{};
+    var at: usize = 0;
+    var given: usize = 0;
+    var no_clip = false;
+    while (at < item.len) {
+        const v = item[at];
+        if (grammar.isSpace(v)) {
+            at += 1;
+            continue;
+        }
+        var end = at + 1;
+        if (word(v, &.{"none"}) or (v == .token and v.token.type == .url) or (v == .group and v.group.open == .function and !word(identValue(v.group.name), &.{ "calc", "min", "max", "clamp", "var" }))) {
+            if (out.image.len != 0) return null;
+            out.image = item[at..end];
+        } else if (word(v, &.{ "repeat-x", "repeat-y" }) or word(v, &repeats)) {
+            if (out.repeat.len != 0) return null;
+            var look = end;
+            while (look < item.len and grammar.isSpace(item[look])) look += 1;
+            if (word(v, &repeats) and look < item.len and word(item[look], &repeats)) end = look + 1;
+            out.repeat = item[at..end];
+        } else if (word(v, &boxes)) {
+            // One box is both the origin and the clip, unless `no-clip` is.
+            given += 1;
+            if (given > 2) return null;
+            if (given == 1) {
+                out.origin = item[at..end];
+                if (!no_clip) out.clip = item[at..end];
+            } else if (no_clip) return null else out.clip = item[at..end];
+        } else if (word(v, &.{"no-clip"})) {
+            if (no_clip or given == 2) return null;
+            no_clip = true;
+            out.clip = item[at..end];
+        } else if (word(v, &.{ "add", "subtract", "intersect", "exclude" })) {
+            if (out.composite.len != 0) return null;
+            out.composite = item[at..end];
+        } else if (word(v, &.{ "alpha", "luminance", "match-source" })) {
+            if (out.mode.len != 0) return null;
+            out.mode = item[at..end];
+        } else if (isPositionPart(v, units)) {
+            if (out.position.len != 0) return null;
+            var parts_: usize = 1;
+            var look = end;
+            while (look < item.len) : (look += 1) {
+                if (grammar.isSpace(item[look])) continue;
+                if (parts_ == 4 or !isPositionPart(item[look], units)) break;
+                parts_ += 1;
+                end = look + 1;
+            }
+            out.position = item[at..end];
+            // `/ size`.
+            look = end;
+            while (look < item.len and grammar.isSpace(item[look])) look += 1;
+            if (look < item.len and isDelimiter(item[look], '/')) {
+                look += 1;
+                const from = look;
+                var sizes: usize = 0;
+                while (look < item.len) : (look += 1) {
+                    if (grammar.isSpace(item[look])) continue;
+                    const w = item[look];
+                    if (sizes == 2 or !(word(w, &.{ "auto", "cover", "contain" }) or grammar.lp(w, units, true, true) != null)) break;
+                    sizes += 1;
+                    end = look + 1;
+                }
+                if (sizes == 0) return null;
+                out.size = trimSpace(item[from..end]);
+            }
+        } else return null;
+        at = end;
+    }
+    return out;
+}
+
+/// A layer that cannot be read drops the whole declaration.
+fn mask(a: mem.Allocator, list: *List, value: []const css.Value, parts: []const usize, important: bool) Error!bool {
+    const longhands = others[11].@"1";
+    if (parts.len == 0) return true;
+    if (wide(value, parts)) |w| {
+        for (longhands) |p| try append(a, list, p, w, important);
+        return true;
+    }
+    var layers: std.ArrayList(MaskLayer) = .empty;
+    var items: grammar.Items = .{ .values = value };
+    while (items.next()) |item| {
+        if (layers.items.len == 32) return true;
+        try layers.append(a, maskLayer(item) orelse return true);
+    }
+    if (layers.items.len == 0) return true;
+    const defaults = [_][]const css.Value{
+        comptime &.{identValue("none")},
+        comptime &.{ identValue("left"), identValue("top") },
+        comptime &.{identValue("auto")},
+        comptime &.{identValue("repeat")},
+        comptime &.{identValue("border-box")},
+        comptime &.{identValue("border-box")},
+        comptime &.{identValue("add")},
+        comptime &.{identValue("match-source")},
+    };
+    inline for (@typeInfo(MaskLayer).@"struct".field_names, 0..) |field, i| {
+        var each: std.ArrayList([]const css.Value) = .empty;
+        for (layers.items) |l| {
+            const part = @field(l, field);
+            try each.append(a, if (part.len != 0) part else defaults[i]);
+        }
+        try append(a, list, longhands[i], try joined(a, each.items), important);
+    }
     return true;
 }

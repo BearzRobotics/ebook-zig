@@ -1175,3 +1175,30 @@ test "container style queries" {
     }
     try testing.expectEqual(3, checked);
 }
+
+test "mask layers" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>",
+        \\<div class="a">a</div><div class="b">b</div>
+    ,
+        \\.a { border: 1px solid; mask: url(m.svg#x) center / contain no-repeat content-box, linear-gradient(black, transparent) no-clip padding-box subtract luminance }
+        \\.b { border: 1px solid; mask-image: url(n.png); mask: url(m.png) wibble; mask-mode: alpha }
+    );
+    defer b.deinit();
+    var found: usize = 0;
+    for (b.containers) |c| {
+        if (c.box.mask_image.len == 2) {
+            try testing.expectEqualStrings("content-box,padding-box", c.box.mask_origin);
+            try testing.expectEqualStrings("content-box,no-clip", c.box.mask_clip);
+            try testing.expectEqualStrings("add,subtract", c.box.mask_composite);
+            try testing.expectEqualStrings("match-source,luminance", c.box.mask_mode);
+            try testing.expectEqual(2, c.box.mask_position.len);
+            try testing.expectEqual(2, c.box.mask_size.len);
+            try testing.expectEqual(2, c.box.mask_repeat.len);
+            found += 1;
+        } else if (c.box.mask_image.len == 1) {
+            try testing.expectEqualStrings("alpha", c.box.mask_mode);
+            found += 1;
+        }
+    }
+    try testing.expectEqual(2, found);
+}

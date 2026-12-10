@@ -913,6 +913,7 @@ const Builder = struct {
         out.page = try b.intern(out.page);
         out.typography.list_style_string = try b.intern(out.typography.list_style_string);
         out.custom = null;
+        out.containers = null;
         out.quotes = null;
         out.content = null;
         out.counter_reset = null;

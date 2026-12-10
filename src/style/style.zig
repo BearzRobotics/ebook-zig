@@ -114,6 +114,9 @@ pub const Computed = struct {
     /// The custom properties (`--name`) in force. Only for use while the
     /// styles are being computed: `Blocks` has null here.
     custom: ?*const Custom = null,
+    /// The elements around, this one too, that `container-name` names. Like
+    /// `custom`, only while styles are being computed.
+    containers: ?*const Container = null,
 
     // Not inherited.
     display: Display = .@"inline",
@@ -161,6 +164,7 @@ pub const Computed = struct {
             .typography = parent.typography,
             .quotes = parent.quotes,
             .custom = parent.custom,
+            .containers = parent.containers,
         };
     }
 };
@@ -438,6 +442,33 @@ pub const Custom = struct {
     map: std.StringHashMapUnmanaged(?[]const css.Value),
 };
 
+/// An element `@container` can ask for by name (CSS Conditional 5 §5.4).
+pub const Container = struct {
+    parent: ?*const Container,
+    /// As `container-name` was written.
+    names: []const u8,
+    custom: ?*const Custom,
+};
+
+/// One of the conditions an `@container` rule lists.
+const Query = struct {
+    /// "" for the nearest element, whatever its name.
+    name: []const u8,
+    /// Empty to ask only that a container of the name is there.
+    query: []const css.Value,
+};
+
+/// The conditions of an `@container` rule and of those around it.
+const Condition = struct {
+    /// As `Rule.condition`.
+    parent: u32,
+    /// One of these has to hold.
+    any: []const Query,
+};
+
+/// Conditions one `@container` rule may list.
+const max_queries = 32;
+
 /// Component values one `var()` substitution may come to.
 const max_substitution = 4096;
 /// Component values all the custom properties of a document may keep.
@@ -454,6 +485,9 @@ const Rule = struct {
     /// The cascade layer, as an index into `Sheets.layers` plus one; 0 for
     /// none.
     layer: u16,
+    /// The `@container` rules around, as an index into `Sheets.conditions`
+    /// plus one; 0 for none.
+    condition: u32,
 };
 
 /// A cascade layer (CSS Cascade 5 §6.4). `parent` is as `Rule.layer`.
@@ -708,6 +742,12 @@ pub const Sheets = struct {
     /// written many times is looked at once.
     class_seen: std.StringHashMapUnmanaged(u64) = .empty,
     element: u64 = 0,
+    conditions: std.ArrayList(Condition) = .empty,
+    /// Some condition asks for a container by name.
+    named_queries: bool = false,
+    /// While rules are applied: the style of the element `@container` asks,
+    /// which is the parent of the one being styled.
+    queried: ?*const Computed = null,
     faces: std.ArrayList(Face) = .empty,
     /// What `@counter-style` rules define, the last of a name winning.
     counter_styles: std.ArrayList(counters.Named) = .empty,
@@ -1036,6 +1076,8 @@ pub const Sheets = struct {
         /// The selectors of the style rule around, for nested rules.
         parent: ?[]const selector.Selector = null,
         depth: u32 = 0,
+        /// As `Rule.condition`.
+        condition: u32 = 0,
     };
 
     fn addRules(s: *Sheets, rules: []const css.Rule, place: Place) error{OutOfMemory}!void {
@@ -1072,6 +1114,8 @@ pub const Sheets = struct {
             if (!media.matches(rule.prelude, s.viewport)) return;
         } else if (std.ascii.eqlIgnoreCase(rule.name, "supports")) {
             if (!try s.supported(rule.prelude, place.namespaces)) return;
+        } else if (std.ascii.eqlIgnoreCase(rule.name, "container")) {
+            inside.condition = try s.addCondition(place.condition, rule.prelude) orelse return;
         } else if (std.ascii.eqlIgnoreCase(rule.name, "layer")) {
             if (!rule.block) return s.declareLayers(place.layer, rule.prelude);
             inside.layer = try s.layerNamed(place.layer, rule.prelude) orelse return;
@@ -1092,7 +1136,7 @@ pub const Sheets = struct {
         for (selectors) |sel| {
             if (s.rules.items.len >= max_rules) return;
             const n: u32 = @intCast(s.rules.items.len);
-            try s.rules.append(s.a, .{ .selector = sel, .declarations = declarations.items, .custom = custom.items, .origin = place.origin, .order = n, .layer = place.layer });
+            try s.rules.append(s.a, .{ .selector = sel, .declarations = declarations.items, .custom = custom.items, .origin = place.origin, .order = n, .layer = place.layer, .condition = place.condition });
             if (sel.pseudo == .other) continue;
             s.pseudos.insert(sel.pseudo);
             try s.file(sel, n);
@@ -1159,6 +1203,134 @@ pub const Sheets = struct {
         var declarations: std.ArrayList(Declaration) = .empty;
         try expand(s.a, &declarations, .{ .name = name, .value = value, .important = false }, s.viewport, false);
         return declarations.items.len != 0;
+    }
+
+    /// Reads `<container-condition>#`. Null for a list that is not one, which
+    /// drops the rule.
+    fn addCondition(s: *Sheets, parent: u32, prelude: []const css.Value) error{OutOfMemory}!?u32 {
+        var list: std.ArrayList(Query) = .empty;
+        var at: usize = 0;
+        while (true) {
+            var end = at;
+            while (end < prelude.len and !(prelude[end] == .token and prelude[end].token.type == .comma)) end += 1;
+            var one = trim(prelude[at..end]);
+            if (one.len == 0 or list.items.len == max_queries) return null;
+            var name: []const u8 = "";
+            if (keyword(one[0])) |k| if (!std.ascii.eqlIgnoreCase(k, "not")) {
+                if (eqlAny(k, &.{ "none", "and", "or" })) return null;
+                name = try s.a.dupe(u8, k);
+                one = trim(one[1..]);
+            };
+            try list.append(s.a, .{ .name = name, .query = try copy(s.a, one) });
+            if (name.len != 0) s.named_queries = true;
+            if (end == prelude.len) break;
+            at = end + 1;
+        }
+        try s.conditions.append(s.a, .{ .parent = parent, .any = list.items });
+        return @intCast(s.conditions.items.len);
+    }
+
+    /// Whether the rules under the condition numbered `first` apply to the
+    /// element being styled.
+    fn holds(s: *Sheets, temp: mem.Allocator, first: u32) error{OutOfMemory}!bool {
+        var at = first;
+        while (at != 0) {
+            const c = s.conditions.items[at - 1];
+            for (c.any) |q| {
+                if (try s.queryHolds(temp, q)) break;
+            } else return false;
+            at = c.parent;
+        }
+        return true;
+    }
+
+    fn queryHolds(s: *Sheets, temp: mem.Allocator, q: Query) error{OutOfMemory}!bool {
+        s.steps -|= 1;
+        const around = s.queried orelse return false;
+        var custom = around.custom;
+        if (q.name.len != 0) {
+            var at = around.containers;
+            custom = while (at) |c| : (at = c.parent) {
+                s.steps -|= 1;
+                var names = mem.tokenizeAny(u8, c.names, " \t\r\n\x0c");
+                const found = while (names.next()) |n| {
+                    if (mem.eql(u8, n, q.name)) break true;
+                } else false;
+                if (found) break c.custom;
+            } else return false;
+        }
+        // A name alone: such a container is there.
+        if (q.query.len == 0) return q.name.len != 0;
+        return try s.containerQuery(temp, q.query, custom, .container, 0) orelse false;
+    }
+
+    /// `not`, `and` and `or` over the terms of a container query, or of the
+    /// query inside `style()`. Null for unknown: a size, a scroll state, a
+    /// property that is not a custom one, and anything not read. One such part
+    /// makes the whole unknown, as no container is then chosen.
+    fn containerQuery(s: *Sheets, temp: mem.Allocator, list: []const css.Value, custom: ?*const Custom, kind: enum { container, style }, depth: u32) error{OutOfMemory}!?bool {
+        if (depth > max_rule_nesting or s.steps == 0) return null;
+        var parts: std.ArrayList(css.Value) = .empty;
+        for (list) |v| if (!isSpace(v)) try parts.append(temp, v);
+        const items = parts.items;
+        if (items.len == 0) return null;
+        const first = keyword(items[0]);
+        const negate = first != null and std.ascii.eqlIgnoreCase(first.?, "not");
+        if (negate and items.len != 2) return null;
+        if (!negate and items.len % 2 == 0) return null;
+        var all = true;
+        var out = false;
+        const start: usize = if (negate) 1 else 0;
+        var i = start;
+        while (i < items.len) : (i += 2) {
+            s.steps -|= 1;
+            const v = items[i];
+            if (v != .group) return null;
+            const g = v.group;
+            const result: ?bool = switch (g.open) {
+                .function => if (kind == .container and std.ascii.eqlIgnoreCase(g.name, "style"))
+                    try s.styleQuery(temp, g.values, custom, depth + 1)
+                else
+                    null,
+                .open_paren => if (kind == .container)
+                    try s.containerQuery(temp, g.values, custom, .container, depth + 1)
+                else
+                    try s.styleQuery(temp, g.values, custom, depth + 1),
+                else => null,
+            };
+            const next = result orelse return null;
+            out = if (i == start) next else if (all) out and next else out or next;
+            if (i + 1 < items.len) {
+                const joined = keyword(items[i + 1]) orelse return null;
+                const is_and = std.ascii.eqlIgnoreCase(joined, "and");
+                if (!is_and and !std.ascii.eqlIgnoreCase(joined, "or")) return null;
+                // The two do not mix without parentheses.
+                if (i != start and is_and != all) return null;
+                all = is_and;
+            }
+        }
+        return out != negate;
+    }
+
+    /// `<style-query>`: one feature, or a combination of them in parentheses.
+    fn styleQuery(s: *Sheets, temp: mem.Allocator, list: []const css.Value, custom: ?*const Custom, depth: u32) error{OutOfMemory}!?bool {
+        const inner = trim(list);
+        if (inner.len == 0) return null;
+        const name = keyword(inner[0]) orelse return s.containerQuery(temp, inner, custom, .style, depth);
+        if (std.ascii.eqlIgnoreCase(name, "not")) return s.containerQuery(temp, inner, custom, .style, depth);
+        if (!isCustom(name)) return null;
+        var rest = trim(inner[1..]);
+        const have = try s.find(temp, name, .{ .inherited = custom }, 0);
+        // Different from the initial value, which is no value at all.
+        if (rest.len == 0) return have != null;
+        if (rest[0] != .token or rest[0].token.type != .colon) return null;
+        rest = trim(rest[1..]);
+        if (rest.len == 1) if (keyword(rest[0])) |k| if (isWide(k)) {
+            return if (std.ascii.eqlIgnoreCase(k, "initial")) have == null else null;
+        };
+        var want: std.ArrayList(css.Value) = .empty;
+        if (!try s.substitute(temp, &want, rest, .{ .inherited = custom }, 0)) return false;
+        return sameValues(have orelse return false, want.items);
     }
 
     /// Indexed by the rarest thing the last compound asks for.
@@ -1233,6 +1405,7 @@ pub const Sheets = struct {
         const cascade = try temp.create(Cascade);
         cascade.* = .{};
 
+        s.queried = parent;
         var hinted = if (hints.len != 0) try s.inline_(gpa, temp, hints, 1, cascade) else null;
         defer if (hinted) |*parsed| parsed.deinit();
         const el = node.element;
@@ -1271,6 +1444,8 @@ pub const Sheets = struct {
         const temp = scratch.allocator();
         const cascade = try temp.create(Cascade);
         cascade.* = .{ .pseudo = pseudo };
+        // The element a pseudo-element comes from can be its container.
+        s.queried = own;
         try s.collect(temp, node, cascade);
         if (!cascade.matched) return null;
         return try s.finish(temp, cascade, own.*, root_size);
@@ -1328,6 +1503,11 @@ pub const Sheets = struct {
             if (property == .font_size) continue;
             const v = try s.winning(temp, cascade, property, out.custom) orelse continue;
             try set(&out, property, v, parent, units, .{ .a = temp, .ctx = s, .keep_fn = keepBytes });
+        }
+        if (s.named_queries and out.box.container_name.len != 0) {
+            const made = try s.a.create(Container);
+            made.* = .{ .parent = parent.containers, .names = out.box.container_name, .custom = out.custom };
+            out.containers = made;
         }
         // These may point into a parse that ends with this call.
         if (out.font_family.ptr != parent.font_family.ptr) out.font_family = try s.keep(out.font_family);
@@ -1501,6 +1681,7 @@ pub const Sheets = struct {
             var unlimited: u64 = 1 << 20;
             const steps = if (rule.origin == 0) &unlimited else &s.steps;
             if (!selector.matches(rule.selector, node, steps, temp)) continue;
+            if (rule.condition != 0 and !try s.holds(temp, rule.condition)) continue;
             steps.* -|= rule.declarations.len + rule.custom.len;
             cascade.matched = true;
             for (rule.declarations) |d| {
@@ -1564,6 +1745,31 @@ pub const Sheets = struct {
         if (!slot.found_existing or w >= slot.value_ptr.weight) slot.value_ptr.* = .{ .weight = w, .value = d.value };
     }
 };
+
+/// Whether two values are the same tokens, white space apart.
+fn sameValues(a: []const css.Value, b: []const css.Value) bool {
+    var i: usize = 0;
+    var j: usize = 0;
+    while (true) {
+        while (i < a.len and isSpace(a[i])) i += 1;
+        while (j < b.len and isSpace(b[j])) j += 1;
+        if (i == a.len or j == b.len) return i == a.len and j == b.len;
+        switch (a[i]) {
+            .token => |t| {
+                if (b[j] != .token) return false;
+                const u = b[j].token;
+                if (t.type != u.type or t.number != u.number or !mem.eql(u8, t.value, u.value)) return false;
+            },
+            .group => |g| {
+                if (b[j] != .group) return false;
+                const h = b[j].group;
+                if (g.open != h.open or !mem.eql(u8, g.name, h.name) or !sameValues(g.values, h.values)) return false;
+            },
+        }
+        i += 1;
+        j += 1;
+    }
+}
 
 fn isSpace(v: css.Value) bool {
     return v == .token and v.token.type == .whitespace;

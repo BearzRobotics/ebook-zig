@@ -1139,3 +1139,39 @@ test "deeply nested elements fit an ordinary thread's stack" {
     thread.join();
     try testing.expect(!failed);
 }
+
+test "container style queries" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>",
+        \\<div class="card warm"><div><p>one</p></div></div>
+        \\<div class="card cold"><div><p>two</p></div></div>
+        \\<p>three</p>
+    ,
+        \\.card { container-name: card other; }
+        \\.warm { --tone: warm; --big: 1 }
+        \\.cold { --tone: cold }
+        \\@container style(--tone: warm) { p { font-weight: bold } }
+        \\@container card style(--tone: cold) { p { font-style: italic } }
+        \\@container card style(--big) { p { text-align: center } }
+        \\@container not style(--big) { p { text-align: right } }
+        \\@container nowhere { p { color: red } }
+        \\@container card (width > 1px), style(--nothing) { p { color: red } }
+        \\@container not (width > 1px) { p { color: red } }
+        \\@container style((--tone: warm) and (--big: 1)) { @container card { p { text-indent: 2em } } }
+        \\@container style(font-weight: bold) { p { color: red } }
+        \\@container style(--tone: warm) or { p { color: red } }
+    );
+    defer b.deinit();
+    var checked: usize = 0;
+    for (b.blocks) |block| {
+        const text = b.text[block.start..block.end];
+        const warm = std.mem.eql(u8, text, "one");
+        const cold = std.mem.eql(u8, text, "two");
+        try testing.expectEqual(warm, block.runs[0].bold);
+        try testing.expectEqual(cold, block.runs[0].italic);
+        try testing.expectEqual(null, block.runs[0].color);
+        try testing.expectEqual(@as(blocks.style.Align, if (warm) .center else .right), block.style.text_align);
+        try testing.expectEqual(@as(f32, if (warm) 2 else 0), block.style.text_indent.em);
+        checked += 1;
+    }
+    try testing.expectEqual(3, checked);
+}

@@ -190,9 +190,18 @@ const queries = [_][]const u8{
 
 /// Rules that hold rules.
 const wrappers = [_][]const u8{
-    "@layer a",                                      "@layer a.b",            "@layer", "@layer a, b; @layer b", "@supports (color: red)",
-    "@supports not ((display:grid) or selector(p))", "@supports ((",          "p",      "div, .c",               "& > p",
-    "> a, + em",                                     "@namespace x 'y'; x|p",
+    "@layer a",                                      "@layer a.b",            "@layer",                                          "@layer a, b; @layer b",                                              "@supports (color: red)",
+    "@supports not ((display:grid) or selector(p))", "@supports ((",          "p",                                               "div, .c",                                                            "& > p",
+    "> a, + em",                                     "@namespace x 'y'; x|p", "@container style(--a)",                           "@container n style((--a: 1) and (not (--b: var(--a))))",             "@container n, (width > 1px)",
+    "@container not style(--a: initial)",            "@container style(",     "p { container-name: n m; --a: 1 }\n@container n", "* { --b: var(--a); --a: var(--b) } @container style(--b: var(--b))",
+};
+
+const masks = [_][]const u8{
+    "mask: url(a#b) center / contain no-repeat content-box", "mask: none, linear-gradient(red) no-clip padding-box subtract luminance",
+    "mask: left top 1px 2px / 1px 2px 3px",                  "mask: /",
+    "mask: no-clip no-clip",                                 "mask: ,",
+    "mask: var(--a)",                                        "mask-image: url(), none",
+    "mask-clip: ,",
 };
 
 const counter_names = [_][]const u8{ "x", "decimal", "none", "y z", "lower-roman", "" };
@@ -211,6 +220,7 @@ fn stylesheet(gpa: mem.Allocator, s: Source, out: *std.ArrayList(u8)) !void {
         if (s.below(16) == 0) try out.print(gpa, "@import 's.css' {s};", .{s.one(&queries)});
         try out.print(gpa, "{s} {{", .{s.one(&selectors)});
         for (0..s.below(4)) |_| try out.print(gpa, "{s};", .{s.one(&declarations)});
+        if (s.below(8) == 0) try out.print(gpa, "{s};", .{s.one(&masks)});
         // Now and then a rule is left open.
         if (s.below(16) != 0) try out.append(gpa, '}');
         if (s.below(4) == 0) {

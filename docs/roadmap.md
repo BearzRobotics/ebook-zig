@@ -67,7 +67,7 @@ Proposed order; nothing is scheduled.
    layout, positioning, flex, grid, columns and background properties and
    their shorthands, logical properties, nesting, layers, `@supports`,
    pseudo-elements, counters, `@counter-style`, `@page`. Every counter
-   style of Counter Styles 3 is read. Transforms, filters, transitions, animations and containment are read (checked, not run). `@page` margin boxes are read. `@container` style queries of custom properties are answered, 2026-12-10; size queries cannot be without layout. Left: a comparison with a browser. LibCSS (decision 0007) is
+   style of Counter Styles 3 is read. Transforms, filters, transitions, animations and containment are read (checked, not run). `@page` margin boxes are read. `@container` style queries of custom properties are answered, 2026-12-10; size queries cannot be without layout. Compared with Chrome, 2026-12-10. LibCSS (decision 0007) is
    not needed.
 4. MOBI markup repair: done 2026-12-09. A start tag now ends an open `<p>`, `<li>`,
    `<dt>`/`<dd>`, heading, `<td>`/`<th>`/`<tr>`, table section or `<option>` as in

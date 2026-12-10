@@ -1202,3 +1202,28 @@ test "mask layers" {
     }
     try testing.expectEqual(2, found);
 }
+
+test "default sheet, and values that are not values" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>",
+        \\<ul>a<ul>b</ul></ul>
+        \\<h2><strong>c</strong></h2>
+        \\<pre> d  e</pre>
+        \\<p class="c">f</p>
+        \\<p class="v">g</p>
+        \\<audio src="a.mp3">hidden</audio>
+    ,
+        \\pre { white-space: pre-wrap; white-space: -moz-pre-wrap }
+        \\.c { text-align: center; text-align: -moz-center }
+        \\.v { writing-mode: vertical-rl }
+    );
+    defer b.deinit();
+    try testing.expectEqual(6, b.blocks.len);
+    try testing.expectEqual(1, b.blocks[0].style.margin_top.em);
+    try testing.expectEqual(0, b.blocks[1].style.margin_top.em);
+    try testing.expect(b.blocks[2].runs[0].bold);
+    try testing.expectEqualStrings(" d  e", textOf(&b, 3));
+    try testing.expectEqual(.center, b.blocks[4].style.text_align);
+    // In vertical text the margins of a paragraph are at its sides.
+    try testing.expectEqual(1, b.blocks[5].style.margin_right.em);
+    try testing.expectEqual(0, b.blocks[5].style.margin_top.em);
+}

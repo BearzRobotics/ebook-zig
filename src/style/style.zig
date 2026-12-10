@@ -718,12 +718,15 @@ const default_sheet =
     \\section,article,aside,nav,header,footer,main,figure,figcaption,hr,address,center,details,summary,form,fieldset {display:block}
     \\li {display:list-item}
     \\head,script,style,template,title,meta,link,[hidden] {display:none}
-    \\p,ul,ol,dl,pre,figure,blockquote {margin-top:1em;margin-bottom:1em}
-    \\blockquote,figure {margin-left:40px;margin-right:40px}
-    \\ul,ol,dd {margin-left:40px}
-    \\h1 {font-size:2em;margin:.67em 0} h2 {font-size:1.5em;margin:.83em 0} h3 {font-size:1.17em;margin:1em 0}
-    \\h4 {margin:1.33em 0} h5 {font-size:.83em;margin:1.67em 0} h6 {font-size:.67em;margin:2.33em 0}
-    \\h1,h2,h3,h4,h5,h6,b,strong,th {font-weight:bold}
+    \\p,ul,ol,dl,pre,figure,blockquote {margin-block:1em}
+    \\blockquote,figure {margin-inline:40px}
+    \\ul,ol,dd {margin-inline-start:40px}
+    \\h1 {font-size:2em;margin-block:.67em} h2 {font-size:1.5em;margin-block:.83em} h3 {font-size:1.17em;margin-block:1em}
+    \\h4 {margin-block:1.33em} h5 {font-size:.83em;margin-block:1.67em} h6 {font-size:.67em;margin-block:2.33em}
+    \\ul ul,ul ol,ol ul,ol ol,ul dl,ol dl,dl ul,dl ol,dl dl {margin-block:0}
+    \\h1,h2,h3,h4,h5,h6,th {font-weight:bold} b,strong {font-weight:bolder}
+    \\ruby,rt {text-indent:0} rt {font-size:50%;line-height:normal;text-align:start}
+    \\audio:not([controls]) {display:none}
     \\i,em,cite,var,dfn,address {font-style:italic}
     \\code,kbd,samp,tt,pre {font-family:monospace}
     \\pre {white-space:pre}
@@ -2464,13 +2467,17 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
             // On `color` itself it means the inherited one.
             if (std.ascii.eqlIgnoreCase(k, "currentcolor")) out.color = parent.color;
         },
-        .text_align => if (keyword(v)) |k| {
+        .text_align => if (keyword(v)) |written| {
+            // `-webkit-center` and the like say the same as the plain word.
+            const k = if (std.ascii.startsWithIgnoreCase(written, "-webkit-")) written["-webkit-".len..] else written;
             if (eqlAny(k, &.{ "start", "left", "right", "center", "justify" })) {
                 inline for (.{ Align.start, Align.left, Align.right, Align.center, Align.justify }) |a| {
                     if (std.ascii.eqlIgnoreCase(k, @tagName(a))) out.text_align = a;
                 }
             }
             if (std.ascii.eqlIgnoreCase(k, "end")) out.text_align = .right;
+            if (std.ascii.eqlIgnoreCase(k, "justify-all")) out.text_align = .justify;
+            if (std.ascii.eqlIgnoreCase(k, "match-parent")) out.text_align = parent.text_align;
         },
         .text_indent => if (values.length(v, units)) |l| {
             out.text_indent = l;

@@ -70,7 +70,7 @@ pub fn detect(gpa: mem.Allocator, bytes: []const u8, limits: Limits) error{OutOf
     if (rar.isRar(bytes)) return .cbr;
     if (sevenz.is7z(bytes)) return .cb7;
     if (detectPalm(bytes)) |found| return found;
-    if (tar.isTar(bytes)) return .cbt;
+    if (tar.isTar(bytes) or try tar.isCompressedTar(gpa, bytes)) return .cbt;
     return if (isFictionBook(bytes)) .fb2 else .unknown;
 }
 

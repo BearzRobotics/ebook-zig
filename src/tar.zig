@@ -4,9 +4,10 @@
 //! Interchange Format"), the older header without a magic number, and GNU
 //! tar's long names and base-256 sizes.
 //!
-//! Entries are the files as they lie in the archive, which is never
-//! compressed here. Sparse files are left out. Several threads may read at
-//! once.
+//! Entries are the files as they lie in the archive. An archive compressed with
+//! gzip, bzip2, XZ or Zstandard (`compressed.zig`) is unpacked whole when
+//! opened, within `Limits.max_unpacked_tar`. Sparse files are left out.
+//! Several threads may read at once.
 
 const std = @import("std");
 const mem = std.mem;
@@ -16,6 +17,7 @@ const Diagnostic = diagnostics.Diagnostic;
 const Error = diagnostics.Error;
 const Limits = @import("limits.zig").Limits;
 const zip = @import("zip.zig");
+const compressed = @import("compressed.zig");
 
 const block = 512;
 
@@ -60,6 +62,17 @@ fn field(bytes: []const u8) []const u8 {
     return bytes[0 .. mem.indexOfScalar(u8, bytes, 0) orelse bytes.len];
 }
 
+/// Whether `bytes` are a compressed file that begins like a tar archive.
+pub fn isCompressedTar(gpa: mem.Allocator, bytes: []const u8) error{OutOfMemory}!bool {
+    const how = compressed.kind(bytes) orelse return false;
+    var first: [block]u8 = undefined;
+    compressed.head(gpa, how, bytes, &first) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return isTar(&first);
+}
+
 const Extended = struct {
     path: ?[]const u8 = null,
     size: ?u64 = null,
@@ -85,15 +98,30 @@ fn extended(data: []const u8, into: *Extended) void {
 pub const Archive = struct {
     arena: std.heap.ArenaAllocator,
     limits: Limits,
-    /// The regular files, in archive order. Their data lies in the archive.
+    /// The regular files, in archive order. Their data lies in the archive, or
+    /// in `unpacked`.
     entries: []const Entry,
+    /// A compressed archive, unpacked; allocated with `arena`'s allocator.
+    unpacked: ?[]u8 = null,
     /// Why the list stops short of the end of the file.
     problem: ?Diagnostic,
 
-    /// Lists the archive, which must outlive the result. A damaged one gives
-    /// the entries before the damage; it fails if there are none.
-    pub fn open(gpa: mem.Allocator, bytes: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Archive {
-        if (bytes.len > limits.max_archive_bytes) return fail(diag, .limit_archive_bytes, error.LimitExceeded);
+    /// Lists the archive, which may be compressed and must outlive the result.
+    /// A damaged one gives the entries before the damage; it fails if there
+    /// are none. A damaged compressed stream fails altogether.
+    pub fn open(gpa: mem.Allocator, input: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Archive {
+        if (input.len > limits.max_archive_bytes) return fail(diag, .limit_archive_bytes, error.LimitExceeded);
+        var unpacked: ?[]u8 = null;
+        errdefer if (unpacked) |u| gpa.free(u);
+        if (compressed.kind(input)) |how| {
+            unpacked = compressed.all(gpa, how, input, limits.max_unpacked_tar) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.TooLarge => fail(diag, .limit_inflated_bytes, error.LimitExceeded),
+                error.Unsupported => fail(diag, .tar_invalid, error.Unsupported),
+                error.Corrupt => fail(diag, .tar_invalid, error.InvalidPublication),
+            };
+        }
+        const bytes: []const u8 = unpacked orelse input;
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
@@ -165,6 +193,7 @@ pub const Archive = struct {
         return .{
             .limits = limits,
             .entries = entries.items,
+            .unpacked = unpacked,
             .problem = problem,
             // Copied last: it must hold everything allocated from it.
             .arena = arena,
@@ -183,6 +212,7 @@ pub const Archive = struct {
     }
 
     pub fn deinit(a: *Archive) void {
+        if (a.unpacked) |u| a.arena.child_allocator.free(u);
         a.arena.deinit();
         a.* = undefined;
     }

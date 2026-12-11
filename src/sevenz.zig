@@ -2,10 +2,16 @@
 //! 7z archives, for `.cb7` comics. The layout is that of `7zFormat.txt` (7-Zip,
 //! `DOC/`); the method identifiers are those of `Methods.txt`.
 //!
-//! Read: files stored, or compressed with LZMA, LZMA2 or Deflate, with or
-//! without the Delta filter. Not read: PPMd, BZip2, the BCJ branch filters and
-//! encryption; entries that use them fail when read. Names that are encrypted
-//! make the whole archive unreadable.
+//! Read: files stored, or compressed with LZMA, LZMA2, Deflate, BZip2 or PPMd,
+//! with the Delta filter, the branch converters (BCJ, for x86, PowerPC, IA-64,
+//! ARM, ARM-Thumb, SPARC, ARM64 and RISC-V) and BCJ2. Not read: encryption,
+//! and the methods other programs have added; entries that use them fail when
+//! read. Names that are encrypted make the whole archive unreadable. A split
+//! archive is its volumes one after another: join them before `open`.
+//!
+//! One coder, with at most a Delta filter, is streamed, and only the wanted
+//! bytes are held. Any other combination is undone stage by stage, each stage
+//! whole in memory; together they may take twice `Limits.max_entry_bytes`.
 //!
 //! In a "solid" archive many files are compressed as one stream, and reading
 //! one decompresses everything before it. The first read that has to go far
@@ -22,6 +28,9 @@ const Error = diagnostics.Error;
 const Limits = @import("limits.zig").Limits;
 const lzma = @import("lzma.zig");
 const zip = @import("zip.zig");
+const bzip2 = @import("bzip2.zig");
+const ppmd = @import("ppmd.zig");
+const filters = @import("filters.zig");
 
 const signature = "7z\xbc\xaf\x27\x1c";
 
@@ -54,7 +63,8 @@ pub const Entry = struct {
     crc32: ?u32,
 };
 
-const Method = enum { copy, lzma, lzma2, deflate, encrypted, other };
+/// How a folder is undone: by one streaming decoder, or as a graph of coders.
+const Method = enum { copy, lzma, lzma2, deflate, bzip2, ppmd, graph, encrypted, other };
 
 /// One stream of compressed data and how to undo it.
 const Folder = struct {
@@ -66,6 +76,13 @@ const Folder = struct {
     packed_size: u64 = 0,
     size: u64 = 0,
     crc32: ?u32 = null,
+    /// Only for `.graph`.
+    coders: []const Coder = &.{},
+    bonds: []const Bond = &.{},
+    /// Which coder input each of the folder's pack streams feeds.
+    packed_inputs: []const u64 = &.{},
+    pack_offsets: []const u64 = &.{},
+    pack_sizes: []const u64 = &.{},
     /// Where the data is in the archive's pack streams.
     first_stream: u64 = 0,
     streams: u64 = 1,
@@ -160,32 +177,81 @@ const id = struct {
     const encoded_header = 0x17;
 };
 
-fn methodOf(coder: []const u8) Method {
+const Kind = union(enum) {
+    copy,
+    lzma,
+    lzma2,
+    deflate,
+    bzip2,
+    ppmd,
+    delta,
+    branch: filters.Branch,
+    bcj2,
+    encrypted,
+    other,
+
+    /// The decoder that streams it, if one does.
+    fn streaming(k: Kind) ?Method {
+        return switch (k) {
+            .copy => .copy,
+            .lzma => .lzma,
+            .lzma2 => .lzma2,
+            .deflate => .deflate,
+            .bzip2 => .bzip2,
+            .ppmd => .ppmd,
+            else => null,
+        };
+    }
+};
+
+/// The method identifiers of `Methods.txt`.
+fn kindOf(coder: []const u8) Kind {
     // Copy may be written with no identifier at all.
     if (coder.len == 0) return .copy;
-    const known = [_]struct { []const u8, Method }{
-        .{ "\x00", .copy },                  .{ "\x21", .lzma2 },
-        .{ "\x03\x01\x01", .lzma },          .{ "\x04\x01\x08", .deflate },
-        .{ "\x06\xf1\x07\x01", .encrypted },
+    const known = [_]struct { []const u8, Kind }{
+        .{ "\x00", .copy },                               .{ "\x21", .lzma2 },
+        .{ "\x03\x01\x01", .lzma },                       .{ "\x03\x04\x01", .ppmd },
+        .{ "\x04\x01\x08", .deflate },                    .{ "\x04\x02\x02", .bzip2 },
+        .{ "\x06\xf1\x07\x01", .encrypted },              .{ "\x03", .delta },
+        .{ "\x03\x03\x01\x1b", .bcj2 },
+        // Each branch converter has a short and a long identifier.
+                          .{ "\x04", .{ .branch = .x86 } },
+        .{ "\x03\x03\x01\x03", .{ .branch = .x86 } },     .{ "\x05", .{ .branch = .powerpc } },
+        .{ "\x03\x03\x02\x05", .{ .branch = .powerpc } }, .{ "\x06", .{ .branch = .ia64 } },
+        .{ "\x03\x03\x04\x01", .{ .branch = .ia64 } },    .{ "\x07", .{ .branch = .arm } },
+        .{ "\x03\x03\x05\x01", .{ .branch = .arm } },     .{ "\x08", .{ .branch = .armt } },
+        .{ "\x03\x03\x07\x01", .{ .branch = .armt } },    .{ "\x09", .{ .branch = .sparc } },
+        .{ "\x03\x03\x08\x05", .{ .branch = .sparc } },   .{ "\x0a", .{ .branch = .arm64 } },
+        .{ "\x0b", .{ .branch = .riscv } },
     };
     for (known) |k| if (mem.eql(u8, coder, k[0])) return k[1];
     return .other;
 }
 
-const Coder = struct { id: []const u8, props: []const u8, inputs: u64, outputs: u64 };
+const Coder = struct {
+    kind: Kind,
+    props: []const u8,
+    inputs: u64,
+    outputs: u64,
+    /// Of its output.
+    size: u64 = 0,
+};
+
+/// A coder's input fed by another's output.
+const Bond = struct { in: u64, out: u64 };
 
 /// Reads one folder's description: its coders and how they are joined.
-fn parseFolder(c: *Cursor) ParseError!Folder {
+fn parseFolder(a: mem.Allocator, c: *Cursor) ParseError!Folder {
     var folder: Folder = .{};
     const n = try c.count(64);
     if (n == 0) return error.Bad;
-    var coders: [64]Coder = undefined;
+    const coders = try a.alloc(Coder, n);
     var inputs: u64 = 0;
     var outputs: u64 = 0;
-    for (coders[0..n]) |*coder| {
+    for (coders) |*coder| {
         const flags = try c.byte();
         if (flags & 0x80 != 0) return error.Bad;
-        coder.* = .{ .id = try c.take(flags & 0x0f), .props = &.{}, .inputs = 1, .outputs = 1 };
+        coder.* = .{ .kind = kindOf(try c.take(flags & 0x0f)), .props = &.{}, .inputs = 1, .outputs = 1 };
         if (flags & 0x10 != 0) {
             coder.inputs = try c.count(64);
             coder.outputs = try c.count(64);
@@ -196,49 +262,67 @@ fn parseFolder(c: *Cursor) ParseError!Folder {
     }
     if (outputs == 0 or outputs - 1 > inputs) return error.Bad;
     const pairs = outputs - 1;
-    var bound: [2]u64 = .{ 0, 0 };
+    const bonds = try a.alloc(Bond, @intCast(pairs));
     var used: u64 = 0;
-    for (0..@intCast(pairs)) |_| {
-        const in = try c.number();
-        const out = try c.number();
-        if (in >= inputs or out >= outputs or out >= 64) return error.Bad;
-        used |= @as(u64, 1) << @intCast(out);
-        bound = .{ in, out };
+    for (bonds) |*bond| {
+        bond.in = try c.number();
+        bond.out = try c.number();
+        if (bond.in >= inputs or bond.out >= outputs or bond.out >= 64) return error.Bad;
+        used |= @as(u64, 1) << @intCast(bond.out);
     }
     const streams = inputs - pairs;
-    if (streams > 1) for (0..@intCast(streams)) |_| {
-        _ = try c.number();
-    };
+    if (streams > 64) return error.Bad;
+    const packed_inputs = try a.alloc(u64, @intCast(streams));
+    if (streams == 1) {
+        // The one input that no bond feeds.
+        var in: u64 = 0;
+        search: while (in < inputs) : (in += 1) {
+            for (bonds) |bond| if (bond.in == in) continue :search;
+            break;
+        }
+        packed_inputs[0] = in;
+    } else for (packed_inputs) |*in| {
+        in.* = try c.number();
+    }
     folder.streams = streams;
     folder.outputs = outputs;
     // The output no coder takes is the folder's.
     while (folder.final < 63 and used & (@as(u64, 1) << @intCast(folder.final)) != 0) folder.final += 1;
+    folder.coders = coders;
+    folder.bonds = bonds;
+    folder.packed_inputs = packed_inputs;
 
-    const simple = for (coders[0..n]) |coder| {
-        if (coder.inputs != 1 or coder.outputs != 1) break false;
-    } else true;
-    if (!simple or n > 2) {
-        for (coders[0..n]) |coder| if (methodOf(coder.id) == .encrypted) {
+    folder.method = .graph;
+    for (coders) |coder| {
+        const wanted: u64 = if (coder.kind == .bcj2) 4 else 1;
+        if (coder.kind == .encrypted) {
             folder.method = .encrypted;
-        };
-        return folder;
-    }
-    var first: usize = 0;
-    if (n == 2) {
-        // The coder that takes the other's output is a filter on it.
-        const filter: usize = @intCast(bound[0]);
-        if (bound[1] == filter) return error.Bad;
-        first = 1 - filter;
-        const f = coders[filter];
-        if (mem.eql(u8, f.id, "\x03") and f.props.len == 1) {
-            folder.delta = @as(u16, f.props[0]) + 1;
-        } else {
-            folder.method = if (methodOf(coders[first].id) == .encrypted) .encrypted else .other;
             return folder;
         }
+        if (coder.kind == .other or coder.inputs != wanted or coder.outputs != 1) folder.method = .other;
     }
-    folder.method = methodOf(coders[first].id);
-    folder.props = coders[first].props;
+    if (folder.method == .other) return folder;
+
+    // What one decoder can stream.
+    if (n == 1) {
+        if (coders[0].kind.streaming()) |method| {
+            folder.method = method;
+            folder.props = coders[0].props;
+        }
+    } else if (n == 2 and streams == 1) {
+        // The coder that takes the other's output is a filter on it.
+        const filter: usize = @intCast(bonds[0].in);
+        if (bonds[0].out == filter) return error.Bad;
+        const f = coders[filter];
+        const first = coders[1 - filter];
+        if (f.kind == .delta and f.props.len == 1) {
+            if (first.kind.streaming()) |method| {
+                folder.method = method;
+                folder.props = first.props;
+                folder.delta = @as(u16, f.props[0]) + 1;
+            }
+        }
+    }
     return folder;
 }
 
@@ -276,22 +360,28 @@ fn parseStreams(a: mem.Allocator, c: *Cursor, limits: Limits) ParseError!Streams
         // Folders kept elsewhere are not read.
         if (try c.byte() != 0) return error.Bad;
         out.folders = try a.alloc(Folder, n);
-        var stream: u64 = 0;
+        var pack_stream: u64 = 0;
         for (out.folders) |*folder| {
-            folder.* = try parseFolder(c);
-            if (stream >= offsets.len or folder.streams > offsets.len - stream) return error.Bad;
-            folder.first_stream = stream;
-            folder.packed_offset = offsets[@intCast(stream)];
-            folder.packed_size = sizes[@intCast(stream)];
-            // More than one input is a filter this does not read.
-            if (folder.streams != 1 and folder.method != .encrypted) folder.method = .other;
-            stream += folder.streams;
+            folder.* = try parseFolder(a, c);
+            if (pack_stream >= offsets.len or folder.streams > offsets.len - pack_stream) return error.Bad;
+            folder.first_stream = pack_stream;
+            folder.packed_offset = offsets[@intCast(pack_stream)];
+            folder.packed_size = sizes[@intCast(pack_stream)];
+            folder.pack_offsets = offsets[@intCast(pack_stream)..][0..@intCast(folder.streams)];
+            folder.pack_sizes = sizes[@intCast(pack_stream)..][0..@intCast(folder.streams)];
+            switch (folder.method) {
+                .graph, .encrypted, .other => {},
+                else => if (folder.streams != 1) return error.Bad,
+            }
+            pack_stream += folder.streams;
         }
         if (try c.byte() != id.unpack_size) return error.Bad;
         for (out.folders) |*folder| {
             for (0..@intCast(folder.outputs)) |i| {
                 const size = try c.number();
                 if (i == folder.final) folder.size = size;
+                // For a graph, where each coder has one output.
+                if (folder.method == .graph) @constCast(folder.coders)[i].size = size;
             }
         }
         next = try c.byte();
@@ -369,34 +459,27 @@ fn parseStreams(a: mem.Allocator, c: *Cursor, limits: Limits) ParseError!Streams
     return out;
 }
 
-/// Decompresses `size` bytes at `offset` of a folder's output into a new
-/// slice.
-fn unpack(gpa: mem.Allocator, bytes: []const u8, folder: Folder, offset: u64, size: u64, max_window: u64) (lzma.Error || error{ Unsupported, Encrypted })![]u8 {
-    switch (folder.method) {
-        .encrypted => return error.Encrypted,
-        .other => return error.Unsupported,
-        else => {},
-    }
-    // Pack positions count from the end of the 32-byte signature header.
-    const start = std.math.add(u64, 32, folder.packed_offset) catch return error.Corrupt;
-    if (start > bytes.len or folder.packed_size > bytes.len - start) return error.Corrupt;
-    const input = bytes[@intCast(start)..][0..@intCast(folder.packed_size)];
-    if (offset > folder.size or size > folder.size - offset) return error.Corrupt;
+const UnpackError = lzma.Error || error{ Unsupported, Encrypted };
 
-    const out = try gpa.alloc(u8, @intCast(size));
-    errdefer gpa.free(out);
-    var sink: lzma.Sink = .{ .out = out, .skip = offset, .delta = folder.delta };
-    if (size == 0) return out;
-    switch (folder.method) {
+/// The pack stream `number` of the folder.
+fn packStream(bytes: []const u8, folder: Folder, number: usize) error{Corrupt}![]const u8 {
+    // Pack positions count from the end of the 32-byte signature header.
+    const start = std.math.add(u64, 32, folder.pack_offsets[number]) catch return error.Corrupt;
+    const size = folder.pack_sizes[number];
+    if (start > bytes.len or size > bytes.len - start) return error.Corrupt;
+    return bytes[@intCast(start)..][0..@intCast(size)];
+}
+
+/// Runs one streaming decoder over `input`, which unpacks to `total` bytes,
+/// until `sink` has what it wants.
+fn stream(gpa: mem.Allocator, method: Method, props: []const u8, input: []const u8, total: u64, max_window: u64, sink: *lzma.Sink) UnpackError!void {
+    switch (method) {
         .copy => {
-            if (input.len != folder.size) return error.Corrupt;
-            // Without a filter the file is there as it is.
-            if (folder.delta == 0) {
-                @memcpy(out, input[@intCast(offset)..][0..out.len]);
-            } else sink.write(input);
+            if (input.len != total) return error.Corrupt;
+            sink.write(input);
         },
-        .lzma => try lzma.decompress(gpa, folder.props, input, folder.size, max_window, &sink),
-        .lzma2 => try lzma.decompress2(gpa, folder.props, input, folder.size, max_window, &sink),
+        .lzma => try lzma.decompress(gpa, props, input, total, max_window, sink),
+        .lzma2 => try lzma.decompress2(gpa, props, input, total, max_window, sink),
         .deflate => {
             var reader: std.Io.Reader = .fixed(input);
             const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
@@ -407,8 +490,132 @@ fn unpack(gpa: mem.Allocator, bytes: []const u8, folder: Folder, offset: u64, si
                 sink.write(&.{byte});
             }
         },
-        .encrypted, .other => unreachable,
+        .bzip2 => {
+            const Out = struct {
+                sink: *lzma.Sink,
+                pub fn write(o: @This(), data: []const u8) bzip2.Error!void {
+                    o.sink.write(data);
+                }
+                pub fn full(o: @This()) bool {
+                    return o.sink.full();
+                }
+            };
+            try bzip2.decompress(gpa, input, Out{ .sink = sink });
+        },
+        .ppmd => try ppmd.decompress(gpa, props, input, total, max_window, sink),
+        .graph, .encrypted, .other => unreachable,
     }
+    if (!sink.full()) return error.Corrupt;
+}
+
+const Graph = struct {
+    gpa: mem.Allocator,
+    bytes: []const u8,
+    folder: Folder,
+    max_window: u64,
+    /// Coders whose output has been asked for: each is used once.
+    visited: [64]bool = @splat(false),
+
+    /// The whole output of coder `number`, which the caller frees.
+    fn output(g: *Graph, number: usize) UnpackError![]u8 {
+        if (number >= g.folder.coders.len or g.visited[number]) return error.Corrupt;
+        g.visited[number] = true;
+        const coder = g.folder.coders[number];
+        var first: u64 = 0;
+        for (g.folder.coders[0..number]) |before| first += before.inputs;
+
+        var inputs: [4][]const u8 = undefined;
+        var owned: [4]?[]u8 = @splat(null);
+        defer for (owned) |buffer| if (buffer) |b| g.gpa.free(b);
+        for (0..@intCast(coder.inputs)) |k| {
+            const at = first + k;
+            inputs[k] = for (g.folder.bonds) |bond| {
+                if (bond.in != at) continue;
+                owned[k] = try g.output(@intCast(bond.out));
+                break owned[k].?;
+            } else for (g.folder.packed_inputs, 0..) |in, j| {
+                if (in == at) break try packStream(g.bytes, g.folder, j);
+            } else return error.Corrupt;
+        }
+
+        switch (coder.kind) {
+            .delta, .branch => {
+                if (inputs[0].len != coder.size) return error.Corrupt;
+                // Filtered where it is, if it is already ours.
+                const out = owned[0] orelse try g.gpa.dupe(u8, inputs[0]);
+                owned[0] = null;
+                errdefer g.gpa.free(out);
+                switch (coder.kind) {
+                    .delta => {
+                        if (coder.props.len != 1) return error.Corrupt;
+                        const distance = @as(usize, coder.props[0]) + 1;
+                        if (out.len > distance) {
+                            for (distance..out.len) |i| out[i] +%= out[i - distance];
+                        }
+                    },
+                    .branch => |kind| {
+                        // Where the program starts, if not at 0.
+                        const ip: u32 = switch (coder.props.len) {
+                            0 => 0,
+                            4 => mem.readInt(u32, coder.props[0..4], .little),
+                            else => return error.Corrupt,
+                        };
+                        filters.branch(kind, out, ip);
+                    },
+                    else => unreachable,
+                }
+                return out;
+            },
+            .bcj2 => {
+                const out = try g.gpa.alloc(u8, @intCast(coder.size));
+                errdefer g.gpa.free(out);
+                try filters.bcj2(out, inputs[0], inputs[1], inputs[2], inputs[3]);
+                return out;
+            },
+            .encrypted, .other => return error.Unsupported,
+            else => {
+                const out = try g.gpa.alloc(u8, @intCast(coder.size));
+                errdefer g.gpa.free(out);
+                if (out.len == 0) return out;
+                var sink: lzma.Sink = .{ .out = out, .skip = 0 };
+                try stream(g.gpa, coder.kind.streaming().?, coder.props, inputs[0], coder.size, g.max_window, &sink);
+                return out;
+            },
+        }
+    }
+};
+
+/// Decompresses `size` bytes at `offset` of a folder's output into a new
+/// slice.
+fn unpack(gpa: mem.Allocator, bytes: []const u8, folder: Folder, offset: u64, size: u64, max_window: u64) UnpackError![]u8 {
+    switch (folder.method) {
+        .encrypted => return error.Encrypted,
+        .other => return error.Unsupported,
+        else => {},
+    }
+    if (offset > folder.size or size > folder.size - offset) return error.Corrupt;
+    if (folder.method == .graph) {
+        // Every stage is held whole, so their sum is limited.
+        var total: u64 = 0;
+        for (folder.coders) |coder| total +|= coder.size;
+        if (total > max_window *| 2) return error.TooLarge;
+        var graph: Graph = .{ .gpa = gpa, .bytes = bytes, .folder = folder, .max_window = max_window };
+        const whole = try graph.output(@intCast(folder.final));
+        if (offset == 0 and size == whole.len) return whole;
+        defer gpa.free(whole);
+        return gpa.dupe(u8, whole[@intCast(offset)..][0..@intCast(size)]);
+    }
+    const input = try packStream(bytes, folder, 0);
+
+    const out = try gpa.alloc(u8, @intCast(size));
+    errdefer gpa.free(out);
+    var sink: lzma.Sink = .{ .out = out, .skip = offset, .delta = folder.delta };
+    if (size == 0) return out;
+    if (folder.method == .copy and folder.delta == 0) {
+        // The file is there as it is.
+        if (input.len != folder.size) return error.Corrupt;
+        @memcpy(out, input[@intCast(offset)..][0..out.len]);
+    } else try stream(gpa, folder.method, folder.props, input, folder.size, max_window, &sink);
     return out;
 }
 
@@ -597,7 +804,9 @@ pub const Archive = struct {
         if (slot.load(.acquire)) |data| return data[0..@intCast(folder.size)];
         // Stored data needs no keeping.
         if (folder.method == .copy and folder.delta == 0) return null;
-        if (entry.offset + entry.size <= keep_beyond or folder.size > a.limits.max_inflated_bytes) return null;
+        // A filtered block is decoded whole however little is wanted.
+        if (folder.method != .graph and entry.offset + entry.size <= keep_beyond) return null;
+        if (folder.size > a.limits.max_inflated_bytes) return null;
         // Room first, so that several blocks stay within the limit together.
         if (a.cache.held.fetchAdd(folder.size, .monotonic) +| folder.size > a.limits.max_solid_cache) {
             _ = a.cache.held.fetchSub(folder.size, .monotonic);
@@ -681,8 +890,8 @@ fn testNumber(gpa: mem.Allocator, out: *std.ArrayList(u8), value: usize) !void {
 const testing = std.testing;
 
 test "a coder with no identifier is Copy" {
-    try testing.expectEqual(Method.copy, methodOf(""));
-    try testing.expectEqual(Method.copy, methodOf("\x00"));
+    try testing.expectEqual(Kind.copy, kindOf(""));
+    try testing.expectEqual(Kind.copy, kindOf("\x00"));
 }
 
 test "a block read far in is decompressed once and kept, within its limit" {
@@ -719,5 +928,63 @@ test "a block read far in is decompressed once and kept, within its limit" {
             if (round == 0) first = got[0..7].* else try testing.expectEqualStrings(&first, got);
         }
         try testing.expectEqual(if (cache == 0) 0 else folders[0].size, a.cache.held.load(.monotonic));
+    }
+}
+
+// Written by 7-Zip 26.00 from text and from bytes full of the instructions the
+// branch converters change. Every file has its CRC-32 in the archive, which
+// `read` checks, so a read that succeeds gave the right bytes.
+const written_by_7zip = [_][]const u8{
+    @embedFile("testdata/bzip2.cb7"),   @embedFile("testdata/ppmdmem.cb7"),
+    @embedFile("testdata/f_bcj.cb7"),   @embedFile("testdata/f_ppc.cb7"),
+    @embedFile("testdata/f_ia64.cb7"),  @embedFile("testdata/f_arm.cb7"),
+    @embedFile("testdata/f_armt.cb7"),  @embedFile("testdata/f_sparc.cb7"),
+    @embedFile("testdata/f_arm64.cb7"), @embedFile("testdata/f_riscv.cb7"),
+    @embedFile("testdata/f_bcj2.cb7"),
+};
+
+fn readAll(gpa: mem.Allocator, file: []const u8, limits: Limits) !void {
+    var a = try Archive.open(gpa, file, limits, null);
+    defer a.deinit();
+    for (a.entries) |*e| {
+        const data = try a.read(gpa, e, null);
+        gpa.free(data);
+    }
+}
+
+test "BZip2, PPMd, the branch converters and BCJ2 from 7-Zip" {
+    for (written_by_7zip) |file| {
+        try readAll(testing.allocator, file, .{});
+        try readAll(testing.allocator, file, .{ .max_solid_cache = 0 });
+    }
+}
+
+test "those archives, damaged" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7a);
+    const random = prng.random();
+    var copy: [8192]u8 = undefined;
+    for (written_by_7zip) |file| for (0..300) |_| {
+        @memcpy(copy[0..file.len], file);
+        // The packed data, which the header's checksum does not cover.
+        const header = 32 + mem.readInt(u64, file[12..20], .little);
+        for (0..random.intRangeAtMost(usize, 1, 4)) |_| {
+            copy[random.intRangeLessThan(usize, 32, @intCast(header))] ^= random.int(u8);
+        }
+        readAll(gpa, copy[0..file.len], .{ .max_entry_bytes = 1 << 20 }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {},
+        };
+    };
+}
+
+test "those archives under allocation failure" {
+    // One of each way of decoding: streamed, and by stages.
+    for ([_]usize{ 0, 1, 2, written_by_7zip.len - 1 }) |i| {
+        try testing.checkAllAllocationFailures(testing.allocator, struct {
+            fn run(gpa: mem.Allocator, file: []const u8) !void {
+                try readAll(gpa, file, .{});
+            }
+        }.run, .{written_by_7zip[i]});
     }
 }

@@ -194,18 +194,19 @@ test "CB7 comics from 7-Zip" {
     try expectPages(@embedFile("../../testdata/lzma.cb7"), .cb7);
     try expectPages(@embedFile("../../testdata/deflate.cb7"), .cb7);
     try expectPages(@embedFile("../../testdata/delta.cb7"), .cb7);
+    try expectPages(@embedFile("../../testdata/ppmd.cb7"), .cb7);
 }
 
 test "CB7 entries that are not read" {
     const gpa = testing.allocator;
     var diag: ebook.Diagnostic = .{};
-    // PPMd, and encryption: the archive lists, the pages do not read.
-    for ([_][]const u8{ @embedFile("../../testdata/ppmd.cb7"), @embedFile("../../testdata/encrypted.cb7") }, [_]ebook.diagnostics.Code{ .sevenz_invalid, .sevenz_encrypted }) |file, code| {
-        var p = try Publication.open(gpa, file, .{}, null);
+    // Encryption: the archive lists, the pages do not read.
+    {
+        var p = try Publication.open(gpa, @embedFile("../../testdata/encrypted.cb7"), .{}, null);
         defer p.deinit();
         try testing.expectEqual(3, p.sections.len);
         try testing.expectError(error.Unsupported, p.read(gpa, 0, &diag));
-        try testing.expectEqual(code, diag.code);
+        try testing.expectEqual(.sevenz_encrypted, diag.code);
     }
     // With the names encrypted too there is nothing to list.
     try testing.expectError(error.Unsupported, Publication.open(gpa, @embedFile("../../testdata/hidden.cb7"), .{}, &diag));
@@ -231,6 +232,34 @@ fn damage(file: []const u8) !void {
             const picture = p.read(gpa, @intCast(i), null) catch continue;
             gpa.free(picture);
         }
+    }
+}
+
+// `gnu.cbt` through `gzip -9`, `bzip2 -9`, `xz -9` and `zstd -19`.
+const compressed_tars = [_][]const u8{
+    @embedFile("../../testdata/gz.cbt"),
+    @embedFile("../../testdata/bz2.cbt"),
+    @embedFile("../../testdata/xz.cbt"),
+    @embedFile("../../testdata/zst.cbt"),
+};
+
+test "compressed tar comics" {
+    const gpa = testing.allocator;
+    var diag: ebook.Diagnostic = .{};
+    for (compressed_tars) |file| {
+        try testing.expectEqual(.cbt, try ebook.detect.detect(gpa, file, .{}));
+        try expectPages(file, .cbt);
+        try testing.expectError(error.LimitExceeded, Publication.open(gpa, file, .{ .max_unpacked_tar = 1000 }, &diag));
+        try testing.expectEqual(.limit_inflated_bytes, diag.code);
+        try damage(file);
+        try testing.checkAllAllocationFailures(testing.allocator, struct {
+            fn run(a: mem.Allocator, bytes: []const u8) !void {
+                var p = try Publication.open(a, bytes, .{}, null);
+                defer p.deinit();
+                const picture = try p.read(a, 0, null);
+                a.free(picture);
+            }
+        }.run, .{file});
     }
 }
 

@@ -23,6 +23,12 @@ read on every target.
 
 ## Consequences
 - The decoders allocate with the caller's allocator, within `Limits`.
-- Not read: PPMd, BZip2, BCJ filters and encryption in 7z; sparse tar files.
+- BZip2, PPMd, the BCJ converters, BCJ2 and compressed tar were added
+  2026-12-11: `bzip2.zig` from the format as commonly described, `ppmd.zig`
+  and `filters.zig` translated from `Ppmd7.c`, `Ppmd7Dec.c`, `Bra.c`,
+  `Bra86.c` and `Bcj2.c` of the LZMA SDK (their headers say public domain),
+  and the XZ container in `compressed.zig`.
+- Not read: encryption in 7z; sparse tar files, since pictures have no holes
+  to leave out.
 - A page of a solid block needs everything before it. A read far into a block
   decompresses the whole block and keeps it, up to `Limits.max_solid_cache`.

@@ -92,6 +92,17 @@ most `max_solid_cache`. Tested with cut and changed files, changed headers with
 right checksums, random input to the decoders and allocation failures. A read
 of a solid block can cost as much time as decompressing the whole block.
 
+## More 7z methods and compressed tar, 2026-12-11
+
+Not separately reviewed. BZip2 holds one table of 3.6 MB; PPMd the model
+memory the archive asks for, refused beyond `max_entry_bytes`; a folder with
+filters other than one Delta holds every stage, together at most twice
+`max_entry_bytes`; a compressed tar is held unpacked while open, at most
+`max_unpacked_tar`. The PPMd model is a translation of C that keeps links as
+offsets; it is bounds-checked in Debug and ReleaseSafe builds only. Tested with
+changed, cut and random data and allocation failures. gzip and Zstandard are
+the standard library's decoders.
+
 ## CBR and libarchive, 2026-12-08
 
 C code now parses untrusted input when built with `-Dcbr` (decision 0009).

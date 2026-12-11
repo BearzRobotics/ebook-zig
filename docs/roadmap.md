@@ -86,7 +86,10 @@ Proposed order; nothing is scheduled.
 
 FictionBook, CBZ and CBR were added 2026-12-08 (SPEC 3.5, 3.6). Left for them: full
 FictionBook books and real comics of all four kinds were downloaded and read
-2026-12-11 (CB7 and CBT were added 2026-12-10, decision 0011). Left: keeping the vendored libarchive current.
+2026-12-11 (CB7 and CBT were added 2026-12-10, decision 0011). 7z BZip2, PPMd,
+BCJ and BCJ2, and compressed tar, added 2026-12-11. Left: keeping the vendored
+libarchive current; encrypted and split RAR and solid RAR 4, which it does not
+read.
 
 ## Not planned until decided
 

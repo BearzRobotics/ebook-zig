@@ -89,6 +89,10 @@ test {
     _ = sevenz;
     _ = tar;
     _ = lzma;
+    _ = @import("bzip2.zig");
+    _ = @import("ppmd.zig");
+    _ = @import("filters.zig");
+    _ = @import("compressed.zig");
     _ = @import("formats/fb2/charset.zig");
     _ = @import("formats/fb2/fb2_test.zig");
     _ = @import("formats/comic/comic_test.zig");

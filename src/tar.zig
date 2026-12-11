@@ -413,6 +413,8 @@ test "limits: name length, entries, entry size, archive size" {
     var diag: Diagnostic = .{};
     try testing.expectError(error.LimitExceeded, Archive.open(gpa, file, .{ .max_name_bytes = 10 }, &diag));
     try testing.expectEqual(diagnostics.Code.limit_name_bytes, diag.code.?);
+    var exact = try Archive.open(gpa, file, .{ .max_name_bytes = 11 }, null);
+    exact.deinit();
     try testing.expectError(error.LimitExceeded, Archive.open(gpa, file, .{ .max_archive_entries = 1 }, &diag));
     try testing.expectEqual(diagnostics.Code.limit_archive_entries, diag.code.?);
     try testing.expectError(error.LimitExceeded, Archive.open(gpa, file, .{ .max_archive_bytes = 100 }, &diag));

@@ -285,3 +285,18 @@ test "an XZ file that claims a huge size costs nothing, and its open is refused 
     try testing.expectError(error.LimitExceeded, tar.Archive.open(gpa, lying, .{}, null));
     try testing.expectEqual(Format.cbt, try detect(gpa, honest, .{ .max_unpacked_tar = 100 }));
 }
+
+test "a DAISY package file beyond 1 MiB is not looked into" {
+    const gpa = testing.allocator;
+    const marker = "<dc:Format>Z39.86-2005</dc:Format>";
+    const big = try gpa.alloc(u8, 1024 * 1024 + 1);
+    defer gpa.free(big);
+    @memset(big, ' ');
+    @memcpy(big[0..marker.len], marker);
+    const over = try zip.testArchive(&.{.{ .name = "book/x.opf", .data = big }});
+    defer gpa.free(over);
+    try testing.expectEqual(Format.zip, try detect(gpa, over, .{}));
+    const exactly = try zip.testArchive(&.{.{ .name = "book/x.opf", .data = big[0 .. 1024 * 1024] }});
+    defer gpa.free(exactly);
+    try testing.expectEqual(Format.daisy_3, try detect(gpa, exactly, .{}));
+}

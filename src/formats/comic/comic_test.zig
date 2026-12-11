@@ -556,3 +556,30 @@ test "a comic's ComicInfo credits" {
     try testing.expectEqualStrings("ctb", p.metadata.contributors[1].role);
     try testing.expectEqualStrings("clr", p.metadata.contributors[0].role);
 }
+
+test "a comic's pages are bounded by max_package_entries, exactly" {
+    const gpa = testing.allocator;
+    const file = try ebook.zip.testArchive(&.{ .{ .name = "1.jpg", .data = "a" }, .{ .name = "2.jpg", .data = "b" }, .{ .name = "3.jpg", .data = "c" } });
+    defer gpa.free(file);
+    var p = try Publication.open(gpa, file, .{ .max_package_entries = 3 }, null);
+    p.deinit();
+    var diag: ebook.Diagnostic = .{};
+    try testing.expectError(error.LimitExceeded, Publication.open(gpa, file, .{ .max_package_entries = 2 }, &diag));
+    try testing.expectEqual(.limit_package_entries, diag.code.?);
+}
+
+test "CBR names: the length limit" {
+    const gpa = testing.allocator;
+    if (!ebook.rar.enabled) return error.SkipZigTest;
+    const four = try ebook.rar.testArchive(gpa, &.{.{ "a.jpg", "x" }});
+    defer gpa.free(four);
+    const five = try ebook.rar.testArchive5(gpa, &.{.{ "a.jpg", "x" }});
+    defer gpa.free(five);
+    for ([_][]const u8{ four, five }) |file| {
+        var p = try Publication.open(gpa, file, .{ .max_name_bytes = 5 }, null);
+        p.deinit();
+        var diag: ebook.Diagnostic = .{};
+        try testing.expectError(error.LimitExceeded, Publication.open(gpa, file, .{ .max_name_bytes = 4 }, &diag));
+        try testing.expectEqual(.limit_name_bytes, diag.code.?);
+    }
+}

@@ -1180,3 +1180,84 @@ test "those archives under allocation failure" {
         }.run, .{written_by_7zip[i]});
     }
 }
+
+/// What 7-Zip 26.00 packed, with the name, size and CRC-32 of what is in it.
+const Known = struct { file: []const u8, name: []const u8, size: u64, crc: u32 };
+
+const known_files = [_]Known{
+    // 60,000 bytes of text with a 64 KiB model of order 12: it fills up and
+    // restarts many times.
+    .{ .file = @embedFile("testdata/ppmd_restart.cb7"), .name = "ppmd_in.txt", .size = 60000, .crc = 0xddd937f2 },
+    // 20,000 bytes with a 4 KiB dictionary (the window wraps), with the
+    // literal and position parameters at their extremes and in between.
+    .{ .file = @embedFile("testdata/lzma_lc0lp0pb0.cb7"), .name = "lz_in.txt", .size = 20000, .crc = 0xe23cab00 },
+    .{ .file = @embedFile("testdata/lzma_lc8lp4pb4.cb7"), .name = "lz_in.txt", .size = 20000, .crc = 0xe23cab00 },
+    .{ .file = @embedFile("testdata/lzma_lc1lp3pb1.cb7"), .name = "lz_in.txt", .size = 20000, .crc = 0xe23cab00 },
+    // 6,000,000 bytes in six LZMA2 chunks, each of which resets the dictionary.
+    .{ .file = @embedFile("testdata/lzma2_resets.cb7"), .name = "lz2_in.bin", .size = 6000000, .crc = 0x39c3a5a7 },
+};
+
+test "the decoders give the bytes that 7-Zip packed" {
+    const gpa = testing.allocator;
+    for (known_files) |k| {
+        var a = try Archive.open(gpa, k.file, .{}, null);
+        defer a.deinit();
+        try testing.expectEqual(1, a.entries.len);
+        try testing.expectEqualStrings(k.name, a.entries[0].name);
+        try testing.expectEqual(k.size, a.entries[0].size);
+        const data = try a.read(gpa, &a.entries[0], null);
+        defer gpa.free(data);
+        // Not only the archive's own CRC-32, which `read` has checked.
+        try testing.expectEqual(k.crc, std.hash.Crc32.hash(data));
+    }
+}
+
+test "PPMd and LZMA output depends on the packed stream, from its first bytes on" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x51);
+    const random = prng.random();
+    for ([_]Known{ known_files[0], known_files[2] }) |k| {
+        var a = try Archive.open(gpa, k.file, .{}, null);
+        defer a.deinit();
+        const folder = a.folders[0];
+        const packed_bytes = try gpa.dupe(u8, try packStream(k.file, folder, 0));
+        defer gpa.free(packed_bytes);
+        const out = try gpa.alloc(u8, @intCast(k.size));
+        defer gpa.free(out);
+        for (0..300) |round| {
+            const at = if (round < 150) 5 + round else random.uintLessThan(usize, packed_bytes.len);
+            const bit = @as(u8, 1) << @intCast(random.uintLessThan(u4, 8));
+            packed_bytes[at] ^= bit;
+            defer packed_bytes[at] ^= bit;
+            var sink: lzma.Sink = .{ .out = out, .skip = 0 };
+            check: {
+                stream(gpa, folder.method, folder.props, packed_bytes, folder.size, 1 << 20, &sink) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => break :check,
+                };
+                // It decoded: then not to the same bytes (a flipped bit of the
+                // last few bytes of the stream may make no difference).
+                if (at + 8 < packed_bytes.len) try testing.expect(std.hash.Crc32.hash(out) != k.crc);
+            }
+        }
+    }
+}
+
+test "a part from the middle of a block that outgrows its window" {
+    const gpa = testing.allocator;
+    // PPMd, LZMA with a 4 KiB dictionary, and LZMA2 with a reset every MiB.
+    for ([_]usize{ 0, 2, 4 }) |i| {
+        const k = known_files[i];
+        var a = try Archive.open(gpa, k.file, .{}, null);
+        defer a.deinit();
+        const folder = a.folders[0];
+        const whole = try unpack(gpa, k.file, folder, 0, folder.size, 1 << 28);
+        defer gpa.free(whole);
+        for ([_][2]u64{ .{ 1, 100 }, .{ 4095, 3 }, .{ 4096, 4097 }, .{ 12345, 5000 }, .{ 1048575, 3 }, .{ 2097151, 2 }, .{ folder.size - 7, 7 } }) |part| {
+            if (part[0] + part[1] > folder.size) continue;
+            const got = try unpack(gpa, k.file, folder, part[0], part[1], 1 << 28);
+            defer gpa.free(got);
+            try testing.expectEqualSlices(u8, whole[@intCast(part[0])..][0..@intCast(part[1])], got);
+        }
+    }
+}

@@ -167,6 +167,49 @@ test "unreadable input is a finding; findings are capped" {
     defer many.deinit();
     try testing.expectEqual(validate.max_findings, many.findings.len);
     try testing.expect(many.truncated);
+    // The totals are not capped.
+    try testing.expectEqual(validate.max_findings + 5, many.count(.@"error"));
+}
+
+test "the cap keeps errors in preference to warnings and counts past it" {
+    // 1005 unlisted files (warnings) come before the one broken document.
+    const gpa = testing.allocator;
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| gpa.free(n);
+        names.deinit(gpa);
+    }
+    var specs: std.ArrayList(zip.TestZip.Spec) = .empty;
+    defer specs.deinit(gpa);
+    const extra = validate.max_findings + 5;
+    for (0..extra) |i| {
+        const name = try std.fmt.allocPrint(gpa, "u{d}.txt", .{i});
+        try names.append(gpa, name);
+        try specs.append(gpa, .{ .name = name, .data = "x" });
+    }
+    try specs.append(gpa, .{ .name = "a.xhtml", .data = "<html" });
+    const opf = comptime good_opf[0..std.mem.indexOf(u8, good_opf, "</manifest>").?] ++
+        "<item id='a' href='a.xhtml' media-type='application/xhtml+xml'/></manifest><spine><itemref idref='n'/><itemref idref='a'/></spine></package>";
+    var r = try report(opf, good_nav, specs.items);
+    defer r.deinit();
+    try testing.expect(r.truncated);
+    try testing.expectEqual(validate.max_findings, r.findings.len);
+    try testing.expect(r.has(.document_malformed));
+    try testing.expectEqual(1, r.count(.@"error"));
+    try testing.expectEqual(extra, r.count(.warning));
+
+    // Errors beyond the cap are counted, and push warnings out, not each other.
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    try body.appendSlice(gpa, "<html xmlns='http://www.w3.org/1999/xhtml'><body>");
+    for (0..extra) |_| try body.appendSlice(gpa, "<p id='x'/>");
+    try body.appendSlice(gpa, "</body></html>");
+    var flood = try report(good_opf, body.items, specs.items[0..extra]);
+    defer flood.deinit();
+    try testing.expect(flood.count(.@"error") >= extra - 1);
+    try testing.expectEqual(extra, flood.count(.warning));
+    try testing.expectEqual(validate.max_findings, flood.findings.len);
+    for (flood.findings) |f| try testing.expect(f.rule == .duplicate_id);
 }
 
 /// The navigation document as `good_nav`, plus a page `a.xhtml` whose item and
@@ -425,45 +468,69 @@ fn renditionArchive(attributes: []const u8, links: []const u8, map: []const u8, 
     });
 }
 
-fn renditionRules(attributes: []const u8, links: []const u8, map: []const u8, metadata: []const u8) !bool {
+/// What the validator finds in a multiple-rendition book.
+fn renditionReport(attributes: []const u8, links: []const u8, map: []const u8, metadata: []const u8) !validate.Report {
     const file = try renditionArchive(attributes, links, map, metadata);
     defer testing.allocator.free(file);
-    var r = try validate.validate(testing.allocator, file, .{});
+    return validate.validate(testing.allocator, file, .{});
+}
+
+/// Whether the book has a finding of exactly `rule`.
+fn renditionHas(attributes: []const u8, links: []const u8, map: []const u8, metadata: []const u8, rule: validate.Rule) !bool {
+    var r = try renditionReport(attributes, links, map, metadata);
     defer r.deinit();
-    return r.has(.multiple_renditions) or r.has(.modified_date) or r.has(.missing_resource) or r.has(.document_malformed);
+    return r.has(rule);
+}
+
+/// Whether the book has no finding at all.
+fn renditionClean(attributes: []const u8, links: []const u8, map: []const u8, metadata: []const u8) !bool {
+    var r = try renditionReport(attributes, links, map, metadata);
+    defer r.deinit();
+    for (r.findings) |f| std.debug.print("{f}\n", .{f});
+    return r.findings.len == 0;
 }
 
 test "multiple renditions: selection attributes, mapping document and metadata.xml" {
     const media = "rendition:media='(min-width: 1920px)' rendition:layout='reflowable' rendition:language='fr' rendition:accessMode='textual'";
-    try testing.expect(!try renditionRules(media, mapping_link, mapping, shared_metadata));
+    try testing.expect(try renditionClean(media, mapping_link, mapping, shared_metadata));
     // Two rootfiles that claim nothing are held to nothing.
-    try testing.expect(!try renditionRules("", "", mapping, "<metadata/>"));
+    try testing.expect(try renditionClean("", "", mapping, "<metadata/>"));
     for ([_][]const u8{ "rendition:media='screen'", "rendition:layout='x'", "rendition:language=''", "rendition:accessMode='smell'" }) |attributes| {
-        try testing.expect(try renditionRules(attributes, "", mapping, shared_metadata));
+        testing.expect(try renditionHas(attributes, "", mapping, shared_metadata, .multiple_renditions)) catch |err| {
+            std.debug.print("accepted: {s}\n", .{attributes});
+            return err;
+        };
     }
-    for ([_][]const u8{
-        "<links><link href='gone.xhtml' rel='mapping' media-type='application/xhtml+xml'/></links>",
-        "<links><link href='m.xhtml' rel='mapping' media-type='text/html'/></links>",
-        "<links><link href='m.xhtml' rel='mapping' media-type='application/xhtml+xml'/><link href='m.xhtml' rel='mapping' media-type='application/xhtml+xml'/></links>",
-    }) |links| {
-        try testing.expect(try renditionRules("", links, mapping, shared_metadata));
+    const links = [_]struct { []const u8, validate.Rule }{
+        .{ "<links><link href='gone.xhtml' rel='mapping' media-type='application/xhtml+xml'/></links>", .missing_resource },
+        .{ "<links><link href='m.xhtml' rel='mapping' media-type='text/html'/></links>", .multiple_renditions },
+        .{ "<links><link href='m.xhtml' rel='mapping' media-type='application/xhtml+xml'/><link href='m.xhtml' rel='mapping' media-type='application/xhtml+xml'/></links>", .multiple_renditions },
+    };
+    for (links) |case| {
+        testing.expect(try renditionHas("", case[0], mapping, shared_metadata, case[1])) catch |err| {
+            std.debug.print("accepted: {s}\n", .{case[0]});
+            return err;
+        };
     }
-    for ([_][]const u8{
-        "<html",
-        "<html xmlns='http://www.w3.org/1999/xhtml'><head/><body/></html>",
-        mapping_head ++ "<nav/></body></html>",
-        mapping_head ++ "<nav epub:type='resource-map'><ol/></nav></body></html>",
-        mapping_head ++ "<nav epub:type='resource-map'><ul><li><a href='p.opf'/></li></ul></nav></body></html>",
-        mapping_head ++ "<nav epub:type='resource-map'><ul><li><a href='p.opf'>t</a></li><li/></ul></nav></body></html>",
-    }) |map| {
-        testing.expect(try renditionRules("", mapping_link, map, shared_metadata)) catch |err| {
-            std.debug.print("accepted: {s}\n", .{map});
+    const maps = [_]struct { []const u8, validate.Rule }{
+        .{ "<html", .document_malformed },
+        .{ "<html xmlns='http://www.w3.org/1999/xhtml'><head/><body/></html>", .multiple_renditions },
+        .{ mapping_head ++ "<nav/></body></html>", .multiple_renditions },
+        .{ mapping_head ++ "<nav epub:type='resource-map'><ol/></nav></body></html>", .multiple_renditions },
+        .{ mapping_head ++ "<nav epub:type='resource-map'><ul><li><a href='p.opf'/></li></ul></nav></body></html>", .multiple_renditions },
+        .{ mapping_head ++ "<nav epub:type='resource-map'><ul><li><a href='p.opf'>t</a></li><li/></ul></nav></body></html>", .multiple_renditions },
+    };
+    for (maps) |case| {
+        testing.expect(try renditionHas("", mapping_link, case[0], shared_metadata, case[1])) catch |err| {
+            std.debug.print("accepted: {s}\n", .{case[0]});
             return err;
         };
     }
     for ([_][]const u8{ "<other/>", "<metadata xmlns='http://www.idpf.org/2013/metadata'/>" }) |metadata| {
-        try testing.expect(try renditionRules("", mapping_link, mapping, metadata));
+        try testing.expect(try renditionHas("", mapping_link, mapping, metadata, .multiple_renditions));
     }
+    // A metadata.xml without the one modification date.
+    try testing.expect(try renditionHas("", mapping_link, mapping, "<metadata xmlns='http://www.idpf.org/2013/metadata'/>", .modified_date));
 }
 
 fn validateOnly(gpa: std.mem.Allocator, file: []const u8) !void {
@@ -506,4 +573,288 @@ test "collection links are relative to the package document's folder" {
     defer r.deinit();
     for (r.findings) |f| std.debug.print("{f}\n", .{f});
     try testing.expectEqual(0, r.findings.len);
+}
+
+fn countRule(r: validate.Report, rule: validate.Rule) usize {
+    var n: usize = 0;
+    for (r.findings) |f| n += @intFromBool(f.rule == rule);
+    return n;
+}
+
+const epub2_opf =
+    \\<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u">
+    \\<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="u">i</dc:identifier><dc:title>T</dc:title><dc:language>en</dc:language></metadata>
+    \\<manifest><item id="ncx" href="t.ncx" media-type="application/x-dtbncx+xml"/><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest>
+    \\<spine toc="ncx"><itemref idref="c"/></spine></package>
+;
+const epub2_page = "<html xmlns='http://www.w3.org/1999/xhtml'><head><title>C</title></head><body><h1 id='h'>x</h1></body></html>";
+
+fn ncxWith(uid: []const u8, extra: []const u8, point: []const u8) ![]u8 {
+    return std.fmt.allocPrint(testing.allocator,
+        \\<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head><meta name="dtb:uid" content="{s}"/></head>
+        \\<docTitle><text>T</text></docTitle><navMap>{s}</navMap>{s}</ncx>
+    , .{ uid, point, extra });
+}
+
+fn epub2Report(ncx: []const u8) !validate.Report {
+    const file = try zip.testArchive(&.{
+        .{ .name = "mimetype", .data = "application/epub+zip" },
+        .{ .name = "META-INF/container.xml", .data = container },
+        .{ .name = "p.opf", .data = epub2_opf },
+        .{ .name = "t.ncx", .data = ncx },
+        .{ .name = "c.xhtml", .data = epub2_page },
+    });
+    defer testing.allocator.free(file);
+    return validate.validate(testing.allocator, file, .{});
+}
+
+const good_point = "<navPoint id='n1' playOrder='1'><navLabel><text>One</text></navLabel><content src='c.xhtml#h'/></navPoint>";
+
+test "an EPUB 2 package and its NCX" {
+    const good = try ncxWith("i", "", good_point);
+    defer testing.allocator.free(good);
+    var ok = try epub2Report(good);
+    defer ok.deinit();
+    for (ok.findings) |f| std.debug.print("{f}\n", .{f});
+    try testing.expectEqual(0, ok.findings.len);
+
+    const cases = [_]struct { uid: []const u8 = "i", extra: []const u8 = "", point: []const u8 = good_point, rule: validate.Rule = .ncx, what: []const u8 }{
+        .{ .uid = "other", .what = "dtb:uid differs" },
+        .{ .point = good_point ++ good_point, .rule = .duplicate_id, .what = "duplicate id" },
+        .{ .point = "<navPoint id='1n'><navLabel><text>One</text></navLabel><content src='c.xhtml#h'/></navPoint>", .what = "id is not an XML name" },
+        .{ .extra = "<pageList><pageTarget id='pt' type='bogus'><navLabel><text>1</text></navLabel><content src='c.xhtml#h'/></pageTarget></pageList>", .what = "pageTarget type" },
+        .{ .point = "<navPoint id='n1'><navLabel><text>One</text></navLabel><content src='http://example.org/x'/></navPoint>", .what = "remote content" },
+        .{ .point = "<navPoint id='n1'><navLabel><text>One</text></navLabel><content src='gone.xhtml'/></navPoint>", .rule = .missing_resource, .what = "missing target" },
+        .{ .point = "<navPoint id='n1'><navLabel><text>One</text></navLabel><content src='c.xhtml#nowhere'/></navPoint>", .rule = .missing_fragment, .what = "missing fragment" },
+    };
+    for (cases) |case| {
+        const ncx = try ncxWith(case.uid, case.extra, case.point);
+        defer testing.allocator.free(ncx);
+        var r = try epub2Report(ncx);
+        defer r.deinit();
+        testing.expectEqual(1, countRule(r, case.rule)) catch |err| {
+            std.debug.print("{s}\n", .{case.what});
+            for (r.findings) |f| std.debug.print("{f}\n", .{f});
+            return err;
+        };
+    }
+}
+
+test "the formats other than EPUB are checked by what reading them turns up" {
+    const gpa = testing.allocator;
+    // FictionBook: a title is expected.
+    const fb2 = "<?xml version='1.0'?><FictionBook xmlns='http://www.gribuser.ru/xml/fictionbook/2.0'><description><title-info>{s}<lang>en</lang></title-info></description><body><section><p>x</p></section></body></FictionBook>";
+    const titled = try std.fmt.allocPrint(gpa, fb2, .{"<book-title>T</book-title>"});
+    defer gpa.free(titled);
+    var ok = try validate.validate(gpa, titled, .{});
+    defer ok.deinit();
+    try testing.expectEqual(.fb2, ok.format);
+    try testing.expectEqual(0, ok.findings.len);
+    const untitled = try std.fmt.allocPrint(gpa, fb2, .{""});
+    defer gpa.free(untitled);
+    var bad = try validate.validate(gpa, untitled, .{});
+    defer bad.deinit();
+    try testing.expectEqual(.fb2, bad.format);
+    try testing.expectEqual(1, bad.findings.len);
+    try testing.expectEqual(.required_metadata, bad.findings[0].rule);
+
+    // A comic need not say anything about itself.
+    const comic = try zip.testArchive(&.{ .{ .name = "p1.png", .data = "x" }, .{ .name = "p2.png", .data = "x" } });
+    defer gpa.free(comic);
+    var c = try validate.validate(gpa, comic, .{});
+    defer c.deinit();
+    try testing.expectEqual(.cbz, c.format);
+    try testing.expectEqual(0, c.findings.len);
+
+    // DAISY 2.02: a table of contents entry that leads nowhere.
+    const daisy = try zip.testArchive(&.{
+        .{ .name = "b/ncc.html", .data = "<html xmlns='http://www.w3.org/1999/xhtml'><head><title>Talking</title></head><body>" ++
+            "<h1><a href='1.smil#a'>One</a></h1><h1><a href='gone.smil#d'>Lost</a></h1></body></html>" },
+        .{ .name = "b/1.smil", .data = "<smil><body><seq><par><text src='text.html#a'/></par></seq></body></smil>" },
+        .{ .name = "b/text.html", .data = "<html/>" },
+    });
+    defer gpa.free(daisy);
+    var d = try validate.validate(gpa, daisy, .{});
+    defer d.deinit();
+    try testing.expectEqual(.daisy_2_02, d.format);
+    try testing.expectEqual(1, countRule(d, .missing_resource));
+    try testing.expectEqual(1, d.findings.len);
+    try testing.expectEqualStrings("Lost", d.findings[0].detail);
+
+    // Anything that cannot be opened is not silent.
+    var junk = try validate.validate(gpa, "BOOKMOBI is not here", .{});
+    defer junk.deinit();
+    try testing.expect(junk.has(.unreadable));
+    try testing.expectEqual(1, junk.count(.@"error"));
+}
+
+fn overlayReport(audio_item: []const u8, audio_file: []const zip.TestZip.Spec, clip: []const u8) !validate.Report {
+    const head = comptime good_opf[0..std.mem.indexOf(u8, good_opf, "</metadata>").?] ++
+        "<meta property='media:duration'>0:00:01</meta><meta property='media:duration' refines='#o'>0:00:01</meta></metadata>";
+    const items = "<manifest><item id='n' href='nav.xhtml' media-type='application/xhtml+xml' properties='nav' media-overlay='o'/>" ++
+        "<item id='o' href='o.smil' media-type='application/smil+xml'/>";
+    const text = try std.fmt.allocPrint(testing.allocator, "{s}{s}{s}</manifest><spine><itemref idref='n'/></spine></package>", .{ head, items, audio_item });
+    defer testing.allocator.free(text);
+    const smil = try std.fmt.allocPrint(testing.allocator, "<smil xmlns='http://www.w3.org/ns/SMIL' xmlns:epub='http://www.idpf.org/2007/ops' version='3.0'><body><seq epub:textref='nav.xhtml'><par><text src='nav.xhtml#h'/>{s}</par></seq></body></smil>", .{clip});
+    defer testing.allocator.free(smil);
+    var specs: std.ArrayList(zip.TestZip.Spec) = .empty;
+    defer specs.deinit(testing.allocator);
+    try specs.append(testing.allocator, .{ .name = "o.smil", .data = smil });
+    try specs.appendSlice(testing.allocator, audio_file);
+    return report(text, good_nav, specs.items);
+}
+
+test "media overlay audio: listed, present and a core type" {
+    const mp3 = "<item id='a' href='a.mp3' media-type='audio/mpeg'/>";
+    const clip = "<audio src='a.mp3' clipBegin='0s' clipEnd='1s'/>";
+    var ok = try overlayReport(mp3, &.{.{ .name = "a.mp3", .data = "ID3" }}, clip);
+    defer ok.deinit();
+    for (ok.findings) |f| std.debug.print("{f}\n", .{f});
+    try testing.expectEqual(0, ok.findings.len);
+
+    // VAL-5: in the container but not in the manifest.
+    var unlisted = try overlayReport("", &.{.{ .name = "a.mp3", .data = "ID3" }}, clip);
+    defer unlisted.deinit();
+    try testing.expectEqual(1, countRule(unlisted, .undeclared_resource));
+    // Not in the container at all: the manifest item and the clip both say so.
+    var gone = try overlayReport(mp3, &.{}, clip);
+    defer gone.deinit();
+    try testing.expectEqual(2, countRule(gone, .missing_resource));
+    // A clip that ends before it begins.
+    var backwards = try overlayReport(mp3, &.{.{ .name = "a.mp3", .data = "ID3" }}, "<audio src='a.mp3' clipBegin='2s' clipEnd='1s'/>");
+    defer backwards.deinit();
+    try testing.expectEqual(1, countRule(backwards, .media_overlay));
+    // Audio of a type that is not a core media type.
+    var foreign = try overlayReport("<item id='a' href='a.mp3' media-type='audio/x-foo'/>", &.{.{ .name = "a.mp3", .data = "ID3" }}, clip);
+    defer foreign.deinit();
+    try testing.expectEqual(1, countRule(foreign, .media_overlay));
+}
+
+test "refines may name any element of the package document" {
+    const opf =
+        \\<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="u" id="pk">
+        \\<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="u">i</dc:identifier><dc:title>T</dc:title><dc:language>en</dc:language>
+        \\<meta property="dcterms:modified">2026-01-01T00:00:00Z</meta>{s}</metadata>
+        \\<manifest id="mf"><item id="n" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/></manifest>
+        \\<spine id="sp"><itemref idref="n"/></spine><collection id="co" role="x"><link href="nav.xhtml"/></collection></package>
+    ;
+    for ([_][]const u8{ "pk", "mf", "sp", "co" }) |id| {
+        const meta = try std.fmt.allocPrint(testing.allocator, "<meta property='dcterms:source' refines='#{s}'>x</meta>", .{id});
+        defer testing.allocator.free(meta);
+        const text = try std.fmt.allocPrint(testing.allocator, opf, .{meta});
+        defer testing.allocator.free(text);
+        var r = try report(text, good_nav, &.{});
+        defer r.deinit();
+        testing.expectEqual(0, countRule(r, .missing_fragment)) catch |err| {
+            std.debug.print("refines #{s}\n", .{id});
+            return err;
+        };
+    }
+    const text = try std.fmt.allocPrint(testing.allocator, opf, .{"<meta property='dcterms:source' refines='#nowhere'>x</meta>"});
+    defer testing.allocator.free(text);
+    var r = try report(text, good_nav, &.{});
+    defer r.deinit();
+    try testing.expectEqual(1, countRule(r, .missing_fragment));
+}
+
+test "a question mark in a fragment is not a query" {
+    const nav = "<html xmlns='http://www.w3.org/1999/xhtml' xmlns:epub='http://www.idpf.org/2007/ops'><head><title>T</title></head><body><nav epub:type='toc'><ol><li><a href='{s}'>One</a></li></ol></nav><h1 id='a?b'>One</h1><h2 id='h'>x</h2></body></html>";
+    for ([_]struct { []const u8, usize }{ .{ "nav.xhtml#a?b", 0 }, .{ "nav.xhtml?x#h", 1 } }) |case| {
+        const text = try std.fmt.allocPrint(testing.allocator, nav, .{case[0]});
+        defer testing.allocator.free(text);
+        var r = try report(good_opf, text, &.{});
+        defer r.deinit();
+        testing.expectEqual(case[1], countRule(r, .bad_url)) catch |err| {
+            std.debug.print("{s}\n", .{case[0]});
+            for (r.findings) |f| std.debug.print("{f}\n", .{f});
+            return err;
+        };
+    }
+}
+
+test "page lists and landmarks are held to the rules of the contents" {
+    const base = "<html xmlns='http://www.w3.org/1999/xhtml' xmlns:epub='http://www.idpf.org/2007/ops'><head><title>T</title></head><body><nav epub:type='toc'><ol><li><a href='nav.xhtml#h'>One</a></li></ol></nav>{s}<h1 id='h'>One</h1></body></html>";
+    const cases = [_]struct { []const u8, usize }{
+        .{ "", 0 },
+        .{ "<nav epub:type='page-list'><ol><li><a href='nav.xhtml#h'>1</a></li></ol></nav>", 0 },
+        .{ "<nav epub:type='landmarks'><ol><li><a epub:type='bodymatter' href='nav.xhtml#h'>Start</a></li></ol></nav>", 0 },
+        .{ "<nav epub:type='page-list'><ol><li><a href='nav.xhtml#h'></a></li></ol></nav>", 1 },
+        .{ "<nav epub:type='landmarks'><ol><li><a epub:type='bodymatter' href='nav.xhtml#h'></a></li></ol></nav>", 1 },
+        .{ "<nav epub:type='landmarks'><ol><li><a href='nav.xhtml#h'>Start</a></li></ol></nav>", 1 },
+    };
+    for (cases) |case| {
+        const text = try std.fmt.allocPrint(testing.allocator, base, .{case[0]});
+        defer testing.allocator.free(text);
+        var r = try report(good_opf, text, &.{});
+        defer r.deinit();
+        testing.expectEqual(case[1], countRule(r, .navigation_document)) catch |err| {
+            std.debug.print("{s}\n", .{case[0]});
+            for (r.findings) |f| std.debug.print("{f}\n", .{f});
+            return err;
+        };
+    }
+}
+
+test "an external entity is found however its words are spaced" {
+    const head = "<!DOCTYPE html [{s}]><html xmlns='http://www.w3.org/1999/xhtml' xmlns:epub='http://www.idpf.org/2007/ops'><head><title>T</title></head><body><nav epub:type='toc'><ol><li><a href='nav.xhtml#h'>One</a></li></ol></nav><h1 id='h'>One</h1></body></html>";
+    for ([_]struct { []const u8, usize }{
+        .{ "<!ENTITY e 'plain'>", 0 },
+        .{ "<!ENTITY e \"has SYSTEM inside\">", 0 },
+        .{ "<!ENTITY e SYSTEM 'x'>", 1 },
+        .{ "<!ENTITY e\nSYSTEM 'x'>", 1 },
+        .{ "<!ENTITY\te\r\n PUBLIC 'p' 'x'>", 1 },
+        .{ "<!ENTITY % e\nSYSTEM\"x\">", 1 },
+    }) |case| {
+        const text = try std.fmt.allocPrint(testing.allocator, head, .{case[0]});
+        defer testing.allocator.free(text);
+        var r = try report(good_opf, text, &.{});
+        defer r.deinit();
+        testing.expectEqual(case[1], countRule(r, .doctype)) catch |err| {
+            std.debug.print("{s}\n", .{case[0]});
+            return err;
+        };
+    }
+}
+
+test "region links of a large data navigation document are looked up, not searched for" {
+    // 20,000 links into a fixed-layout page; searching the references for each
+    // link took minutes (the audit's 190,000 links took 49 s).
+    const opf =
+        \\<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="u">
+        \\<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="u">i</dc:identifier><dc:title>T</dc:title><dc:language>en</dc:language>
+        \\<meta property="dcterms:modified">2026-01-01T00:00:00Z</meta></metadata>
+        \\<manifest><item id="n" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+        \\<item id="p" href="page.xhtml" media-type="application/xhtml+xml"/>
+        \\<item id="d" href="data.xhtml" media-type="application/xhtml+xml" properties="data-nav"/></manifest>
+        \\<spine><itemref idref="n"/><itemref idref="p" properties="rendition:layout-pre-paginated"/></spine></package>
+    ;
+    const page_ = "<html xmlns='http://www.w3.org/1999/xhtml'><head><title>P</title><meta name='viewport' content='width=10,height=10'/></head><body><p id='r'>x</p></body></html>";
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(testing.allocator);
+    try data.appendSlice(testing.allocator, "<html xmlns='http://www.w3.org/1999/xhtml' xmlns:epub='http://www.idpf.org/2007/ops'><head><title>D</title></head><body><nav epub:type='region-based'><ol>");
+    for (0..20_000) |i| try data.print(testing.allocator, "<li><a href='page.xhtml#xywh=percent:{d},5,15,15'></a></li>", .{i % 90});
+    try data.appendSlice(testing.allocator, "</ol></nav></body></html>");
+    var r = try report(opf, good_nav, &.{ .{ .name = "page.xhtml", .data = page_ }, .{ .name = "data.xhtml", .data = data.items } });
+    defer r.deinit();
+    for (r.findings[0..@min(r.findings.len, 5)]) |f| std.debug.print("{f}\n", .{f});
+    try testing.expectEqual(0, r.findings.len);
+}
+
+fn foreignInPage(body: []const u8) !usize {
+    const opf = try extensionOpf(testing.allocator, "", "<item id='x' href='x.xhtml' media-type='application/xhtml+xml'/>", "");
+    defer testing.allocator.free(opf);
+    const doc = try std.fmt.allocPrint(testing.allocator, "{s}<body>{s}</body></html>", .{ xhtml_open, body });
+    defer testing.allocator.free(doc);
+    var r = try report(opf, good_nav, &.{.{ .name = "x.xhtml", .data = doc }});
+    defer r.deinit();
+    return countRule(r, .foreign_resource);
+}
+
+test "audio in data URLs: codecs in any spelling" {
+    try testing.expectEqual(0, try foreignInPage("<audio src='data:audio/ogg;codecs=opus;base64,AAAA'/>"));
+    try testing.expectEqual(0, try foreignInPage("<audio src='data:audio/ogg;codecs=opus,AAAA'/>"));
+    try testing.expectEqual(0, try foreignInPage("<audio src=\"data:audio/ogg;codecs=&quot;opus&quot;,AAAA\"/>"));
+    try testing.expectEqual(0, try foreignInPage("<audio src='data:audio/mpeg;base64,AAAA'/>"));
+    try testing.expectEqual(1, try foreignInPage("<audio src='data:audio/ogg;codecs=vorbis,AAAA'/>"));
+    try testing.expectEqual(1, try foreignInPage("<audio src='data:audio/ogg;base64,AAAA'/>"));
 }

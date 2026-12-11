@@ -25,6 +25,8 @@ const validate = @import("../validate.zig");
 const Collector = validate.Collector;
 
 const OOM = mem.Allocator.Error;
+/// The first link of each href in a document.
+const Links = std.StringHashMapUnmanaged(content.Reference);
 /// Most references and ids kept at once.
 const max_kept = 500_000;
 const ops_ns = "http://www.idpf.org/2007/ops";
@@ -84,6 +86,10 @@ const Checker = struct {
     linked: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// References and ids held from all documents.
     kept: usize = 0,
+    /// Whether each item is pre-paginated in the spine; see `fixedLayout`.
+    fixed: ?[]const bool = null,
+    /// Every id in the package document; see `packageHasId`.
+    opf_ids: ?std.StringHashMapUnmanaged(void) = null,
     /// Parsed content documents by item index.
     parsed: std.AutoHashMapUnmanaged(u32, Document) = .empty,
 
@@ -304,8 +310,40 @@ const Checker = struct {
 
         for (pkg.metas) |m| {
             if (m.property.len != 0 and m.value.len == 0) try k.add(.property_value, path, "meta property without a value");
-            if (m.refines.len > 1 and m.refines[0] == '#' and !ids.contains(m.refines[1..])) try k.add(.missing_fragment, path, m.refines);
+            if (m.refines.len > 1 and m.refines[0] == '#' and !ids.contains(m.refines[1..]) and !try k.packageHasId(m.refines[1..]))
+                try k.add(.missing_fragment, path, m.refines);
         }
+    }
+
+    /// Whether any element of the package document has this id (§5.5.3: a
+    /// `refines` may point at any element of it, such as `package`, `manifest`,
+    /// `spine` or a `collection`). The ids are read once, when first needed;
+    /// if the document cannot be read again the id is taken as present.
+    fn packageHasId(k: *Checker, id: []const u8) OOM!bool {
+        if (k.opf_ids == null) {
+            var found: std.StringHashMapUnmanaged(void) = .empty;
+            const entry = k.epub.archive.find(k.pkg.path) orelse return true;
+            var diag: Diagnostic = .{};
+            const bytes = k.epub.archive.read(k.gpa, entry, &diag) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return true,
+            };
+            defer k.gpa.free(bytes);
+            var doc = xmldoc.parse(k.gpa, bytes, k.pkg.path, k.limits, &diag) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return true,
+            };
+            defer doc.deinit();
+            try k.collectIds(&found, doc.root);
+            k.opf_ids = found;
+        }
+        return k.opf_ids.?.contains(id);
+    }
+
+    fn collectIds(k: *Checker, found: *std.StringHashMapUnmanaged(void), el: *const xmldoc.Element) OOM!void {
+        if (el.attr("id")) |value| try found.put(k.a, try k.a.dupe(u8, value), {});
+        var it = el.elements();
+        while (it.next()) |child| try k.collectIds(found, child);
     }
 
     fn unique(k: *Checker, ids: *std.StringHashMapUnmanaged(void), id: []const u8, path: []const u8) OOM!void {
@@ -665,9 +703,7 @@ const Checker = struct {
             var subset = text[open..];
             while (mem.indexOf(u8, subset, "<!ENTITY")) |at| {
                 const end = mem.indexOfScalarPos(u8, subset, at, '>') orelse subset.len;
-                const declaration = subset[at..end];
-                if (mem.indexOf(u8, declaration, " SYSTEM ") != null or mem.indexOf(u8, declaration, " PUBLIC ") != null)
-                    try k.add(.doctype, path, "external entity declaration");
+                if (externalEntity(subset[at + "<!ENTITY".len .. end])) try k.add(.doctype, path, "external entity declaration");
                 subset = subset[end..];
             }
         }
@@ -928,8 +964,9 @@ const Checker = struct {
     fn playable(k: *Checker, scratch: *std.heap.ArenaAllocator, from: []const u8, url: []const u8, use: Use) OOM!bool {
         _ = scratch.reset(.retain_capacity);
         if (std.ascii.startsWithIgnoreCase(url, "data:")) {
-            const type_ = url[5 .. mem.indexOfAnyPos(u8, url, 5, ";,") orelse url.len];
-            return type_.len == 0 or isCore(type_) or (use.video and !mem.startsWith(u8, type_, "audio/"));
+            // The media type with its parameters, as far as the comma.
+            const type_ = url[5 .. mem.indexOfScalarPos(u8, url, 5, ',') orelse url.len];
+            return type_.len == 0 or type_[0] == ';' or isCore(type_) or (use.video and !mem.startsWith(u8, type_, "audio/"));
         }
         const base = from[0 .. mem.lastIndexOfScalar(u8, from, '/') orelse 0];
         var item: *const package.Item = switch (try package.resolveHref(scratch.allocator(), base, url)) {
@@ -1023,7 +1060,8 @@ const Checker = struct {
             .invalid => try k.add(.bad_url, from, ref.href),
             .archive => |target| {
                 if (ref.href.len == 0) return;
-                if (mem.indexOfScalar(u8, ref.href, '?') != null) try k.add(.bad_url, from, "query in a relative URL");
+                // A `?` after the `#` belongs to the fragment (RFC 3986 §3.5).
+                if (mem.indexOfScalar(u8, withoutFragment(ref.href), '?') != null) try k.add(.bad_url, from, "query in a relative URL");
                 if (try k.epub.archive.findNormalized(k.gpa, target) == null) return k.add(.missing_resource, from, ref.href);
                 const i = k.items.get(try k.norm(target)) orelse {
                     if (!mem.eql(u8, target, k.pkg.path)) try k.add(.undeclared_resource, from, ref.href);
@@ -1089,6 +1127,9 @@ const Checker = struct {
             const rule: validate.Rule = if (n.source == .ncx) .ncx else .navigation_document;
             if (n.toc.len == 0) try k.add(rule, k.pkg.path, "no table of contents");
             try k.labels(rule, n.toc);
+            try k.labels(rule, n.page_list);
+            try k.labels(rule, n.landmarks);
+            if (rule == .navigation_document) try k.landmarkTypes(n.landmarks);
         }
         try k.ncxDocument();
     }
@@ -1115,11 +1156,20 @@ const Checker = struct {
                 else => continue,
             };
             defer parsed.deinit();
-            try k.dataNavs(parsed.document.root, item.location.archive, parsed.references);
+            // One pass over the references; each link is then looked up.
+            var links: std.StringHashMapUnmanaged(content.Reference) = .empty;
+            defer links.deinit(k.gpa);
+            for (parsed.references) |ref| {
+                if (ref.kind != .link or ref.location != .archive) continue;
+                // The first of equal links is the one that counts.
+                const slot = try links.getOrPut(k.gpa, ref.href);
+                if (!slot.found_existing) slot.value_ptr.* = ref;
+            }
+            try k.dataNavs(parsed.document.root, item.location.archive, &links);
         }
     }
 
-    fn dataNavs(k: *Checker, el: *const xmldoc.Element, path: []const u8, references: []const content.Reference) OOM!void {
+    fn dataNavs(k: *Checker, el: *const xmldoc.Element, path: []const u8, links: *const Links) OOM!void {
         if (el.name.is(content.xhtml_ns, "nav")) {
             const types = el.attrNs(ops_ns, "type") orelse return k.add(.navigation_document, path, "a data nav has no epub:type");
             var tokens = mem.tokenizeAny(u8, types, " \t\r\n");
@@ -1129,13 +1179,13 @@ const Checker = struct {
                 const list = children.next();
                 if (list == null or !list.?.name.is(content.xhtml_ns, "ol") or children.next() != null)
                     return k.add(.navigation_document, path, "a region-based nav holds one ol");
-                return k.regions(list.?, path, references);
+                return k.regions(list.?, path, links);
             }
             // Components of other types are for whoever defines them.
             return;
         }
         var it = el.elements();
-        while (it.next()) |child| try k.dataNavs(child, path, references);
+        while (it.next()) |child| try k.dataNavs(child, path, links);
     }
 
     fn regionNavs(k: *Checker, el: *const xmldoc.Element, path: []const u8) OOM!void {
@@ -1154,7 +1204,7 @@ const Checker = struct {
         while (it.next()) |child| try k.regionNavs(child, path);
     }
 
-    fn regions(k: *Checker, list: *const xmldoc.Element, path: []const u8, references: []const content.Reference) OOM!void {
+    fn regions(k: *Checker, list: *const xmldoc.Element, path: []const u8, links: *const Links) OOM!void {
         const broken = "an item of a region-based nav is an a, or a span of two, and then perhaps an ol";
         var items = list.elements();
         while (items.next()) |li| {
@@ -1168,13 +1218,13 @@ const Checker = struct {
                 continue;
             };
             if (first.name.is(content.xhtml_ns, "a")) {
-                try k.region(first, path, references);
+                try k.region(first, path, links);
             } else if (first.name.is(content.xhtml_ns, "span")) {
                 var halves = first.elements();
                 var n: usize = 0;
                 while (halves.next()) |a| {
                     if (!a.name.is(content.xhtml_ns, "a")) break try k.add(.navigation_document, path, broken);
-                    try k.region(a, path, references);
+                    try k.region(a, path, links);
                     n += 1;
                 }
                 if (n != 2) try k.add(.navigation_document, path, broken);
@@ -1182,39 +1232,55 @@ const Checker = struct {
             const inner = children.next() orelse continue;
             if (!inner.name.is(content.xhtml_ns, "ol") or children.next() != null) {
                 try k.add(.navigation_document, path, broken);
-            } else try k.regions(inner, path, references);
+            } else try k.regions(inner, path, links);
         }
     }
 
     /// The link of one region: into a fixed-layout document, with a fragment
     /// of the forms of §3.5 if it is one of theirs.
-    fn region(k: *Checker, a: *const xmldoc.Element, path: []const u8, references: []const content.Reference) OOM!void {
+    fn region(k: *Checker, a: *const xmldoc.Element, path: []const u8, links: *const Links) OOM!void {
         const href = mem.trim(u8, a.attr("href") orelse return k.add(.navigation_document, path, "a region has no href"), " \t\r\n");
-        const target, const fragment_ = for (references) |ref| {
-            if (ref.kind == .link and ref.location == .archive and mem.eql(u8, ref.href, href)) break .{ ref.location.archive, ref.fragment };
-        } else return;
+        const ref = links.get(href) orelse return;
+        const target, const fragment_ = .{ ref.location.archive, ref.fragment };
         if (!regionSyntax(fragment_)) try k.add(.navigation_document, path, href);
         // A missing or unlisted file is reported as any link to one is.
         const i = k.items.get(try k.norm(target)) orelse return;
-        if (!k.fixedLayout(i)) try k.print(.navigation_document, path, "{s} is not in a fixed-layout document", .{shortened(href)});
+        if (!try k.fixedLayout(i)) try k.print(.navigation_document, path, "{s} is not in a fixed-layout document", .{shortened(href)});
     }
 
-    /// Whether the item is in the spine and pre-paginated there.
-    fn fixedLayout(k: *Checker, item: u32) bool {
-        const rendition = "http://www.idpf.org/vocab/rendition/#";
-        var all = k.pkg.statements(rendition, "layout");
-        const global = if (all.next()) |value| mem.eql(u8, value, "pre-paginated") else false;
-        for (k.pkg.spine) |ref| {
-            if (ref.item != item) continue;
-            var tokens = mem.tokenizeAny(u8, ref.properties, " \t\r\n");
-            while (tokens.next()) |token| {
-                const name = k.pkg.referenceIn(token, rendition) orelse token;
-                if (mem.eql(u8, name, "layout-pre-paginated")) return true;
-                if (mem.eql(u8, name, "layout-reflowable")) return false;
+    /// Whether the item is in the spine and pre-paginated there. The answer
+    /// for every item is worked out once.
+    fn fixedLayout(k: *Checker, item: u32) OOM!bool {
+        if (k.fixed == null) {
+            const rendition = "http://www.idpf.org/vocab/rendition/#";
+            var all = k.pkg.statements(rendition, "layout");
+            const global = if (all.next()) |value| mem.eql(u8, value, "pre-paginated") else false;
+            const table = try k.a.alloc(bool, k.pkg.items.len);
+            @memset(table, false);
+            // The first spine entry of an item decides.
+            const seen = try k.a.alloc(bool, k.pkg.items.len);
+            @memset(seen, false);
+            for (k.pkg.spine) |ref| {
+                const index = ref.item orelse continue;
+                if (index >= seen.len or seen[index]) continue;
+                seen[index] = true;
+                table[index] = global;
+                var tokens = mem.tokenizeAny(u8, ref.properties, " \t\r\n");
+                while (tokens.next()) |token| {
+                    const name = k.pkg.referenceIn(token, rendition) orelse token;
+                    if (mem.eql(u8, name, "layout-pre-paginated")) {
+                        table[index] = true;
+                        break;
+                    }
+                    if (mem.eql(u8, name, "layout-reflowable")) {
+                        table[index] = false;
+                        break;
+                    }
+                }
             }
-            return global;
+            k.fixed = table;
         }
-        return false;
+        return item < k.fixed.?.len and k.fixed.?[item];
     }
 
     /// The NCX, also when a navigation document takes its place for reading.
@@ -1264,6 +1330,14 @@ const Checker = struct {
         }
         var it = el.elements();
         while (it.next()) |child| try k.ncxElement(ids, child, path, uid);
+    }
+
+    /// §7.4: every link of the landmarks nav has an `epub:type`.
+    fn landmarkTypes(k: *Checker, nodes: []const nav.Node) OOM!void {
+        for (nodes) |n| {
+            if (n.kind.len == 0) try k.add(.navigation_document, k.pkg.path, "landmarks entry without epub:type");
+            try k.landmarkTypes(n.children);
+        }
     }
 
     fn labels(k: *Checker, rule: validate.Rule, nodes: []const nav.Node) OOM!void {
@@ -1338,7 +1412,7 @@ const Checker = struct {
                             // §9.2.2: overlay audio is a core media type.
                             const type_ = k.pkg.items[i].media_type;
                             if (!mem.startsWith(u8, type_, "audio/") or !isCore(type_)) try k.add(.media_overlay, path, "audio is not a core media type");
-                        },
+                        } else try k.add(.undeclared_resource, path, clip.src),
                         .remote => {
                             remote_audio = true;
                             if (!k.remote_items.contains(withoutFragment(clip.src))) try k.add(.undeclared_resource, path, clip.src);
@@ -1416,16 +1490,31 @@ fn collectionRole(role: []const u8) bool {
     return hash > colon and hash + 1 < role.len;
 }
 
+/// `[%] name SYSTEM|PUBLIC ...` after `<!ENTITY`; any white space, including
+/// line breaks, may separate the words (XML 1.0 §4.2).
+fn externalEntity(declaration: []const u8) bool {
+    const white = " \t\r\n";
+    var rest = mem.trimStart(u8, declaration, white);
+    if (mem.startsWith(u8, rest, "%")) rest = mem.trimStart(u8, rest[1..], white);
+    rest = rest[mem.indexOfAny(u8, rest, white) orelse return false ..];
+    rest = mem.trimStart(u8, rest, white);
+    for ([_][]const u8{ "SYSTEM", "PUBLIC" }) |word| {
+        if (!mem.startsWith(u8, rest, word)) continue;
+        const after = rest[word.len..];
+        if (after.len != 0 and mem.indexOfScalar(u8, white ++ "\"'", after[0]) != null) return true;
+    }
+    return false;
+}
+
 fn isCore(media_type: []const u8) bool {
     const semicolon = mem.indexOfScalar(u8, media_type, ';');
     const essence = mem.trim(u8, media_type[0 .. semicolon orelse media_type.len], " ");
-    const parameters = if (semicolon) |s| mem.trim(u8, media_type[s + 1 ..], " ") else "";
+    const parameters = if (semicolon) |s| media_type[s + 1 ..] else "";
     // For audio the codec is part of the type.
-    if (std.ascii.eqlIgnoreCase(essence, "audio/ogg")) return std.ascii.eqlIgnoreCase(parameters, "codecs=opus");
+    if (std.ascii.eqlIgnoreCase(essence, "audio/ogg")) return codecsAre(parameters, &.{"opus"});
     if (std.ascii.eqlIgnoreCase(essence, "audio/mp4")) {
-        if (parameters.len == 0) return true;
-        for ([_][]const u8{ "mp4a", "aac", "opus" }) |codec| if (std.ascii.findIgnoreCase(parameters, codec) != null) return true;
-        return false;
+        if (mem.trim(u8, parameters, " ").len == 0) return true;
+        return codecsAre(parameters, &.{ "mp4a", "aac", "opus" });
     }
     for ([_][]const u8{
         "image/gif",              "image/jpeg",             "image/png",       "image/svg+xml",
@@ -1434,6 +1523,29 @@ fn isCore(media_type: []const u8) bool {
         "application/smil+xml",   "image/avif",             "image/jxl",       "text/ecmascript",
     }) |core| if (std.ascii.eqlIgnoreCase(essence, core)) return true;
     return isCoreFont(essence);
+}
+
+/// Whether the `codecs` parameter among `parameters` (`;`-separated, the value
+/// possibly quoted) names only codecs that start with one of `allowed`. A
+/// `base64` marker of a data URL is ignored.
+fn codecsAre(parameters: []const u8, allowed: []const []const u8) bool {
+    var parts = mem.splitScalar(u8, parameters, ';');
+    while (parts.next()) |part| {
+        const text = mem.trim(u8, part, " \t");
+        const equals = mem.indexOfScalar(u8, text, '=') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(mem.trim(u8, text[0..equals], " \t"), "codecs")) continue;
+        const value = mem.trim(u8, mem.trim(u8, text[equals + 1 ..], " \t"), "\"'");
+        var codecs = mem.tokenizeAny(u8, value, ", ");
+        var any = false;
+        while (codecs.next()) |codec| {
+            any = true;
+            for (allowed) |a| {
+                if (std.ascii.startsWithIgnoreCase(codec, a)) break;
+            } else return false;
+        }
+        return any;
+    }
+    return false;
 }
 
 fn isCoreFont(media_type: []const u8) bool {
@@ -1490,4 +1602,33 @@ fn shortened(url: []const u8) []const u8 {
 
 fn withoutFragment(url: []const u8) []const u8 {
     return url[0 .. mem.indexOfScalar(u8, url, '#') orelse url.len];
+}
+
+test "core audio types: codecs in any spelling" {
+    const testing = std.testing;
+    for ([_][]const u8{ "audio/ogg;codecs=opus", "audio/ogg; codecs=opus", "audio/ogg;codecs=\"opus\"", "audio/OGG;Codecs=Opus", "audio/mp4", "audio/mp4;codecs=mp4a.40.2", "audio/mp4; codecs=\"opus\"", "audio/mpeg", "image/png;base64" }) |good| {
+        testing.expect(isCore(good)) catch |err| {
+            std.debug.print("rejected: {s}\n", .{good});
+            return err;
+        };
+    }
+    for ([_][]const u8{ "audio/ogg", "audio/ogg;codecs=vorbis", "audio/ogg;codecs=\"opus,vorbis\"", "audio/ogg;base64", "audio/mp4;codecs=ac-3", "audio/x-foo" }) |bad| {
+        testing.expect(!isCore(bad)) catch |err| {
+            std.debug.print("accepted: {s}\n", .{bad});
+            return err;
+        };
+    }
+}
+
+test "external entity declarations" {
+    const testing = std.testing;
+    try testing.expect(externalEntity(" e SYSTEM 'x'"));
+    try testing.expect(externalEntity("\ne\n\tSYSTEM\n'x'"));
+    try testing.expect(externalEntity(" % e PUBLIC \"p\" \"x\""));
+    try testing.expect(externalEntity(" e SYSTEM\"x\""));
+    try testing.expect(!externalEntity(" e 'SYSTEM x'"));
+    try testing.expect(!externalEntity(" e \"x\""));
+    try testing.expect(!externalEntity(" e SYSTEMS 'x'"));
+    try testing.expect(!externalEntity(""));
+    try testing.expect(!externalEntity(" e"));
 }

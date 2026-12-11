@@ -50,6 +50,11 @@ pub const Limits = struct {
     /// Most metadata entries, manifest items, spine entries or guide
     /// references in one package document.
     max_package_entries: u32 = 100_000,
+    /// Most segments (clips, or texts without audio) one audio timeline holds,
+    /// and most navigation ids it records. Each costs some 150 bytes of memory
+    /// kept for as long as the timeline lives, besides the SMIL being parsed
+    /// (see docs/security.md). Real books have fewer than 30,000.
+    max_timeline_segments: u32 = 262_144,
     /// Most references out of one content document, or entries in one table
     /// of contents.
     max_references: u32 = 200_000,

@@ -46,8 +46,11 @@ fn say(out: ?[*]u8, size: usize, comptime format: []const u8, args: anytype) voi
     const buffer = (out orelse return)[0..size];
     if (size == 0) return;
     var w: std.Io.Writer = .fixed(buffer[0 .. size - 1]);
-    // A message cut short is still a message.
-    w.print(format, args) catch {};
+    // A message cut short is still a message, but not one that ends halfway
+    // through a character.
+    w.print(format, args) catch {
+        w.end = ebook.Diagnostic.utf8Prefix(buffer[0..w.end]);
+    };
     buffer[w.end] = 0;
 }
 
@@ -69,6 +72,11 @@ export fn ebz_open(data: ?[*]const u8, size: usize, out: ?*?*Handle, message: ?[
 }
 
 fn open(bytes: []const u8, diag: *ebook.Diagnostic) ebook.Error!*Handle {
+    // Before the copy below, which would otherwise be made of anything.
+    if (bytes.len > limits.max_archive_bytes) {
+        ebook.Diagnostic.report(diag, .limit_archive_bytes, "", null);
+        return error.LimitExceeded;
+    }
     const h = try gpa.create(Handle);
     errdefer gpa.destroy(h);
     h.arena = .init(gpa);
@@ -100,21 +108,40 @@ fn open(bytes: []const u8, diag: *ebook.Diagnostic) ebook.Error!*Handle {
     h.media_types = types;
 
     var toc: std.ArrayList(Entry) = .empty;
-    try flatten(a, &toc, p.toc, 0);
+    var strings: Strings = .{ .a = a };
+    try flatten(&strings, &toc, p.toc, 0);
     h.toc = toc.items;
     return h;
 }
 
+/// NUL terminated copies of strings, one for each distinct text: MOBI and KF8
+/// entries share their labels in `Publication`, and must not each cost a copy
+/// here.
+const Strings = struct {
+    a: mem.Allocator,
+    known: std.StringHashMapUnmanaged([:0]const u8) = .empty,
+
+    fn get(s: *Strings, text: []const u8) mem.Allocator.Error![*:0]const u8 {
+        const slot = try s.known.getOrPut(s.a, text);
+        if (!slot.found_existing) {
+            const copy = try s.a.dupeSentinel(u8, text, 0);
+            slot.key_ptr.* = copy;
+            slot.value_ptr.* = copy;
+        }
+        return slot.value_ptr.*.ptr;
+    }
+};
+
 /// The depth is bounded by the XML depth limit.
-fn flatten(a: mem.Allocator, out: *std.ArrayList(Entry), nodes: []const ebook.publication.Node, depth: u32) mem.Allocator.Error!void {
+fn flatten(strings: *Strings, out: *std.ArrayList(Entry), nodes: []const ebook.publication.Node, depth: u32) mem.Allocator.Error!void {
     for (nodes) |n| {
-        try out.append(a, .{
+        try out.append(strings.a, .{
             .depth = depth,
-            .label = try a.dupeSentinel(u8, n.label, 0),
+            .label = try strings.get(n.label),
             .resource = if (n.target) |t| t.resource else -1,
-            .fragment = try a.dupeSentinel(u8, if (n.target) |t| t.fragment else "", 0),
+            .fragment = try strings.get(if (n.target) |t| t.fragment else ""),
         });
-        try flatten(a, out, n.children, depth + 1);
+        try flatten(strings, out, n.children, depth + 1);
     }
 }
 
@@ -125,37 +152,45 @@ export fn ebz_close(handle: ?*Handle) void {
     gpa.destroy(h);
 }
 
-export fn ebz_format(h: *const Handle) [*:0]const u8 {
-    return h.format;
+// A NULL handle is treated as a book with nothing in it: strings are "", counts
+// are 0, lookups find nothing and the functions with a status give
+// EBZ_BAD_ARGUMENT. Any other pointer must come from ebz_open and not have been
+// closed; that cannot be checked.
+
+export fn ebz_format(handle: ?*const Handle) [*:0]const u8 {
+    return (handle orelse return "").format;
 }
-export fn ebz_title(h: *const Handle) [*:0]const u8 {
-    return h.title;
+export fn ebz_title(handle: ?*const Handle) [*:0]const u8 {
+    return (handle orelse return "").title;
 }
-export fn ebz_creator(h: *const Handle) [*:0]const u8 {
-    return h.creator;
+export fn ebz_creator(handle: ?*const Handle) [*:0]const u8 {
+    return (handle orelse return "").creator;
 }
-export fn ebz_language(h: *const Handle) [*:0]const u8 {
-    return h.language;
+export fn ebz_language(handle: ?*const Handle) [*:0]const u8 {
+    return (handle orelse return "").language;
 }
-export fn ebz_identifier(h: *const Handle) [*:0]const u8 {
-    return h.identifier;
+export fn ebz_identifier(handle: ?*const Handle) [*:0]const u8 {
+    return (handle orelse return "").identifier;
 }
 
-export fn ebz_resource_count(h: *const Handle) usize {
-    return h.paths.len;
+export fn ebz_resource_count(handle: ?*const Handle) usize {
+    return (handle orelse return 0).paths.len;
 }
-export fn ebz_resource_path(h: *const Handle, index: usize) ?[*:0]const u8 {
+export fn ebz_resource_path(handle: ?*const Handle, index: usize) ?[*:0]const u8 {
+    const h = handle orelse return null;
     return if (index < h.paths.len) h.paths[index].ptr else null;
 }
-export fn ebz_resource_media_type(h: *const Handle, index: usize) ?[*:0]const u8 {
+export fn ebz_resource_media_type(handle: ?*const Handle, index: usize) ?[*:0]const u8 {
+    const h = handle orelse return null;
     return if (index < h.media_types.len) h.media_types[index].ptr else null;
 }
 
-export fn ebz_read(h: *Handle, index: usize, data: ?*?[*]u8, size: ?*usize) Status {
+export fn ebz_read(handle: ?*Handle, index: usize, data: ?*?[*]u8, size: ?*usize) Status {
     const out = data orelse return .bad_argument;
     const length = size orelse return .bad_argument;
     out.* = null;
     length.* = 0;
+    const h = handle orelse return .bad_argument;
     if (index >= h.paths.len) return .not_found;
     const bytes = h.publication.read(gpa, @intCast(index), null) catch |err| return statusOf(err);
     out.* = bytes.ptr;
@@ -167,23 +202,26 @@ export fn ebz_free(data: ?[*]u8, size: usize) void {
     if (data) |d| gpa.free(d[0..size]);
 }
 
-export fn ebz_section_count(h: *const Handle) usize {
-    return h.publication.sections.len;
+export fn ebz_section_count(handle: ?*const Handle) usize {
+    return (handle orelse return 0).publication.sections.len;
 }
-export fn ebz_section_document(h: *const Handle, index: usize) i64 {
+export fn ebz_section_document(handle: ?*const Handle, index: usize) i64 {
+    const h = handle orelse return -1;
     if (index >= h.publication.sections.len) return -1;
     return if (h.publication.sections[index].document) |d| d else -1;
 }
-export fn ebz_section_overlay(h: *const Handle, index: usize) i64 {
+export fn ebz_section_overlay(handle: ?*const Handle, index: usize) i64 {
+    const h = handle orelse return -1;
     if (index >= h.publication.sections.len) return -1;
     return if (h.publication.sections[index].overlay) |o| o else -1;
 }
 
-export fn ebz_toc_count(h: *const Handle) usize {
-    return h.toc.len;
+export fn ebz_toc_count(handle: ?*const Handle) usize {
+    return (handle orelse return 0).toc.len;
 }
-export fn ebz_toc_get(h: *const Handle, index: usize, out: ?*Entry) Status {
+export fn ebz_toc_get(handle: ?*const Handle, index: usize, out: ?*Entry) Status {
     const entry = out orelse return .bad_argument;
+    const h = handle orelse return .bad_argument;
     if (index >= h.toc.len) return .not_found;
     entry.* = h.toc[index];
     return .ok;
@@ -191,11 +229,12 @@ export fn ebz_toc_get(h: *const Handle, index: usize, out: ?*Entry) Status {
 
 const Place = extern struct { resource: u32, section: i64, offset: u32, quality: c_int };
 
-export fn ebz_text(h: *Handle, index: usize, data: ?*?[*]u8, size: ?*usize) Status {
+export fn ebz_text(handle: ?*Handle, index: usize, data: ?*?[*]u8, size: ?*usize) Status {
     const out = data orelse return .bad_argument;
     const length = size orelse return .bad_argument;
     out.* = null;
     length.* = 0;
+    const h = handle orelse return .bad_argument;
     if (index >= h.paths.len) return .not_found;
     var doc = h.publication.blocks(gpa, @intCast(index), null) catch |err| return statusOf(err);
     defer doc.deinit();
@@ -205,8 +244,9 @@ export fn ebz_text(h: *Handle, index: usize, data: ?*?[*]u8, size: ?*usize) Stat
     return .ok;
 }
 
-export fn ebz_position_save(h: *Handle, index: usize, offset: u32, backward: c_int, saved: ?[*]u8, saved_size: usize, needed: ?*usize) Status {
+export fn ebz_position_save(handle: ?*Handle, index: usize, offset: u32, backward: c_int, saved: ?[*]u8, saved_size: usize, needed: ?*usize) Status {
     if (needed) |n| n.* = 0;
+    const h = handle orelse return .bad_argument;
     if (index >= h.paths.len) return .not_found;
     var doc = h.publication.blocks(gpa, @intCast(index), null) catch |err| return statusOf(err);
     defer doc.deinit();
@@ -222,8 +262,9 @@ export fn ebz_position_save(h: *Handle, index: usize, offset: u32, backward: c_i
     return .ok;
 }
 
-export fn ebz_position_resolve(h: *Handle, saved: ?[*:0]const u8, place: ?*Place) Status {
+export fn ebz_position_resolve(handle: ?*Handle, saved: ?[*:0]const u8, place: ?*Place) Status {
     const out = place orelse return .bad_argument;
+    const h = handle orelse return .bad_argument;
     const line = saved orelse return .bad_argument;
     var point = ebook.position.Point.parse(gpa, mem.span(line)) catch |err| return switch (err) {
         error.OutOfMemory => .out_of_memory,

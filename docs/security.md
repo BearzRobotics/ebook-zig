@@ -22,10 +22,11 @@ engine or follows links takes on risks the library does not address.
 `Limits` (`src/limits.zig`) sets the bounds a caller can change: file size,
 archive entries, size per resource, total decompression, XML depth and size,
 CSS size, depth and parser memory (128 MiB), package entries and references per
-document. Lower them for
+document, and playback segments per timeline (262,144; the largest of 29 real
+DAISY books has 28,273). Lower them for
 a server or a small device. Internal bounds, not configurable: 1024 bytes per
 resolved path, 32 steps of manifest fallback, 131,072 index entries and
-268 million HUFF/CDIC steps in a MOBI book, 1,048,576 playback segments,
+268 million HUFF/CDIC steps in a MOBI book,
 1,000 validation findings, and for one document's blocks: 64 style sheets of
 2 MiB together (the most found in a real book was 291 KB), no more linked
 sheets once 8 MiB have been read, 20,000 selectors, 20 million steps of
@@ -34,7 +35,12 @@ font family name and 512 levels of elements. A sheet over a bound styles
 nothing.
 
 Under the default limits a hostile file can still cost hundreds of megabytes of
-memory and several seconds. A 64 KB archive that asks for the same large entry
+memory and several seconds. Building the timeline of a 31 MB SMIL (about
+100 KB zipped, a million `par`s) took about 3 s of CPU and 1.2 GB beyond what
+`open` needed, nearly all of it parsing the SMIL (the XML tree is some 35 times
+its size, bounded by `max_xml_bytes`); the timeline keeps at most
+`max_timeline_segments` segments, and the end of each structure is found in
+time linear in the segments, not in segments times nesting depth. A 64 KB archive that asks for the same large entry
 repeatedly runs for about nine seconds before the 4 GiB decompression limit
 stops it. That limit covers `open`, validation and timelines; afterwards each
 `read` is bounded by itself, so an application decides how often to ask.

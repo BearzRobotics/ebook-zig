@@ -109,7 +109,7 @@ then in `build.zig`:
 ## Build
 
     zig build test              # Zig 0.17.1; offline, all dependencies are in the tree
-    zig build -Dcapi            # also the C libraries and header
+    zig build -Dcapi            # also the C libraries (libebook.so, libebook_static.a) and header
     zig build -Doptimize=ReleaseSafe
 
     zig-out/bin/ebookcheck FILE...    # report faults (docs/manpages/ebookcheck.1.md)

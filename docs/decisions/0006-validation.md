@@ -13,7 +13,7 @@ modules deliberately read broken books, so reading is not judging.
   publication too broken to open is a finding, not an error.
 - A finding names a `Rule` (stable id `EBZ-VAL-nnn`, severity, SPEC §7
   category, message, remedy), the file and a detail.
-- The report is capped at 1000 findings.
+- The report lists at most 1000 findings. Errors are kept in preference to warnings (an error takes the place of the last warning kept), and the counts of errors and warnings are complete; `ebookcheck` says when the list was cut short, with `--summary` too.
 - Rules live apart from the readers (`src/validate/`). Readers stay forgiving.
 - It is a subset of the rules, and says so. No schema validation, no CSS
   property rules, none of the extension specifications (dictionaries, indexes,

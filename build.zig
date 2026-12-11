@@ -94,14 +94,19 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(bench);
 
-    // `zig build -Dcapi`: static and shared libraries with include/ebook.h.
+    // `zig build -Dcapi`: static (libebook_static.a, artifact "ebook_static")
+    // and shared (libebook.so, artifact "ebook") libraries with include/ebook.h.
     // The interface is unstable. Zig consumers need none of this.
     if (b.option(bool, "capi", "Also build the C interface (unstable)") orelse false) {
         // A static libebook does not contain it: link both.
         if (libarchive) |library| b.installArtifact(library);
         inline for (.{ .static, .dynamic }) |linkage| {
             const lib = b.addLibrary(.{
-                .name = "ebook",
+                // Distinct names, so that a consumer can pick one with
+                // `dep.artifact("ebook")` (libebook.so) or
+                // `dep.artifact("ebook_static")` (libebook_static.a); two
+                // artifacts of one name make `artifact()` panic.
+                .name = if (linkage == .static) "ebook_static" else "ebook",
                 .linkage = linkage,
                 .root_module = b.createModule(.{
                     .root_source_file = b.path("src/capi.zig"),

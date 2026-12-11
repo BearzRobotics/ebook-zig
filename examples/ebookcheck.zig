@@ -4,7 +4,9 @@
 //!   ebookcheck [--summary] FILE...
 //!
 //! Exit status 1 if any file has an error. `--summary` prints only the rule
-//! names found, one line per file.
+//! names found, one line per file. A report lists at most 1000 findings, errors
+//! in preference to warnings; the counts are always complete, and both output
+//! forms say when the list was cut short.
 
 const std = @import("std");
 const ebook = @import("ebook");
@@ -43,10 +45,11 @@ pub fn main(init: std.process.Init) !u8 {
                 seen.insert(f.rule);
                 try w.print(" {t}:{t}", .{ f.rule.info().severity, f.rule });
             }
+            if (report.truncated) try w.print(" (list cut short: {d} of {d} findings shown)", .{ report.findings.len, report.count(.@"error") + report.count(.warning) });
             try w.writeByte('\n');
         } else {
             for (report.findings) |f| try w.print("{s}: {f}\n", .{ path, f });
-            try w.print("{s}: {d} errors, {d} warnings{s}\n", .{ path, report.count(.@"error"), report.count(.warning), if (report.truncated) " (list cut short)" else "" });
+            try w.print("{s}: {d} errors, {d} warnings{s}\n", .{ path, report.count(.@"error"), report.count(.warning), if (report.truncated) " (list cut short; errors are kept in preference to warnings)" else "" });
         }
         try w.flush();
     }

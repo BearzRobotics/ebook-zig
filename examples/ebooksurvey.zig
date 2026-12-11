@@ -3,11 +3,29 @@
 //!     zig build && zig-out/bin/ebooksurvey FILE
 //! `tests/survey.sh` runs it over a directory and adds up the words. It prints
 //! no title, text or name from the file, so it is safe to run on a private
-//! library and to paste the totals.
+//! library and to paste the totals. Every word is a fixed one of this program,
+//! an error name, a code, a number or a value picked from a short list of known
+//! ones (`oneOf`); nothing taken from the book is printed, so no control bytes
+//! can reach the terminal.
 
 const std = @import("std");
 const ebook = @import("ebook");
 const xml = @import("xml");
+
+/// `value` as written in `known` if it is there (ignoring case), else "other".
+/// What a book says is never printed, only which of these it said.
+fn oneOf(value: []const u8, known: []const []const u8) []const u8 {
+    for (known) |k| if (std.ascii.eqlIgnoreCase(value, k)) return k;
+    return "other";
+}
+
+const known_encodings = [_][]const u8{
+    "utf-8",       "utf-16",       "utf-16le",     "utf-16be",     "us-ascii", "ascii",     "iso-8859-1", "iso-8859-2",
+    "iso-8859-15", "windows-1250", "windows-1251", "windows-1252", "latin1",   "shift_jis", "euc-jp",     "gb2312",
+    "gbk",         "big5",         "euc-kr",       "koi8-r",
+};
+
+const known_multimedia = [_][]const u8{ "audioOnly", "audioNcc", "audioPartText", "audioFullText", "textPartAudio", "textNcc" };
 
 /// The common model, whatever the format.
 fn surveyPublication(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, w: *std.Io.Writer) !void {
@@ -496,7 +514,7 @@ fn surveyMobi(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, w
     defer x.deinit();
     var d4: ebook.Diagnostic = .{};
     var doc = ebook.xmldoc.parse(gpa, x.bytes, "xhtml", limits, &d4) catch |err| {
-        try w.print("xhtml-not-wellformed:{t} line:{d} col:{d} {s} ", .{ err, d4.line, d4.column, d4.detail() });
+        try w.print("xhtml-not-wellformed:{t} line:{d} col:{d} ", .{ err, d4.line, d4.column });
         return;
     };
     defer doc.deinit();
@@ -527,7 +545,7 @@ fn surveyDaisy(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, 
     };
     defer book.deinit();
     try w.writeAll("opens ");
-    if (book.ncc.metaValue("ncc:multimediaType")) |mm| try w.print("mm:{s} ", .{mm});
+    if (book.ncc.metaValue("ncc:multimediaType")) |mm| try w.print("mm:{s} ", .{oneOf(mm, &known_multimedia)});
     var headings: usize = 0;
     var pages: usize = 0;
     var no_target: usize = 0;
@@ -613,7 +631,7 @@ fn surveyXml(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, w:
         if (!ok or e.name_problem != null or e.uncompressed_size > 16 * 1024 * 1024) continue;
         const data = ar.read(gpa, e, null) catch continue;
         defer gpa.free(data);
-        const lower_ext = std.fs.path.extension(e.name);
+        const lower_ext = oneOf(std.fs.path.extension(e.name), &exts);
         // Declared encoding, if any.
         if (std.mem.startsWith(u8, data, "<?xml")) {
             const head = data[0..@min(data.len, 200)];
@@ -623,7 +641,7 @@ fn surveyXml(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, w:
                 if (j < head.len and (head[j] == '"' or head[j] == '\'')) {
                     const q = head[j];
                     if (std.mem.indexOfScalarPos(u8, head, j + 1, q)) |k| {
-                        const name = try std.ascii.allocLowerString(arena.allocator(), head[j + 1 .. k]);
+                        const name = oneOf(head[j + 1 .. k], &known_encodings);
                         try seen.put(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "enc:{s}", .{name}), {});
                     }
                 }
@@ -637,12 +655,8 @@ fn surveyXml(gpa: std.mem.Allocator, bytes: []const u8, limits: ebook.Limits, w:
             var doc = ok_doc;
             doc.deinit();
         } else |err| {
-            var msg = try arena.allocator().dupe(u8, diag.message);
-            for (msg) |*c| {
-                if (c.* == ' ') c.* = '_';
-            }
-            if (msg.len > 60) msg = msg[0..60];
-            try seen.put(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "xml-fail:{s}:{s}:{t}", .{ lower_ext, msg, err }), {});
+            // The parser's message may quote the book; only the error is kept.
+            try seen.put(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "xml-fail:{s}:{t}", .{ lower_ext, err }), {});
         }
     }
     for (seen.keys()) |k| try w.print("{s} ", .{k});

@@ -36,6 +36,8 @@ It is a build option, `-Dcbr`, on by default for Linux and off elsewhere
 - Not read: encrypted entries, split volumes, solid RAR 4.
 - Binaries must carry libarchive's BSD notices (`vendor/libarchive/COPYING`,
   and the University of California notice in `archive_entry.c`).
-- A static C library (`-Dcapi`) is two files: `libebook.a` and
-  `libebook_archive.a`.
+- A static C library (`-Dcapi`) is two files: `libebook_static.a` and
+  `libebook_archive.a` (the shared library is `libebook.so`; the names differ
+  so that `dep.artifact("ebook")` and `dep.artifact("ebook_static")` each
+  name one library).
 - Security fixes in libarchive reach users only when we update the copy.

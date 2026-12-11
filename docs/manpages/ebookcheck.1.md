@@ -37,7 +37,9 @@ All results go to standard output. Without `--summary`, one line per finding,
     FILE: error EBZ-VAL-011: referenced resource is not in the publication (RESOURCE): DETAIL
 
 followed by `FILE: N errors, M warnings`. At most 1000 findings are listed per
-file; the last line then says the list was cut short.
+file, errors in preference to warnings; the counts on the last line are
+complete, and the last line says the list was cut short. With `--summary` the
+file's line ends with `(list cut short: N of M findings shown)`.
 
 The rule identifiers (`EBZ-VAL-nnn`) are meant to stay stable. The message text
 is not.

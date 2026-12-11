@@ -131,25 +131,33 @@ pub const Finding = struct {
     }
 };
 
-/// A report stops growing here, so a hostile file cannot make it huge.
+/// A report keeps this many findings, so a hostile file cannot make it huge.
+/// Errors are kept in preference to warnings; the totals still count every
+/// finding (`Report.count`).
 pub const max_findings = 1000;
 
 pub const Report = struct {
     arena: std.heap.ArenaAllocator,
     format: detect.Format,
     findings: []const Finding,
-    /// More was found than `max_findings`.
+    /// More was found than `max_findings`; `findings` lacks some.
     truncated: bool,
+    /// How many findings of each severity there were, kept or not.
+    total_errors: usize,
+    total_warnings: usize,
 
     pub fn deinit(r: *Report) void {
         r.arena.deinit();
         r.* = undefined;
     }
 
+    /// How many findings of `severity` were found, including those cut from
+    /// `findings`.
     pub fn count(r: *const Report, severity: Severity) usize {
-        var n: usize = 0;
-        for (r.findings) |f| n += @intFromBool(f.rule.info().severity == severity);
-        return n;
+        return switch (severity) {
+            .@"error" => r.total_errors,
+            .warning => r.total_warnings,
+        };
     }
 
     pub fn has(r: *const Report, rule: Rule) bool {
@@ -163,14 +171,30 @@ pub const Collector = struct {
     a: mem.Allocator,
     findings: std.ArrayList(Finding) = .empty,
     truncated: bool = false,
+    total_errors: usize = 0,
+    total_warnings: usize = 0,
+    /// Warnings among `findings`, so a full list of errors is not searched.
+    warnings_kept: usize = 0,
 
     pub fn add(c: *Collector, rule: Rule, resource: []const u8, detail: []const u8) mem.Allocator.Error!void {
+        const is_error = rule.info().severity == .@"error";
+        if (is_error) c.total_errors += 1 else c.total_warnings += 1;
         if (c.findings.items.len >= max_findings) {
             c.truncated = true;
-            return;
+            // An error takes the place of the last warning kept; the warning
+            // was already counted.
+            if (!is_error or c.warnings_kept == 0) return;
+            c.warnings_kept -= 1;
+            var i = c.findings.items.len;
+            while (i > 0) : (i -= 1) {
+                if (c.findings.items[i - 1].rule.info().severity == .warning) break;
+            } else return;
+            _ = c.findings.orderedRemove(i - 1);
         }
         // Both come from the book and are likely to be printed.
-        try c.findings.append(c.a, .{ .rule = rule, .resource = try shown.clean(c.a, try c.a.dupe(u8, resource), .one), .detail = try shown.clean(c.a, try c.a.dupe(u8, detail), .one) });
+        const finding: Finding = .{ .rule = rule, .resource = try shown.clean(c.a, try c.a.dupe(u8, resource), .one), .detail = try shown.clean(c.a, try c.a.dupe(u8, detail), .one) };
+        try c.findings.append(c.a, finding);
+        if (!is_error) c.warnings_kept += 1;
     }
 
     pub fn diagnostic(c: *Collector, rule: Rule, d: Diagnostic) mem.Allocator.Error!void {
@@ -207,7 +231,7 @@ pub fn validate(gpa: mem.Allocator, bytes: []const u8, limits: Limits) error{Out
             if (diag.code != null) try c.diagnostic(.unreadable, diag) else try c.add(.unreadable, "", @errorName(err));
         },
     };
-    return .{ .arena = arena, .format = format, .findings = c.findings.items, .truncated = c.truncated };
+    return .{ .arena = arena, .format = format, .findings = c.findings.items, .truncated = c.truncated, .total_errors = c.total_errors, .total_warnings = c.total_warnings };
 }
 
 /// Every format but EPUB: what reading it turns up.

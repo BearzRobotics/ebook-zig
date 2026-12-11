@@ -8,14 +8,19 @@
 //! - Unicode-range tokens now exist only inside the `unicode-range`
 //!   descriptor, so cases expecting them are run on the tokenizer with them
 //!   switched on (none of those cases has a block or function).
-//! - A rule's block is now parsed into declarations and rules, so for rules
-//!   only the name, the prelude and whether there is a block are compared.
+//! - A rule's block is now parsed into declarations and rules, so a rule's
+//!   expected block is read as declarations (`name : value ;`, an optional
+//!   `!important`) and the rules in it, and compared with those (`blockOf`).
 //! - U+0080 and U+0081 are no longer ident code points (§4.2), so they are
 //!   removed from the one case that uses them as an identifier.
 //! - There is no longer a "list of rules" entry point that keeps `<!--` and
 //!   `-->`, so that case of `rule_list.json` is skipped.
 //! - Expected `["error", "invalid"]` entries are removed: invalid constructs
-//!   are dropped, not reported.
+//!   are dropped, not reported. Each file says how many there are, so that
+//!   removing one more cannot go unnoticed.
+//!
+//! Each file also says how many cases it has: a truncated or empty file fails
+//! instead of passing for lack of cases.
 
 const std = @import("std");
 const ebook = @import("ebook");
@@ -91,10 +96,88 @@ fn declaration(a: Allocator, d: parser.Declaration) !json.Value {
     return array(a, &.{ string("declaration"), string(d.name), try valueArray(a, d.value), .{ .bool = d.important } });
 }
 
-/// Name, prelude and block presence only; see the file comment.
+/// A rule as the expected entries have it: its block is the declarations and
+/// the number of rules in it, as `blockOf` reads them from the expected block.
 fn rule(a: Allocator, r: parser.Rule) !json.Value {
-    if (r.kind == .at) return array(a, &.{ string("at-rule"), string(r.name), try valueArray(a, r.prelude), .{ .bool = r.block } });
-    return array(a, &.{ string("qualified rule"), try valueArray(a, r.prelude) });
+    var block = json.Array.init(a);
+    for (r.declarations) |d| {
+        const value = try trimmed(a, try valueArray(a, d.value));
+        try block.append(try array(a, &.{ string("declaration"), string(d.name), value, .{ .bool = d.important } }));
+    }
+    try block.append(.{ .integer = @intCast(r.rules.len) });
+    if (r.kind == .at) return array(a, &.{ string("at-rule"), string(r.name), try valueArray(a, r.prelude), if (r.block) .{ .array = block } else .null });
+    return array(a, &.{ string("qualified rule"), try valueArray(a, r.prelude), .{ .array = block } });
+}
+
+fn isString(v: json.Value, s: []const u8) bool {
+    return v == .string and std.mem.eql(u8, v.string, s);
+}
+
+fn isSpace(v: json.Value) bool {
+    return isString(v, " ");
+}
+
+/// The declarations an expected block holds, and the number of rules (a
+/// segment with a `{}` block or an at-keyword). A segment is what lies
+/// between top-level semicolons; one that is not `ident : value` and not a
+/// rule is not kept (the parser drops it).
+fn blockOf(a: Allocator, expected: json.Value) !json.Value {
+    var out = json.Array.init(a);
+    var rules: i64 = 0;
+    var segment: std.ArrayList(json.Value) = .empty;
+    const items = expected.array.items;
+    for (items, 0..) |item, i| {
+        const end = isString(item, ";");
+        if (!end) try segment.append(a, item);
+        if (!end and i + 1 != items.len) continue;
+        defer segment.clearRetainingCapacity();
+        var part = segment.items;
+        while (part.len != 0 and isSpace(part[0])) part = part[1..];
+        while (part.len != 0 and isSpace(part[part.len - 1])) part = part[0 .. part.len - 1];
+        if (part.len == 0) continue;
+        var has_rule = false;
+        for (part) |v| if (v == .array and v.array.items.len != 0 and v.array.items[0] == .string and
+            (isString(v.array.items[0], "{}") or isString(v.array.items[0], "at-keyword")))
+        {
+            has_rule = true;
+        };
+        const first = part[0];
+        const named = first == .array and first.array.items.len == 2 and isString(first.array.items[0], "ident");
+        var colon: usize = 1;
+        while (colon < part.len and isSpace(part[colon])) colon += 1;
+        if (named and colon < part.len and isString(part[colon], ":")) {
+            var value = part[colon + 1 ..];
+            var important = false;
+            // `!` and `important` at the end, white space aside.
+            var n = value.len;
+            while (n != 0 and isSpace(value[n - 1])) n -= 1;
+            if (n >= 2 and value[n - 1] == .array and isString(value[n - 1].array.items[0], "ident") and
+                std.ascii.eqlIgnoreCase(value[n - 1].array.items[1].string, "important"))
+            {
+                var m = n - 1;
+                while (m != 0 and isSpace(value[m - 1])) m -= 1;
+                if (m != 0 and isString(value[m - 1], "!")) {
+                    important = true;
+                    value = value[0 .. m - 1];
+                }
+            }
+            var list = json.Array.init(a);
+            try list.appendSlice(value);
+            try out.append(try array(a, &.{ string("declaration"), first.array.items[1], try trimmed(a, .{ .array = list }), .{ .bool = important } }));
+        } else if (has_rule) rules += 1;
+    }
+    try out.append(.{ .integer = rules });
+    return .{ .array = out };
+}
+
+/// An array without the white space at either end.
+fn trimmed(a: Allocator, v: json.Value) !json.Value {
+    var items = v.array.items;
+    while (items.len != 0 and isSpace(items[0])) items = items[1..];
+    while (items.len != 0 and isSpace(items[items.len - 1])) items = items[0 .. items.len - 1];
+    var out = json.Array.init(a);
+    try out.appendSlice(items);
+    return .{ .array = out };
 }
 
 /// Brings an expected value to the current specification's shape.
@@ -104,9 +187,9 @@ fn adapt(a: Allocator, v: json.Value) !json.Value {
     var out = json.Array.init(a);
     if (items.len != 0 and items[0] == .string) {
         if (std.mem.eql(u8, items[0].string, "at-rule") and items.len == 4)
-            return array(a, &.{ items[0], items[1], try adapt(a, items[2]), .{ .bool = items[3] != .null } });
+            return array(a, &.{ items[0], items[1], try adapt(a, items[2]), if (items[3] == .null) .null else try blockOf(a, try adapt(a, items[3])) });
         if (std.mem.eql(u8, items[0].string, "qualified rule") and items.len == 3)
-            return array(a, &.{ items[0], try adapt(a, items[1]) });
+            return array(a, &.{ items[0], try adapt(a, items[1]), try blockOf(a, try adapt(a, items[2])) });
     }
     for (items) |item| {
         if (item == .array and item.array.items.len == 2 and item.array.items[0] == .string and item.array.items[1] == .string and
@@ -121,6 +204,16 @@ fn adapt(a: Allocator, v: json.Value) !json.Value {
         try out.append(try adapt(a, item));
     }
     return .{ .array = out };
+}
+
+/// How many `["error", "invalid"]` entries `v` has, which `adapt` removes.
+fn invalidIn(v: json.Value) usize {
+    if (v != .array) return 0;
+    const items = v.array.items;
+    if (items.len == 2 and isString(items[0], "error") and isString(items[1], "invalid")) return 1;
+    var n: usize = 0;
+    for (items) |item| n += invalidIn(item);
+    return n;
 }
 
 fn equal(x: json.Value, y: json.Value) bool {
@@ -198,15 +291,29 @@ fn rangeTokens(a: Allocator, input: []const u8) !json.Value {
     return json.parseFromSliceLeaky(json.Value, a, text, .{});
 }
 
-/// Fails if any case differs, printing each, or if the number of skipped cases
-/// is not the expected one.
-fn run(suite: Suite, comptime file: []const u8, expect_skipped: usize) !void {
+/// The value of `unicode-range: <input>` as the parser reads it: the way a
+/// style sheet reaches unicode-range tokens (`parser.unicodeRangeValue`).
+fn rangeValue(a: Allocator, input: []const u8) !json.Value {
+    const text = try std.mem.concat(a, u8, &.{ "unicode-range:", input });
+    var p = try parser.parse(.block_contents, testing.allocator, text, "test", .{}, null);
+    defer p.deinit();
+    if (p.value.len != 1 or p.value[0] != .declaration) return string("no declaration");
+    const out = try json.Stringify.valueAlloc(a, try trimmed(a, try valueArray(a, p.value[0].declaration.value)), .{});
+    return json.parseFromSliceLeaky(json.Value, a, out, .{});
+}
+
+/// Fails if any case differs, printing each, or if the number of cases,
+/// skipped cases or removed `invalid` entries is not the expected one.
+fn run(suite: Suite, comptime file: []const u8, expect: struct { cases: usize, skipped: usize, invalid: usize, ranges: usize = 0 }) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const cases = (try json.parseFromSliceLeaky(json.Value, a, @embedFile(file), .{})).array.items;
     var failed: usize = 0;
     var skipped: usize = 0;
+    var invalid: usize = 0;
+    var ranged: usize = 0;
+    try testing.expectEqual(expect.cases * 2, cases.len);
     var i: usize = 0;
     while (i + 1 < cases.len) : (i += 2) {
         var input = cases[i].string;
@@ -216,6 +323,7 @@ fn run(suite: Suite, comptime file: []const u8, expect_skipped: usize) !void {
             skipped += 1;
             continue;
         }
+        invalid += invalidIn(cases[i + 1]);
         var want = try adapt(a, cases[i + 1]);
         const gone = "\u{80}\u{81}";
         const last: ?json.Value = if (want == .array) want.array.getLastOrNull() else null;
@@ -226,6 +334,17 @@ fn run(suite: Suite, comptime file: []const u8, expect_skipped: usize) !void {
             _ = want.array.pop();
         }
         const got = if (ranges) try rangeTokens(a, input) else try actual(a, suite, input);
+        if (ranges) {
+            // The tokenizer alone is not the way a sheet gets such tokens.
+            const parsed = try rangeValue(a, input);
+            if (!equal(try trimmed(a, want), parsed)) {
+                failed += 1;
+                std.debug.print("{s}: input {f} read as a declaration\n  want {f}\n  got  {f}\n", .{
+                    file, json.fmt(cases[i], .{}), json.fmt(want, .{}), json.fmt(parsed, .{}),
+                });
+            }
+            ranged += 1;
+        }
         if (equal(want, got)) continue;
         failed += 1;
         std.debug.print("{s}: input {f}\n  want {f}\n  got  {f}\n", .{
@@ -233,21 +352,46 @@ fn run(suite: Suite, comptime file: []const u8, expect_skipped: usize) !void {
         });
     }
     try testing.expectEqual(@as(usize, 0), failed);
-    try testing.expectEqual(expect_skipped, skipped);
+    try testing.expectEqual(expect.skipped, skipped);
+    try testing.expectEqual(expect.invalid, invalid);
+    try testing.expectEqual(expect.ranges, ranged);
 }
 
 test "component value lists" {
-    try run(.values, "component_value_list.json", 0);
+    try run(.values, "component_value_list.json", .{ .cases = 50, .skipped = 0, .invalid = 0, .ranges = 9 });
 }
 test "one component value" {
-    try run(.one_value, "one_component_value.json", 0);
+    try run(.one_value, "one_component_value.json", .{ .cases = 10, .skipped = 0, .invalid = 0 });
 }
 test "block contents" {
-    try run(.block_contents, "blocks_contents.json", 0);
+    try run(.block_contents, "blocks_contents.json", .{ .cases = 13, .skipped = 0, .invalid = 2 });
 }
 test "stylesheets" {
-    try run(.stylesheet, "stylesheet.json", 0);
+    try run(.stylesheet, "stylesheet.json", .{ .cases = 16, .skipped = 0, .invalid = 3 });
 }
 test "rule lists" {
-    try run(.rule_list, "rule_list.json", 1);
+    try run(.rule_list, "rule_list.json", .{ .cases = 15, .skipped = 1, .invalid = 4 });
+}
+
+test "the harness compares what is in a block" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try parser.parse(.stylesheet, testing.allocator, "a { color: red !important; margin: 0; b {} }", "test", .{}, null);
+    defer p.deinit();
+    const got = try rule(a, p.value[0]);
+    const text = try json.Stringify.valueAlloc(a, got, .{});
+    const same = try json.parseFromSliceLeaky(json.Value, a, text, .{});
+    const same_block = "[\"qualified rule\", [[\"ident\", \"a\"], \" \"], [\" \", [\"ident\", \"color\"], \":\", \" \", [\"ident\", \"red\"], \" \", \"!\", [\"ident\", \"important\"], \";\", \" \", [\"ident\", \"margin\"], \":\", \" \", [\"number\", \"0\", 0, \"integer\"], \";\", \" \", [\"ident\", \"b\"], \" \", [\"{}\"], \" \"]]";
+    const want = try json.parseFromSliceLeaky(json.Value, a, same_block, .{});
+    const items = want.array.items;
+    const expected = try array(a, &.{ items[0], items[1], try blockOf(a, items[2]) });
+    try testing.expect(equal(expected, same));
+    // A different value, flag, name or number of rules is not equal.
+    for ([_][]const u8{ "\"red\"", "\"important\"", "\"margin\"", "\"{}\"" }, [_][]const u8{ "\"blue\"", "\"other\"", "\"padding\"", "\"[]\"" }) |from, to| {
+        const changed = try std.mem.replaceOwned(u8, a, same_block, from, to);
+        const other = try json.parseFromSliceLeaky(json.Value, a, changed, .{});
+        const o = other.array.items;
+        try testing.expect(!equal(try array(a, &.{ o[0], o[1], try blockOf(a, o[2]) }), same));
+    }
 }

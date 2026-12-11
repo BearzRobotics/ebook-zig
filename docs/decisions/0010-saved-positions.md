@@ -41,7 +41,9 @@ Annotation Data Model; the saved form is not that model.
   take the `TextQuoteSelector` of the Web Annotation Data Model (§4.2.4) as
   three strings; the library does not read or write the JSON. A quote has no
   offset, so nothing approximate is returned and of two identical passages the
-  first is taken.
+  first is taken. The quoted words themselves must be in the book: the text
+  before and after only chooses between places, and a quote whose words are
+  missing is not found, even if both its sides are.
 
 ## Checked
 Points made from the text rc.5 gives, resolved with the code of this

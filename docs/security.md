@@ -31,7 +31,9 @@ resolved path, 32 steps of manifest fallback, 131,072 index entries and
 sheets once 8 MiB have been read, 20,000 selectors, 20 million steps of
 selector matching (after which the book's rules stop applying), 256 bytes for a
 font family name and 512 levels of elements. A sheet over a bound styles
-nothing.
+nothing. The text that style sheets generate (`content`) is 256 KiB for a
+document, charged before it is made, and its scratch memory is given back at
+the end of each element; a marker is 256 bytes.
 
 Under the default limits a hostile file can still cost hundreds of megabytes of
 memory and several seconds. A 64 KB archive that asks for the same large entry

@@ -37,6 +37,10 @@ fn blocksOf(head: []const u8, body: []const u8, sheet: []const u8) !blocks.Block
     return p.blocks(testing.allocator, 0, null);
 }
 
+fn blocksIn(body: []const u8) !blocks.Blocks {
+    return blocksOf("", body, "");
+}
+
 fn textOf(b: *const blocks.Blocks, i: usize) []const u8 {
     return b.text[b.blocks[i].start..b.blocks[i].end];
 }
@@ -563,6 +567,12 @@ test "generated content is bounded" {
     var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", body.items, sheet.items);
     defer b.deinit();
     try testing.expectEqual(100, b.blocks.len);
+    // The budget of a document is used up, and not passed.
+    var generated: usize = 0;
+    for (b.blocks) |block| for (block.runs) |run| if (run.generated) {
+        generated += run.end - run.start;
+    };
+    try testing.expectEqual(1 << 18, generated);
     try testing.expect(b.text.len < 300_000);
 }
 
@@ -729,10 +739,13 @@ test "nothing inside a cell ends its row" {
     var b = try blocksOf("", "<table><tr><td>a<hr/>b</td><td><svg xmlns='http://www.w3.org/2000/svg'><image href='i.png'/><text>c</text></svg></td>" ++
         "<td><img src='i.png' alt='d'/><div hidden=''><p role='doc-footnote'>gone</p></div><hr/></td></tr></table>", "");
     defer b.deinit();
-    try testing.expectEqual(1, b.blocks.len);
+    // One row; the hidden note in a cell has its blocks after the row.
+    try testing.expectEqual(2, b.blocks.len);
     try testing.expectEqualStrings("a b\tc\td", textOf(&b, 0));
     try testing.expectEqual(3, b.blocks[0].cells.len);
-    try testing.expectEqual(0, b.notes.len);
+    try testing.expectEqual(1, b.notes.len);
+    try testing.expect(b.notes[0].hidden);
+    try testing.expectEqualStrings("gone", textOf(&b, 1));
 }
 
 test "inline SVG gives its pictures and words" {
@@ -1226,4 +1239,354 @@ test "default sheet, and values that are not values" {
     // In vertical text the margins of a paragraph are at its sides.
     try testing.expectEqual(1, b.blocks[5].style.margin_right.em);
     try testing.expectEqual(0, b.blocks[5].style.margin_top.em);
+}
+
+/// Hands memory out of `parent` but, when it is freed, overwrites it with
+/// 0xAA and keeps it until `deinit`: a read of freed memory then sees poison
+/// instead of whatever lives there next (or a segfault).
+pub const Poisoning = struct {
+    parent: std.mem.Allocator,
+    held: std.ArrayList(Held) = .empty,
+
+    const Held = struct { memory: []u8, alignment: std.mem.Alignment };
+
+    pub fn allocator(p: *Poisoning) std.mem.Allocator {
+        return .{ .ptr = p, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    pub fn deinit(p: *Poisoning) void {
+        for (p.held.items) |h| p.parent.rawFree(h.memory, h.alignment, @returnAddress());
+        p.held.deinit(p.parent);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const p: *Poisoning = @ptrCast(@alignCast(ctx));
+        return p.parent.rawAlloc(len, alignment, ret);
+    }
+
+    // Growing and shrinking in place are refused so that every old block is freed.
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, _: usize) void {
+        const p: *Poisoning = @ptrCast(@alignCast(ctx));
+        @memset(memory, 0xAA);
+        p.held.append(p.parent, .{ .memory = memory, .alignment = alignment }) catch p.parent.rawFree(memory, alignment, @returnAddress());
+    }
+};
+
+/// Reads everything `value` reaches, and fails on a list or string whose
+/// bytes are all poison. Returns a sum so that the reads are not optimised away.
+const Poisoned = error{PoisonedList};
+
+fn touch(comptime T: type, value: T, depth: u32) Poisoned!u64 {
+    var sum: u64 = 0;
+    if (depth > 12) return sum;
+    switch (@typeInfo(T)) {
+        .int, .float, .bool, .@"enum" => sum +%= @intFromBool(@sizeOf(T) != 0),
+        .optional => if (value) |v| {
+            sum +%= try touch(@TypeOf(v), v, depth + 1);
+        },
+        .array => for (value) |v| {
+            sum +%= try touch(@TypeOf(v), v, depth + 1);
+        },
+        .@"struct" => |s| inline for (s.field_names, s.field_types) |name, F| {
+            sum +%= try touch(F, @field(value, name), depth + 1);
+        },
+        .@"union" => |u| if (u.tag_type != null) switch (value) {
+            inline else => |v| sum +%= try touch(@TypeOf(v), v, depth + 1),
+        },
+        .pointer => |ptr| switch (ptr.size) {
+            .slice => {
+                const bytes = std.mem.sliceAsBytes(value);
+                if (bytes.len >= 4 and std.mem.allEqual(u8, bytes, 0xAA)) return error.PoisonedList;
+                for (bytes) |c| sum +%= c;
+                if (@typeInfo(ptr.child) != .int) for (value) |v| {
+                    sum +%= try touch(ptr.child, v, depth + 1);
+                };
+            },
+            .one => if (@typeInfo(ptr.child) == .@"struct" or @typeInfo(ptr.child) == .@"union") {
+                if (std.mem.allEqual(u8, std.mem.asBytes(value), 0xAA)) return error.PoisonedList;
+                sum +%= try touch(ptr.child, value.*, depth + 1);
+            },
+            else => {},
+        },
+        else => {},
+    }
+    return sum;
+}
+
+/// Every slice of everything a `Blocks` holds is readable and not freed.
+pub fn touchAll(b: *const blocks.Blocks) !void {
+    var sum: u64 = 0;
+    sum +%= try touch([]const u8, b.text, 0);
+    sum +%= try touch([]const blocks.Block, b.blocks, 0);
+    sum +%= try touch([]const blocks.Anchor, b.anchors, 0);
+    sum +%= try touch([]const blocks.Note, b.notes, 0);
+    sum +%= try touch([]const blocks.Font, b.fonts, 0);
+    sum +%= try touch([]const blocks.Container, b.containers, 0);
+    sum +%= try touch([]const blocks.style.PageRule, b.pages, 0);
+    sum +%= try touch([]const blocks.PageBox, b.page_boxes, 0);
+    std.mem.doNotOptimizeAway(sum);
+}
+
+fn poisonedBlocks(poison: *Poisoning, head: []const u8, body: []const u8, sheet: []const u8) !blocks.Blocks {
+    const file = try bookOf(head, body, sheet);
+    defer testing.allocator.free(file);
+    var p = try Publication.open(testing.allocator, file, .{}, null);
+    defer p.deinit();
+    return p.blocks(poison.allocator(), 0, null);
+}
+
+test "published styles outlive the build" {
+    var poison: Poisoning = .{ .parent = testing.allocator };
+    defer poison.deinit();
+    var b = try poisonedBlocks(&poison, "<link rel='stylesheet' href='s.css'/>", "<p>Hello world</p><ol><li>x</li></ol>",
+        \\p::first-line { box-shadow: 1px 2px 3px red; text-shadow: 4px 5px blue; font-feature-settings: "liga" 0; transform: rotate(3deg); hyphenate-character: "~"; grid-template-columns: 1fr 2fr }
+        \\p::first-letter { text-shadow: 6px 7px red; box-shadow: 8px 9px blue; background-image: linear-gradient(red, blue) }
+        \\li::marker { text-shadow: 1px 1px red; font-feature-settings: "smcp" 1 }
+        \\@page { @top-center { content: 'x'; box-shadow: 1px 2px red; text-shadow: 2px 2px blue } }
+    );
+    defer b.deinit();
+    // The checks come after the arena for the scratch was freed and poisoned.
+    try testing.expect(poison.held.items.len != 0);
+    const line = b.blocks[0].first_line.?;
+    try testing.expectEqual(1, line.box.box_shadow.len);
+    try testing.expectEqual(1, line.typography.text_shadow.len);
+    try testing.expectEqual(1, line.typography.font_feature_settings.len);
+    try testing.expectEqualStrings("liga", &line.typography.font_feature_settings[0].tag);
+    try testing.expectEqualStrings("rotate(3deg)", line.box.transform);
+    try testing.expectEqual(1, b.blocks[0].first_letter.?.box.box_shadow.len);
+    try testing.expectEqual(1, b.blocks[0].first_letter.?.box.background_image.len);
+    try testing.expectEqual(1, b.blocks[0].runs[0].typography.text_shadow.len);
+    try testing.expectEqual(1, b.page_boxes.len);
+    try testing.expectEqual(1, b.page_boxes[0].style.box.box_shadow.len);
+    try testing.expectEqual(1, b.page_boxes[0].style.typography.text_shadow.len);
+    try testing.expectEqual(1, b.blocks[1].marker_style.?.typography.text_shadow.len);
+    try touchAll(&b);
+}
+
+test "page-break-after on a rule, a block image, math and a line break is kept" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>",
+        \\<p>a</p><hr class="r"/><p>b</p><img class="r" src="i.png" alt="pic"/><p>c</p>
+        \\<math class="m" xmlns="http://www.w3.org/1998/Math/MathML" alttext="E=m"><mi>E</mi></math><p>d</p>
+        \\<p>e</p><hr/><p>f</p>
+    ,
+        \\.r { page-break-after: always } img.r { display: block }
+        \\.m { display: block; page-break-after: always }
+    );
+    defer b.deinit();
+    // a | hr | b | img | c | math | d | e | hr | f
+    try testing.expectEqual(10, b.blocks.len);
+    try testing.expectEqual(.page, b.blocks[2].style.break_before);
+    try testing.expectEqual(.auto, b.blocks[1].style.break_before);
+    try testing.expectEqual(.page, b.blocks[4].style.break_before);
+    try testing.expectEqual(.auto, b.blocks[3].style.break_before);
+    try testing.expectEqualStrings("E=m", textOf(&b, 5));
+    try testing.expectEqual(.page, b.blocks[6].style.break_before);
+    try testing.expectEqual(.auto, b.blocks[7].style.break_before);
+    try testing.expectEqual(.auto, b.blocks[9].style.break_before);
+}
+
+test "block math is a block of its own" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>",
+        \\<div>head words<math xmlns="http://www.w3.org/1998/Math/MathML" alttext="E=m"><mi>E</mi></math>tail words</div>
+        \\<p>inline <math xmlns="http://www.w3.org/1998/Math/MathML" class="i" alttext="x"><mi>x</mi></math> math</p>
+    , "math { display: block } .i { display: inline }");
+    defer b.deinit();
+    try testing.expectEqual(4, b.blocks.len);
+    try testing.expectEqualStrings("head words", textOf(&b, 0));
+    try testing.expectEqualStrings("E=m", textOf(&b, 1));
+    try testing.expectEqualStrings("tail words", textOf(&b, 2));
+    try testing.expectEqualStrings("inline x math", textOf(&b, 3));
+}
+
+test "a list item that starts with an image, a rule, a heading or a table has one marker" {
+    var b = try blocksIn(
+        \\<ol><li><img src="i.png" alt="p"/> text</li><li>two</li></ol>
+        \\<ul><li><hr/>rule text</li><li>next</li></ul>
+        \\<ol><li><h3>Title</h3><p>desc</p></li><li><h3>Two</h3></li></ol>
+        \\<ol><li><table><tr><td>cell</td></tr></table><p>after</p></li><li><pre>code</pre></li></ol>
+    );
+    defer b.deinit();
+    const want = [_]struct { []const u8, []const u8 }{
+        .{ "p", "1." }, .{ "text", "" }, .{ "two", "2." }, // image first
+        .{ "", "" },        .{ "rule text", "\u{2022}" }, .{ "next", "\u{2022}" }, // a rule has no marker
+        .{ "Title", "1." }, .{ "desc", "" },              .{ "Two", "2." },
+        .{ "cell", "1." },  .{ "after", "" },             .{ "code", "2." },
+    };
+    try testing.expectEqual(want.len, b.blocks.len);
+    for (want, b.blocks, 0..) |w, got, i| {
+        try testing.expectEqualStrings(w[0], textOf(&b, i));
+        try testing.expectEqualStrings(w[1], got.marker);
+    }
+}
+
+test "words after a block in a table cell are not glued to it" {
+    var b = try blocksIn(
+        \\<table><tr><td><p>one</p>two</td><td>x<div>y</div>z</td></tr></table>
+        \\<table><tr><td><table><tr><td>in</td></tr></table>out</td></tr></table>
+    );
+    defer b.deinit();
+    try testing.expectEqual(2, b.blocks.len);
+    try testing.expectEqualStrings("one two\tx y z", textOf(&b, 0));
+    try testing.expectEqualStrings("in out", textOf(&b, 1));
+}
+
+test "percent-encoded fragments find their anchors and notes" {
+    var b = try blocksIn(
+        \\<p id="café">a</p><p id="a b">b</p><p id="50%">c</p><p id="x%41">d</p>
+        \\<aside epub:type="footnote" id="n é" xmlns:epub="http://www.idpf.org/2007/ops">note</aside>
+    );
+    defer b.deinit();
+    try testing.expectEqual(b.anchor("café").?, b.anchor("caf%C3%A9").?);
+    try testing.expectEqual(b.anchor("a b").?, b.anchor("a%20b").?);
+    // What is not valid escaping stays as it is, and an id that holds a
+    // percent sign is found by itself first.
+    try testing.expectEqual(b.blocks[2].start, b.anchor("50%").?);
+    try testing.expectEqual(b.blocks[3].start, b.anchor("x%41").?);
+    try testing.expect(b.anchor("caf%C3") == null);
+    try testing.expect(b.anchor("caf%zz") == null);
+    try testing.expect(b.anchor("nothing%20here") == null);
+    try testing.expect(b.note("n%20%C3%A9") != null);
+    try testing.expect(b.note("n é") != null);
+    try testing.expect(b.note("n%20") == null);
+}
+
+test "a note in a table cell is recorded, as blocks outside the row" {
+    var b = try blocksIn(
+        \\<table><tr><td>cell <a epub:type="noteref" href="#n1" xmlns:epub="http://www.idpf.org/2007/ops">1</a><aside id="n1" epub:type="footnote" xmlns:epub="http://www.idpf.org/2007/ops">Visible note</aside></td></tr></table>
+        \\<table><tr><td>b<aside id="n2" epub:type="footnote" style="display:none" xmlns:epub="http://www.idpf.org/2007/ops">Hidden note text</aside></td></tr></table>
+        \\<p>after</p>
+    );
+    defer b.deinit();
+    const n1 = b.note("n1").?;
+    const n2 = b.note("n2").?;
+    // Not shown in the row's place again; what the book hid stays hidden.
+    try testing.expect(n1.hidden);
+    try testing.expect(n2.hidden);
+    try testing.expectEqual(1, n1.end - n1.first);
+    try testing.expectEqualStrings("Visible note", textOf(&b, n1.first));
+    try testing.expectEqualStrings("Hidden note text", textOf(&b, n2.first));
+    try testing.expectEqual(0, b.blocks[n1.first].note.?);
+    // The rows themselves: the visible one has its note's words, the other not.
+    try testing.expectEqual(.table_row, b.blocks[0].kind);
+    try testing.expectEqualStrings("cell 1 Visible note", textOf(&b, 0));
+    try testing.expectEqual(.table_row, b.blocks[2].kind);
+    try testing.expectEqualStrings("b", textOf(&b, 2));
+    try testing.expectEqualStrings("after", textOf(&b, 4));
+    try testing.expectEqual(5, b.blocks.len);
+}
+
+test "ids in hidden content, formulas and SVG text are anchors" {
+    var b = try blocksIn(
+        \\<p>one</p><div style="display:none"><p xml:id="h1">x</p><a name="nm">y</a><span id="h2"><i id="h3"/></span></div>
+        \\<p>two <math xmlns="http://www.w3.org/1998/Math/MathML" alttext="E"><mi id="mx">E</mi></math></p>
+        \\<svg xmlns="http://www.w3.org/2000/svg"><text id="t0"><tspan id="ts">words</tspan></text></svg>
+    );
+    defer b.deinit();
+    for ([_][]const u8{ "h1", "nm", "h2", "h3", "mx", "ts", "t0" }) |id| try testing.expect(b.anchor(id) != null);
+    // Hidden ones lead to the place where they would have been.
+    try testing.expectEqual(b.blocks[1].start, b.anchor("h1").?);
+    var last: u32 = 0;
+    for (b.anchors) |a| {
+        try testing.expect(a.offset >= last and a.offset <= b.text.len);
+        last = a.offset;
+    }
+}
+
+test "the space before generated text stays with the book's words" {
+    const position = @import("position.zig");
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<p>He said <q>hi</q> then left</p><p><a href='#x'>link</a> <q>quoted</q></p>", "");
+    defer b.deinit();
+    try testing.expectEqualStrings("He said \u{201c}hi\u{201d} then left", textOf(&b, 0));
+    var q = try position.quote(testing.allocator, &b, 0, @intCast(b.blocks[0].end));
+    defer q.deinit(testing.allocator);
+    try testing.expectEqualStrings("He said hi then left", q.exact);
+    // The space after a link is not part of the link, nor of the generated text.
+    try testing.expectEqualStrings("link \u{201c}quoted\u{201d}", textOf(&b, 1));
+    var q2 = try position.quote(testing.allocator, &b, b.blocks[1].start, b.blocks[1].end);
+    defer q2.deinit(testing.allocator);
+    try testing.expectEqualStrings("link quoted", q2.exact);
+    for (b.blocks[1].runs) |run| if (run.link != null) try testing.expectEqualStrings("link", b.text[run.start..run.end]);
+}
+
+test "inline SVG leaves out what the book does not show" {
+    var b = try blocksIn(
+        \\<svg xmlns="http://www.w3.org/2000/svg"><switch><text systemLanguage="fr">bonjour</text><text>fallback</text></switch>
+        \\<text display="none">gone</text><text style="fill: red; display : none">gone too</text><g display="none"><text>and this</text></g><text>seen</text></svg>
+        \\<svg xmlns="http://www.w3.org/2000/svg" lang="fr-CA"><switch><text systemLanguage="en, fr">salut</text><text>fallback</text></switch><switch><text requiredExtensions="x">ext</text><text>plain</text></switch></svg>
+    );
+    defer b.deinit();
+    const want = [_][]const u8{ "fallback", "seen", "salut", "plain" };
+    try testing.expectEqual(want.len, b.blocks.len);
+    for (want, 0..) |w, i| try testing.expectEqualStrings(w, textOf(&b, i));
+}
+
+test "control characters do not reach fonts, page names or margin boxes" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<p>x</p>",
+        \\@font-face { font-family: "A\1b ]0;x\7 b"; src: url(i.png) local("l\1b ]0;y") }
+        \\@page a\1b b { @top-center { content: 'c\1b ]0;z\7 d' } }
+    );
+    defer b.deinit();
+    try testing.expectEqual(1, b.fonts.len);
+    var all: std.ArrayList(u8) = .empty;
+    defer all.deinit(testing.allocator);
+    try all.appendSlice(testing.allocator, b.fonts[0].family);
+    for (b.fonts[0].locals) |l| try all.appendSlice(testing.allocator, l);
+    for (b.pages) |page| try all.appendSlice(testing.allocator, page.name);
+    for (b.page_boxes) |box| try all.appendSlice(testing.allocator, box.content);
+    try testing.expect(all.items.len > 4);
+    for (all.items) |c| try testing.expect(c >= 0x20 and c != 0x7f);
+}
+
+test "a line break is not part of the link before it" {
+    var b = try blocksIn("<p><a href='#t'>foo</a><br/>bar</p><p><a href='#t'>in<br/>side</a></p>");
+    defer b.deinit();
+    try testing.expectEqualStrings("foo\nbar", textOf(&b, 0));
+    for (b.blocks[0].runs) |run| if (run.link != null) try testing.expectEqualStrings("foo", b.text[run.start..run.end]);
+    // Inside a link the line break is, of course, in it.
+    try testing.expectEqual(1, b.blocks[1].runs.len);
+}
+
+test "counters of nested lists nest" {
+    var b = try blocksOf("<link rel='stylesheet' href='s.css'/>", "<ol><li>a<ol><li>b</li><li>c</li></ol></li><li>d</li></ol><ul><li>e<ul><li>f</li></ul></li></ul>",
+        \\li::before { content: counters(list-item, '.') ' ' }
+    );
+    defer b.deinit();
+    const want = [_][]const u8{ "1 a", "1.1 b", "1.2 c", "2 d", "1 e", "1.1 f" };
+    try testing.expectEqual(want.len, b.blocks.len);
+    for (want, 0..) |w, i| try testing.expectEqualStrings(w, textOf(&b, i));
+}
+
+test "white space in hidden text still separates words" {
+    var b = try blocksIn("<p>Hello<span style='visibility:hidden'> </span>World</p><p>Hello<span style='visibility:hidden'>x</span>World</p><pre>a<span style='visibility:hidden'> </span>b</pre>");
+    defer b.deinit();
+    try testing.expectEqualStrings("Hello World", textOf(&b, 0));
+    try testing.expectEqualStrings("HelloWorld", textOf(&b, 1));
+    try testing.expectEqualStrings("ab", textOf(&b, 2));
+}
+
+test "anchors sit after the space before their text, and line breaks at the end are taken back" {
+    var b = try blocksIn("<p>a <span id='x'>b</span></p><p>c<span id='y'> </span>d</p><p>e<br/><br/></p><p>f<br/><span id='z'></span></p><p>g</p>");
+    defer b.deinit();
+    try testing.expectEqualStrings("a b", textOf(&b, 0));
+    try testing.expectEqual(b.blocks[0].start + 2, b.anchor("x").?);
+    try testing.expectEqualStrings("c d", textOf(&b, 1));
+    try testing.expectEqual(b.blocks[1].start + 2, b.anchor("y").?);
+    // No line feed is left at the end of a block.
+    try testing.expectEqualStrings("e", textOf(&b, 2));
+    try testing.expectEqualStrings("f", textOf(&b, 3));
+    try testing.expectEqual(b.blocks[3].end, b.blocks[3].start + 1);
+    try testing.expect(b.anchor("z").? >= b.blocks[3].end and b.anchor("z").? <= b.blocks[4].start);
+    // One line feed between blocks.
+    for (b.blocks[1..], b.blocks[0 .. b.blocks.len - 1]) |next, prev| {
+        try testing.expectEqual(prev.end + 1, next.start);
+        try testing.expectEqual('\n', b.text[prev.end]);
+    }
 }

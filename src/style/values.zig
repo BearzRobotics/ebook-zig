@@ -198,6 +198,9 @@ fn quantity(v: css.Value, units: Units, depth: u32) ?Quantity {
                 return .{ .em = t.number * each, .has_em = true };
             },
             .ident => {
+                // `pi`, `e`, `infinity` and the rest are numbers only inside a
+                // math function (CSS Values 4 §10.7); the callers ask at depth 0.
+                if (depth == 0) return null;
                 if (std.ascii.eqlIgnoreCase(t.value, "pi")) return .{ .number = std.math.pi };
                 if (std.ascii.eqlIgnoreCase(t.value, "e")) return .{ .number = std.math.e };
                 if (std.ascii.eqlIgnoreCase(t.value, "nan")) return .{ .number = std.math.nan(f64) };

@@ -84,6 +84,7 @@ test {
     _ = mobi.kf8;
     _ = playback;
     _ = @import("position_test.zig");
+    _ = @import("style/style_test.zig");
     _ = comic;
     _ = rar;
     _ = sevenz;

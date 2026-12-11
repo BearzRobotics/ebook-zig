@@ -336,6 +336,19 @@ fn ident(v: css.Value) ?[]const u8 {
 
 pub fn enumValue(comptime E: type, v: css.Value) ?E {
     const k = ident(v) orelse return null;
+    // Values the property accepts under other names (CSS-18). The SVG 1.1 ones
+    // are optional, and compute to these (CSS Writing Modes 3 §3.2.1.1); the
+    // `-webkit-` and `-moz-` ones are the old names of Blink's and WebKit's
+    // `isolate` and the like.
+    if (E == WritingMode) {
+        if (word(v, &.{ "lr", "lr-tb", "rl", "rl-tb" })) return .horizontal_tb;
+        if (word(v, &.{ "tb", "tb-rl" })) return .vertical_rl;
+    }
+    if (E == UnicodeBidi) {
+        if (word(v, &.{ "-webkit-isolate", "-moz-isolate" })) return .isolate;
+        if (word(v, &.{"-webkit-isolate-override"})) return .isolate_override;
+        if (word(v, &.{"-webkit-plaintext"})) return .plaintext;
+    }
     inline for (std.enums.values(E)) |e| {
         if (is(k, @tagName(e))) return e;
     }

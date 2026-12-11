@@ -778,6 +778,7 @@ test "page lists and landmarks are held to the rules of the contents" {
         .{ "", 0 },
         .{ "<nav epub:type='page-list'><ol><li><a href='nav.xhtml#h'>1</a></li></ol></nav>", 0 },
         .{ "<nav epub:type='landmarks'><ol><li><a epub:type='bodymatter' href='nav.xhtml#h'>Start</a></li></ol></nav>", 0 },
+        .{ "<nav epub:type='landmarks'><ol><li><a epub:type='toc' href='#h'>Contents</a></li></ol></nav>", 0 },
         .{ "<nav epub:type='page-list'><ol><li><a href='nav.xhtml#h'></a></li></ol></nav>", 1 },
         .{ "<nav epub:type='landmarks'><ol><li><a epub:type='bodymatter' href='nav.xhtml#h'></a></li></ol></nav>", 1 },
         .{ "<nav epub:type='landmarks'><ol><li><a href='nav.xhtml#h'>Start</a></li></ol></nav>", 1 },

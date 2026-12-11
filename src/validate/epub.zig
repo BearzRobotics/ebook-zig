@@ -1127,8 +1127,10 @@ const Checker = struct {
             const rule: validate.Rule = if (n.source == .ncx) .ncx else .navigation_document;
             if (n.toc.len == 0) try k.add(rule, k.pkg.path, "no table of contents");
             try k.labels(rule, n.toc);
-            try k.labels(rule, n.page_list);
-            try k.labels(rule, n.landmarks);
+            // Their links may point into the navigation document itself, so
+            // only the text of each entry is looked at.
+            try k.labelsOnly(rule, n.page_list);
+            try k.labelsOnly(rule, n.landmarks);
             if (rule == .navigation_document) try k.landmarkTypes(n.landmarks);
         }
         try k.ncxDocument();
@@ -1337,6 +1339,13 @@ const Checker = struct {
         for (nodes) |n| {
             if (n.kind.len == 0) try k.add(.navigation_document, k.pkg.path, "landmarks entry without epub:type");
             try k.landmarkTypes(n.children);
+        }
+    }
+
+    fn labelsOnly(k: *Checker, rule: validate.Rule, nodes: []const nav.Node) OOM!void {
+        for (nodes) |n| {
+            if (rule == .navigation_document and n.label.len == 0) try k.add(rule, k.pkg.path, "entry without text");
+            try k.labelsOnly(rule, n.children);
         }
     }
 

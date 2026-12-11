@@ -25,6 +25,7 @@ const Error = diagnostics.Error;
 const Limits = @import("../../limits.zig").Limits;
 const xmldoc = @import("../../xmldoc.zig");
 const package = @import("package.zig");
+const fold = @import("../../unicode/fold.zig");
 
 pub const path = "META-INF/encryption.xml";
 pub const container_ns = "urn:oasis:names:tc:opendocument:xmlns:container";
@@ -56,6 +57,9 @@ pub const Encryption = struct {
     entries: []const Entry,
     /// The entry that counts for each listed path.
     by_path: std.StringHashMapUnmanaged(u32) = .empty,
+    /// The same by the path in Unicode normalization form D, for the names
+    /// that are not ASCII.
+    by_normal: std.StringHashMapUnmanaged(u32) = .empty,
 
     pub fn deinit(e: *Encryption) void {
         e.arena.deinit();
@@ -67,6 +71,21 @@ pub const Encryption = struct {
     /// its entries says so.
     pub fn find(e: *const Encryption, p: []const u8) ?*const Entry {
         return &e.entries[e.by_path.get(p) orelse return null];
+    }
+
+    /// Like `find`, but a path spelled in another Unicode normalization form
+    /// (precomposed against decomposed) than the one in `encryption.xml` is
+    /// found too. `gpa` is for temporary storage. A name the archive keeps in
+    /// one form and `encryption.xml` in another must not be taken for
+    /// unprotected.
+    pub fn findNormalized(e: *const Encryption, gpa: mem.Allocator, p: []const u8) mem.Allocator.Error!?*const Entry {
+        if (e.find(p)) |entry| return entry;
+        for (p) |c| {
+            if (c >= 0x80) break;
+        } else return null;
+        const form_d = try fold.nfdUtf8(gpa, p);
+        defer gpa.free(form_d);
+        return &e.entries[e.by_normal.get(form_d) orelse return null];
     }
 
     /// How the resource at archive path `p` is protected; null if it is not listed.
@@ -120,7 +139,16 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, limits: Limits, diag: ?*Diag
         // A resource listed more than once is protected if any entry says so.
         if (!slot.found_existing or entry.kind == .protected) slot.value_ptr.* = @intCast(i);
     }
-    return .{ .arena = arena, .entries = entries.items, .by_path = by_path };
+    var by_normal: std.StringHashMapUnmanaged(u32) = .empty;
+    for (entries.items, 0..) |entry, i| {
+        const resource = entry.resource orelse continue;
+        for (resource) |c| {
+            if (c >= 0x80) break;
+        } else continue;
+        const slot = try by_normal.getOrPut(a, try fold.nfdUtf8(a, resource));
+        if (!slot.found_existing or entry.kind == .protected) slot.value_ptr.* = @intCast(i);
+    }
+    return .{ .arena = arena, .entries = entries.items, .by_path = by_path, .by_normal = by_normal };
 }
 
 const testing = std.testing;

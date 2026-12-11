@@ -99,6 +99,14 @@ pub const Epub = struct {
             defer gpa.free(bytes);
             return try nav.parseNavDocument(gpa, bytes, item.location.archive, e.archive.limits, diag);
         }
+        return e.ncxNavigation(gpa, diag);
+    }
+
+    /// The NCX named by `spine@toc`; null if the package names none. Used by
+    /// `navigation`, and as the fallback when a navigation document cannot be
+    /// read.
+    pub fn ncxNavigation(e: *Epub, gpa: mem.Allocator, diag: ?*Diagnostic) Error!?nav.Navigation {
+        const pkg = &e.package;
         if (pkg.spine_toc.len != 0) {
             if (pkg.findItem(pkg.spine_toc)) |item| {
                 const bytes = try e.readItem(gpa, item, diag);
@@ -144,7 +152,8 @@ pub const Epub = struct {
                 return error.EntryNotFound;
             },
         };
-        const listed = if (e.encryption) |*enc| enc.find(path) else null;
+        // `encryption.xml`, the manifest and the archive may spell the name in different Unicode normalization forms.
+        const listed = if (e.encryption) |*enc| try enc.findNormalized(gpa, path) else null;
         if (listed) |l| if (l.kind == .protected) {
             Diagnostic.report(diag, .epub_resource_protected, path, null);
             return error.Unsupported;
@@ -372,4 +381,98 @@ test "failures free everything (leak-checked) and say why" {
         } else |err| try testing.expectEqual(error.OutOfMemory, err);
     }
     try testing.expect(i > 5);
+}
+
+const unit_container = "<container xmlns='urn:oasis:names:tc:opendocument:xmlns:container'><rootfiles><rootfile full-path='content.opf' media-type='application/oebps-package+xml'/></rootfiles></container>";
+const unit_identifier = "<metadata xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:identifier id='id'>urn:uuid:12345678-1234-5678-9abc-def012345678</dc:identifier></metadata>";
+
+test "font de-obfuscation against fixed vectors" {
+    // Independent of `obfuscation.apply`: zero bytes are stored, so what is
+    // read is the key stream. Keys and digests computed with Python's hashlib:
+    //   idpf:  SHA-1("urn:uuid:12345678-1234-5678-9abc-def012345678"), repeated over 1040 bytes
+    //   adobe: the UUID's 16 bytes, repeated over 1024 bytes
+    const enc_xml =
+        \\<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+        \\<enc:EncryptedData><enc:EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/><enc:CipherData><enc:CipherReference URI="i.otf"/></enc:CipherData></enc:EncryptedData>
+        \\<enc:EncryptedData><enc:EncryptionMethod Algorithm="http://ns.adobe.com/pdf/enc#RC"/><enc:CipherData><enc:CipherReference URI="a.otf"/></enc:CipherData></enc:EncryptedData>
+        \\</encryption>
+    ;
+    const opf_fonts = "<package xmlns='http://www.idpf.org/2007/opf' version='3.0' unique-identifier='id'>" ++ unit_identifier ++
+        "<manifest><item id='i' href='i.otf' media-type='font/otf'/><item id='a' href='a.otf' media-type='font/otf'/></manifest><spine/></package>";
+    const zeros: [1100]u8 = @splat(0);
+    const file = try zip.testArchive(&.{
+        .{ .name = "mimetype", .data = ocf.mimetype_content },
+        .{ .name = "META-INF/container.xml", .data = unit_container },
+        .{ .name = "META-INF/encryption.xml", .data = enc_xml },
+        .{ .name = "content.opf", .data = opf_fonts },
+        .{ .name = "i.otf", .data = &zeros },
+        .{ .name = "a.otf", .data = &zeros },
+    });
+    defer testing.allocator.free(file);
+    var epub = try Epub.open(testing.allocator, file, .{}, null);
+    defer epub.deinit();
+    const want = [_]struct { []const u8, []const u8 }{
+        .{ "\xe5\xf8\x3f\xa7\xd1\x49\x01\x86\x11\x90\x28\xa5\xd1\xdf\xaf\xf7\xad\x2c\x39\xf5", "da19c27c81c5f47a51fbc2183a1f2f34962496d0db6eb31e44b935374856d1b2" },
+        .{ "\x12\x34\x56\x78\x12\x34\x56\x78\x9a\xbc\xde\xf0\x12\x34\x56\x78\x12\x34\x56\x78", "930cf4cccfbd2b2ab37b20e709c3d2f1037cf3afec896116df404d8274965b5a" },
+    };
+    for (want, 0..) |w, i| {
+        const font = try epub.readItem(testing.allocator, &epub.package.items[i], null);
+        defer testing.allocator.free(font);
+        try testing.expectEqualSlices(u8, w[0], font[0..20]);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(font, &digest, .{});
+        try testing.expectEqualStrings(w[1], &std.fmt.bytesToHex(digest, .lower));
+    }
+}
+
+test "encryption.xml is matched whatever normalization form names are in" {
+    // The manifest says é precomposed; the archive and encryption.xml say e + U+0301.
+    const enc_xml =
+        \\<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+        \\<enc:EncryptedData><enc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/><enc:CipherData><enc:CipherReference URI="cafe%CC%81.xhtml"/></enc:CipherData></enc:EncryptedData>
+        \\<enc:EncryptedData><enc:EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/><enc:CipherData><enc:CipherReference URI="fonte%CC%81.otf"/></enc:CipherData></enc:EncryptedData>
+        \\</encryption>
+    ;
+    const opf_nfc = "<package xmlns='http://www.idpf.org/2007/opf' version='3.0' unique-identifier='id'>" ++ unit_identifier ++
+        "<manifest><item id='c' href='caf%C3%A9.xhtml' media-type='application/xhtml+xml'/><item id='f' href='font%C3%A9.otf' media-type='font/otf'/></manifest><spine/></package>";
+    const zeros: [1100]u8 = @splat(0);
+    const file = try zip.testArchive(&.{
+        .{ .name = "mimetype", .data = ocf.mimetype_content },
+        .{ .name = "META-INF/container.xml", .data = unit_container },
+        .{ .name = "META-INF/encryption.xml", .data = enc_xml },
+        .{ .name = "content.opf", .data = opf_nfc },
+        .{ .name = "cafe\u{301}.xhtml", .data = "CIPHERTEXT" },
+        .{ .name = "fonte\u{301}.otf", .data = &zeros },
+    });
+    defer testing.allocator.free(file);
+    var epub = try Epub.open(testing.allocator, file, .{}, null);
+    defer epub.deinit();
+    var d: Diagnostic = .{};
+    try testing.expectError(error.Unsupported, epub.readItem(testing.allocator, &epub.package.items[0], &d));
+    try testing.expectEqual(diagnostics.Code.epub_resource_protected, d.code.?);
+    // The obfuscated font is restored too: not returned as it is stored.
+    const font = try epub.readItem(testing.allocator, &epub.package.items[1], null);
+    defer testing.allocator.free(font);
+    try testing.expectEqualSlices(u8, "\xe5\xf8\x3f\xa7", font[0..4]);
+}
+
+test "a navigation document that cannot be read falls back to the NCX" {
+    const opf_both = "<package xmlns='http://www.idpf.org/2007/opf' version='3.0'><manifest><item id='n' href='nav.xhtml' media-type='application/xhtml+xml' properties='nav'/><item id='ncx' href='toc.ncx' media-type='application/x-dtbncx+xml'/></manifest><spine toc='ncx'/></package>";
+    const ncx = "<ncx xmlns='http://www.daisy.org/z3986/2005/ncx/'><navMap><navPoint><navLabel><text>C</text></navLabel><content src='#top'/></navPoint></navMap></ncx>";
+    const file = try zip.testArchive(&.{
+        .{ .name = "mimetype", .data = ocf.mimetype_content },
+        .{ .name = "META-INF/container.xml", .data = unit_container },
+        .{ .name = "content.opf", .data = opf_both },
+        .{ .name = "nav.xhtml", .data = "<html" },
+        .{ .name = "toc.ncx", .data = ncx },
+    });
+    defer testing.allocator.free(file);
+    var p = try @import("../../publication.zig").Publication.open(testing.allocator, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(@as(usize, 1), p.toc.len);
+    try testing.expectEqualStrings("C", p.toc[0].label);
+    // A reference that is only a fragment names the NCX itself.
+    try testing.expectEqualStrings("top", p.toc[0].target.?.fragment);
+    // The reason the navigation document was passed over is kept.
+    try testing.expect(p.problem != null);
 }

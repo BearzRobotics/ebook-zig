@@ -149,13 +149,28 @@ test "a FictionBook under allocation failure and mutation" {
     const random = prng.random();
     const copy = try testing.allocator.dupe(u8, book);
     defer testing.allocator.free(copy);
+    var opened: usize = 0;
+    var rejected: usize = 0;
     for (0..400) |_| {
         @memcpy(copy, book);
         for (0..random.uintLessThan(usize, 4) + 1) |_| copy[random.uintLessThan(usize, copy.len)] = random.int(u8);
-        var p = Publication.open(testing.allocator, copy, .{}, null) catch continue;
+        // Damage may make the book unreadable, but only in the ways a damaged
+        // book can fail; any other error is a fault.
+        var p = Publication.open(testing.allocator, copy, .{}, null) catch |err| switch (err) {
+            error.MalformedDocument, error.InvalidPublication, error.Unsupported, error.UnsupportedVersion, error.LimitExceeded => {
+                rejected += 1;
+                continue;
+            },
+            else => return err,
+        };
         defer p.deinit();
-        for (p.resources, 0..) |_, i| {
-            const bytes = p.read(testing.allocator, @intCast(i), null) catch continue;
+        opened += 1;
+        for (p.resources, 0..) |r, i| {
+            const bytes = p.read(testing.allocator, @intCast(i), null) catch |err| {
+                // Only a picture can be damaged inside: text is made at `open`.
+                try testing.expect(err == error.CorruptEntry and mem.startsWith(u8, r.media_type, "image/"));
+                continue;
+            };
             testing.allocator.free(bytes);
         }
         for (p.sections) |s| {
@@ -164,6 +179,8 @@ test "a FictionBook under allocation failure and mutation" {
             blocks.deinit();
         }
     }
+    // Both outcomes happen, so neither branch is dead.
+    try testing.expect(opened > 20 and rejected > 0);
 }
 
 test "loose text in a section is kept" {
@@ -184,4 +201,61 @@ test "an overlong body language is not copied into every document" {
     const document = try p.read(gpa, 1, null);
     defer gpa.free(document);
     try testing.expect(mem.indexOf(u8, document, "xxxx") == null);
+}
+
+test "an empty id is no id" {
+    const gpa = testing.allocator;
+    var p = try Publication.open(gpa, "<FictionBook><body><section id=''><title><p>T</p></title><p id=''>x</p><image href='#b' id=''/></section></body><binary id='b' content-type='image/png'>iVBO</binary></FictionBook>", .{}, null);
+    defer p.deinit();
+    const text = try p.read(gpa, 0, null);
+    defer gpa.free(text);
+    try testing.expect(mem.indexOf(u8, text, "id=\"\"") == null);
+    // The generated one is the only id on the section.
+    try testing.expect(mem.indexOf(u8, text, "<section id=\"toc-1\">") != null);
+    // Well-formed output, and the table of contents leads to the section.
+    var blocks = try p.blocks(gpa, 0, null);
+    defer blocks.deinit();
+    try testing.expectEqualStrings("toc-1", p.toc[0].target.?.fragment);
+    try testing.expect(blocks.anchor("toc-1") != null);
+}
+
+test "a prefixed FictionBook is read like an unprefixed one" {
+    const gpa = testing.allocator;
+    const bytes =
+        \\<f:FictionBook xmlns:f="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">
+        \\<f:description><f:title-info><f:book-title>Prefixed</f:book-title><f:lang>en</f:lang>
+        \\<f:author><f:first-name>Ada</f:first-name><f:last-name>L</f:last-name></f:author>
+        \\<f:coverpage><f:image l:href="#c"/></f:coverpage></f:title-info>
+        \\<f:publish-info><f:publisher>Press</f:publisher></f:publish-info></f:description>
+        \\<f:body><f:section><f:title><f:p>One</f:p></f:title><f:p>x</f:p></f:section></f:body>
+        \\<f:binary id="c" content-type="image/png">iVBO</f:binary></f:FictionBook>
+    ;
+    var p = try Publication.open(gpa, bytes, .{}, null);
+    defer p.deinit();
+    try testing.expectEqualStrings("Prefixed", p.metadata.titles[0]);
+    try testing.expectEqualStrings("en", p.metadata.languages[0]);
+    try testing.expectEqualStrings("Ada L", p.metadata.contributors[0].name);
+    try testing.expectEqualStrings("Press", p.metadata.publisher);
+    try testing.expect(p.cover != null);
+    try testing.expectEqual(1, p.toc.len);
+    try testing.expectEqualStrings("One", p.toc[0].label);
+}
+
+test "a generated anchor never equals an id of the book" {
+    const gpa = testing.allocator;
+    // `toc-1` and `toc-2` are taken, in this document and in a later one.
+    const bytes = "<FictionBook><body><section><p id='toc-1'>a</p><section><title><p>Inner</p></title><p>b</p></section></section>" ++
+        "<section id='s'><title><p>T</p></title><p id='toc-2'>c</p></section></body></FictionBook>";
+    var p = try Publication.open(gpa, bytes, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(2, p.toc.len);
+    var blocks = try p.blocks(gpa, 0, null);
+    defer blocks.deinit();
+    const generated = p.toc[0].target.?.fragment;
+    try testing.expect(!mem.eql(u8, generated, "toc-1"));
+    try testing.expect(!mem.eql(u8, generated, "toc-2"));
+    // It leads to the heading's section, not to the paragraph that has the other id.
+    const para = blocks.anchor("toc-1").?;
+    const found = blocks.anchor(generated).?;
+    try testing.expect(found != para);
 }

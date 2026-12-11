@@ -15,6 +15,7 @@ const detect = @import("detect.zig");
 const zip = @import("zip.zig");
 const block_list = @import("blocks.zig");
 const shown = @import("text.zig");
+const fold = @import("unicode/fold.zig");
 const Epub = @import("formats/epub/epub.zig").Epub;
 const package = @import("formats/epub/package.zig");
 const nav = @import("formats/epub/nav.zig");
@@ -151,6 +152,54 @@ pub const Collection = struct {
     children: []const Collection,
 };
 
+/// Resources by path. A name is looked up as written, then lower-cased, then
+/// in Unicode normalization form D, so that a link spelled differently from
+/// the file it names still leads there (as `Epub.readItem` does). Exact names
+/// win.
+const PathIndex = struct {
+    /// Exact paths, then the lower-cased ones.
+    names: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Non-ASCII paths in form D.
+    normal: std.StringHashMapUnmanaged(u32) = .empty,
+
+    /// Keys are allocated from `a`, which must outlive the index.
+    fn build(a: mem.Allocator, resources: []const Resource) mem.Allocator.Error!PathIndex {
+        var index: PathIndex = .{};
+        for ([_]bool{ false, true }) |folded| {
+            for (resources, 0..) |r, i| {
+                if (!r.local) continue;
+                const key = if (folded) try std.ascii.allocLowerString(a, r.path) else r.path;
+                const slot = try index.names.getOrPut(a, key);
+                if (!slot.found_existing) slot.value_ptr.* = @intCast(i);
+            }
+        }
+        for (resources, 0..) |r, i| {
+            if (!r.local or isAscii(r.path)) continue;
+            const slot = try index.normal.getOrPut(a, try fold.nfdUtf8(a, r.path));
+            if (!slot.found_existing) slot.value_ptr.* = @intCast(i);
+        }
+        return index;
+    }
+
+    fn find(index: *const PathIndex, path: []const u8) ?u32 {
+        if (index.names.get(path)) |i| return i;
+        // Room for the longest path and its copies.
+        var buffer: [32 * package.max_path_bytes]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+        const a = fixed.allocator();
+        const lower = std.ascii.allocLowerString(a, path) catch return null;
+        if (index.names.get(lower)) |i| return i;
+        if (isAscii(path)) return null;
+        const form_d = fold.nfdUtf8(a, path) catch return null;
+        return index.normal.get(form_d);
+    }
+
+    fn isAscii(s: []const u8) bool {
+        for (s) |c| if (c >= 0x80) return false;
+        return true;
+    }
+};
+
 pub const Publication = struct {
     arena: std.heap.ArenaAllocator,
     format: Format,
@@ -176,8 +225,8 @@ pub const Publication = struct {
     /// A MOBI book's text, converted and cut up at `open`; its parts are the
     /// first resources. Empty if it could not be converted.
     mobi_parts: []const []const u8 = &.{},
-    /// Resource index by path, and by lower-cased path.
-    by_path: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Resource index by path, by lower-cased path and by normalized path.
+    by_path: PathIndex = .{},
     /// Why navigation or part of the reading order is missing, if it could not
     /// be read; `open` does not fail for that.
     problem: ?Diagnostic,
@@ -332,15 +381,7 @@ pub const Publication = struct {
             if (section_of[d] == null) section_of[d] = @intCast(i);
         };
         p.section_of = section_of;
-        for ([_]bool{ false, true }) |folded| {
-            // Exact names first, so that they win.
-            for (p.resources, 0..) |r, i| {
-                if (!r.local) continue;
-                const key = if (folded) try std.ascii.allocLowerString(arena.allocator(), r.path) else r.path;
-                const slot = try p.by_path.getOrPut(arena.allocator(), key);
-                if (!slot.found_existing) slot.value_ptr.* = @intCast(i);
-            }
-        }
+        p.by_path = try PathIndex.build(arena.allocator(), p.resources);
         // One pass for every format, so that no string is forgotten.
         const clean_arena = arena.allocator();
         const description = try shown.clean(clean_arena, p.metadata.description, .many);
@@ -358,14 +399,17 @@ pub const Publication = struct {
 
     /// What a reference in `resources[base]` (an `href` or `src`) leads to, the
     /// same way for every format. Null for a remote or `data:` URL, and for
-    /// anything the publication does not have. The fragment is part of `href`.
-    pub fn resolve(p: *const Publication, base: u32, href: []const u8) ?Target {
+    /// anything the publication does not have. The fragment is part of `href`
+    /// and is returned as written, percent escapes included; the fragments of
+    /// `toc`, `landmarks` and the like are decoded.
+    pub fn resolve(p: *const Publication, base: u32, href_raw: []const u8) ?Target {
         if (base >= p.resources.len) return null;
+        const href = mem.trim(u8, href_raw, " \t\r\n\x0c");
         const hash = mem.indexOfScalar(u8, href, '#');
         const fragment = if (hash) |h| href[h + 1 ..] else "";
         var index = base;
         if (hash != 0) {
-            // Room for the longest path and its lower-cased copy.
+            // Room for the decoded and the resolved path.
             var buffer: [8 * package.max_path_bytes]u8 = undefined;
             var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
             const a = fixed.allocator();
@@ -373,10 +417,7 @@ pub const Publication = struct {
             const dir = from[0 .. mem.lastIndexOfScalar(u8, from, '/') orelse 0];
             const location = package.resolveHref(a, dir, href) catch return null;
             if (location != .archive) return null;
-            index = p.by_path.get(location.archive) orelse blk: {
-                const lower = std.ascii.allocLowerString(a, location.archive) catch return null;
-                break :blk p.by_path.get(lower) orelse return null;
-            };
+            index = p.by_path.find(location.archive) orelse return null;
         }
         const section = p.section_of[index];
         return .{ .resource = index, .fragment = fragment, .section = section };
@@ -505,6 +546,8 @@ const Builder = struct {
     paths: std.StringHashMapUnmanaged(u32) = .empty,
     /// First section that shows each resource.
     shown_in: []?u32 = &.{},
+    /// Built when a path is not found exactly.
+    loose: ?PathIndex = null,
 
     const OOM = mem.Allocator.Error;
 
@@ -554,9 +597,16 @@ const Builder = struct {
         if (b.shown_in[r] == null) b.shown_in[r] = @intCast(section);
     }
 
+    /// The target of a reference in the package or navigation. Its fragment is
+    /// percent-decoded, so that it equals the `id` it names (RFC 3986 §2.1;
+    /// fragments are UTF-8 in EPUB 3.3 §3.4.4 and HTML).
     fn target(b: *Builder, path: ?[]const u8, fragment: []const u8) OOM!?Target {
-        const r = b.paths.get(path orelse return null) orelse return null;
-        return .{ .resource = r, .fragment = try b.dupe(fragment), .section = b.shown_in[r] };
+        const wanted = path orelse return null;
+        const r = b.paths.get(wanted) orelse blk: {
+            if (b.loose == null) b.loose = try PathIndex.build(b.a, b.p.resources);
+            break :blk b.loose.?.find(wanted) orelse return null;
+        };
+        return .{ .resource = r, .fragment = try percentDecode(b.a, fragment), .section = b.shown_in[r] };
     }
 
     /// Records why something is missing; the first reason is kept.
@@ -718,7 +768,13 @@ const Builder = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => blk: {
                 b.note(diag);
-                break :blk null;
+                // A navigation document that cannot be read: the NCX, if the
+                // package has one, still gives a table of contents.
+                var again: Diagnostic = .{};
+                break :blk e.ncxNavigation(b.gpa, &again) catch |ncx_err| switch (ncx_err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
             },
         };
         if (navigation) |*n| {
@@ -733,12 +789,12 @@ const Builder = struct {
     }
 
     fn collections(b: *Builder, pkg: *const package.Package, from: []const package.Collection) OOM![]const Collection {
-        const base = if (mem.lastIndexOfScalar(u8, pkg.path, '/')) |i| pkg.path[0..i] else "";
         const out = try b.a.alloc(Collection, from.len);
         for (from, out) |c, *o| {
             var targets: std.ArrayList(Target) = .empty;
-            for (c.links) |href| {
-                const path: ?[]const u8 = switch (try package.resolveHref(b.a, base, href)) {
+            for (c.links) |link| {
+                const href = mem.trim(u8, link, " \t\r\n\x0c");
+                const path: ?[]const u8 = switch (try package.resolveRef(b.a, pkg.path, href)) {
                     .archive => |p| p,
                     .remote, .invalid => null,
                 };
@@ -772,17 +828,17 @@ const Builder = struct {
 
     /// The EPUB 2 `guide`, used as landmarks.
     fn guide(b: *Builder, pkg: *const package.Package) OOM!void {
-        const base = if (mem.lastIndexOfScalar(u8, pkg.path, '/')) |i| pkg.path[0..i] else "";
         const out = try b.a.alloc(Node, pkg.guide.len);
         for (pkg.guide, out) |ref, *node| {
-            const path: ?[]const u8 = switch (try package.resolveHref(b.a, base, ref.href)) {
+            const href = mem.trim(u8, ref.href, " \t\r\n\x0c");
+            const path: ?[]const u8 = switch (try package.resolveRef(b.a, pkg.path, href)) {
                 .archive => |path| path,
                 .remote, .invalid => null,
             };
-            const hash = mem.indexOfScalar(u8, ref.href, '#');
+            const hash = mem.indexOfScalar(u8, href, '#');
             node.* = .{
                 .label = try b.dupe(if (ref.title.len != 0) ref.title else ref.type),
-                .target = try b.target(path, if (hash) |h| ref.href[h + 1 ..] else ""),
+                .target = try b.target(path, if (hash) |h| href[h + 1 ..] else ""),
             };
         }
         b.p.landmarks = out;
@@ -1303,8 +1359,34 @@ fn element(text: []const u8, name: []const u8) ?[]const u8 {
 
 /// `value` with every string in it free of control characters. Recursion
 /// follows the contents tree, which is at most `max_toc_depth` deep.
+/// `s` with its `%XX` escapes decoded. If that is not valid UTF-8, or an
+/// escape is incomplete, `s` itself: it is then not an escaped id.
+fn percentDecode(a: mem.Allocator, s: []const u8) mem.Allocator.Error![]const u8 {
+    if (mem.indexOfScalar(u8, s, '%') == null) return a.dupe(u8, s);
+    const out = try a.alloc(u8, s.len);
+    errdefer a.free(out);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) : (n += 1) {
+        if (s[i] == '%') {
+            if (i + 2 >= s.len) return a.dupe(u8, s);
+            const hi = std.fmt.charToDigit(s[i + 1], 16) catch return a.dupe(u8, s);
+            const lo = std.fmt.charToDigit(s[i + 2], 16) catch return a.dupe(u8, s);
+            out[n] = hi * 16 + lo;
+            i += 3;
+        } else {
+            out[n] = s[i];
+            i += 1;
+        }
+    }
+    if (!std.unicode.utf8ValidateSlice(out[0..n])) return a.dupe(u8, s);
+    return a.realloc(out, n) catch out[0..n];
+}
+
 fn scrub(a: mem.Allocator, value: anytype) mem.Allocator.Error!@TypeOf(value) {
     const T = @TypeOf(value);
+    // A fragment is compared with ids, which are as written.
+    if (T == Target) return value;
     if (T == []const u8) return shown.clean(a, value, .one);
     switch (@typeInfo(T)) {
         .pointer => |pointer| {

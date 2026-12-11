@@ -196,7 +196,7 @@ const Builder = struct {
         var it = root.elements();
         while (it.next()) |el| {
             if (!mem.eql(u8, el.name.local, "binary")) continue;
-            const id = el.attr("id") orelse continue;
+            const id = idOf(el) orelse continue;
             if (b.pictures.items.len == b.limits.max_package_entries) return b.tooMany();
             const slot = try b.picture_ids.getOrPut(b.a, try b.a.dupe(u8, id));
             if (slot.found_existing) continue;
@@ -209,7 +209,7 @@ const Builder = struct {
                 .base64 = try b.a.dupe(u8, try xmldoc.ownText(b.a, el)),
             });
         }
-        if (root.child("description")) |d| try b.description(d);
+        if (childOf(root, "description")) |d| try b.description(d);
 
         var plans: std.ArrayList(Plan) = .empty;
         var main = true;
@@ -262,7 +262,7 @@ const Builder = struct {
 
     /// Recursion is bounded by the XML depth limit, here and below.
     fn index(b: *Builder, el: *const Element, place: Place) OOM!void {
-        if (el.attr("id")) |id| {
+        if (idOf(el)) |id| {
             const slot = try b.ids.getOrPut(b.a, id);
             if (!slot.found_existing) {
                 slot.key_ptr.* = try b.a.dupe(u8, id);
@@ -315,17 +315,21 @@ const Builder = struct {
 
     fn section(b: *Builder, el: *const Element, depth: u32, parent: ?u32) Error!void {
         // A note is a section of the notes body, however deep its siblings go.
-        const title = el.child("title");
-        const note = b.notes != null and el.attr("id") != null;
+        const title = childOf(el, "title");
+        const note = b.notes != null and idOf(el) != null;
         try b.raw(if (note) "<aside" else "<section");
         if (note) try b.raw(if (b.notes.? == .footnote) " epub:type=\"footnote\"" else " epub:type=\"endnote\"");
         try b.common(el);
-        var anchor: []const u8 = el.attr("id") orelse "";
+        var anchor: []const u8 = idOf(el) orelse "";
         // The contents list what has a title, outside the notes.
         const listed = title != null and b.notes == null;
         if (listed and anchor.len == 0) {
-            b.made_ids += 1;
-            anchor = try std.fmt.allocPrint(b.a, "toc-{d}", .{b.made_ids});
+            // Not an id the book has.
+            while (true) {
+                b.made_ids += 1;
+                anchor = try std.fmt.allocPrint(b.a, "toc-{d}", .{b.made_ids});
+                if (!b.ids.contains(anchor)) break;
+            }
             try b.raw(" id=\"");
             try b.raw(anchor);
             try b.raw("\"");
@@ -372,7 +376,7 @@ const Builder = struct {
             if (!first) try b.raw("<br/>");
             first = false;
             if (mem.eql(u8, line.name.local, "empty-line")) continue;
-            if (line.attr("id")) |id| {
+            if (idOf(line)) |id| {
                 try b.raw("<span id=\"");
                 try b.escaped(id);
                 try b.raw("\"></span>");
@@ -382,12 +386,12 @@ const Builder = struct {
         try b.raw("</h");
         try b.out.append(b.a, '0' + level);
         try b.raw(">");
-        return el.attr("id") orelse "";
+        return idOf(el) orelse "";
     }
 
     /// `id` and `xml:lang`.
     fn common(b: *Builder, el: *const Element) OOM!void {
-        if (el.attr("id")) |id| {
+        if (idOf(el)) |id| {
             try b.raw(" id=\"");
             try b.escaped(id);
             try b.raw("\"");
@@ -484,7 +488,7 @@ const Builder = struct {
         try b.raw("\" alt=\"");
         try b.escaped(el.attr("alt") orelse "");
         try b.raw("\"");
-        if (el.attr("id")) |own| {
+        if (idOf(el)) |own| {
             try b.raw(" id=\"");
             try b.escaped(own);
             try b.raw("\"");
@@ -548,7 +552,7 @@ const Builder = struct {
     }
 
     fn childText(b: *Builder, el: *const Element, name: []const u8) OOM![]const u8 {
-        const found = el.child(name) orelse return "";
+        const found = childOf(el, name) orelse return "";
         return b.plain(found, " ");
     }
 
@@ -577,12 +581,12 @@ const Builder = struct {
         const info = &b.info;
         var people: std.ArrayList(Person) = .empty;
         var genres: std.ArrayList([]const u8) = .empty;
-        if (el.child("title-info")) |title| {
+        if (childOf(el, "title-info")) |title| {
             info.title = try b.childText(title, "book-title");
             info.language = try b.childText(title, "lang");
-            if (title.child("annotation")) |a| info.description = try b.plain(a, "\n");
-            if (title.child("date")) |d| info.date = try b.a.dupe(u8, d.attr("value") orelse try b.plain(d, " "));
-            if (title.child("sequence")) |s| {
+            if (childOf(title, "annotation")) |a| info.description = try b.plain(a, "\n");
+            if (childOf(title, "date")) |d| info.date = try b.a.dupe(u8, d.attr("value") orelse try b.plain(d, " "));
+            if (childOf(title, "sequence")) |s| {
                 info.series = try b.a.dupe(u8, s.attr("name") orelse "");
                 info.series_number = try b.a.dupe(u8, s.attr("number") orelse "");
             }
@@ -596,22 +600,36 @@ const Builder = struct {
                     try genres.append(b.a, try b.plain(child, " "));
                 }
             }
-            if (title.child("coverpage")) |cover| if (cover.child("image")) |img| {
+            if (childOf(title, "coverpage")) |cover| if (childOf(cover, "image")) |img| {
                 const href = hrefOf(img);
                 if (mem.startsWith(u8, href, "#")) b.cover = b.picture_ids.get(href[1..]);
             };
         }
-        if (el.child("publish-info")) |publish| {
+        if (childOf(el, "publish-info")) |publish| {
             info.publisher = try b.childText(publish, "publisher");
             info.identifier = try b.childText(publish, "isbn");
         }
         if (info.identifier.len == 0) {
-            if (el.child("document-info")) |d| info.identifier = try b.childText(d, "id");
+            if (childOf(el, "document-info")) |d| info.identifier = try b.childText(d, "id");
         }
         info.people = people.items;
         info.genres = genres.items;
     }
 };
+
+/// The first child element named `local`, whatever prefix the file gives the
+/// FictionBook namespace (the rest of this module matches local names too).
+fn childOf(el: *const Element, local: []const u8) ?*const Element {
+    var it = el.elements();
+    while (it.next()) |c| if (mem.eql(u8, c.name.local, local)) return c;
+    return null;
+}
+
+/// `id`, if it is not empty: `id=""` is no id (the schema's type is xs:ID).
+fn idOf(el: *const Element) ?[]const u8 {
+    const id = el.attr("id") orelse return null;
+    return if (id.len == 0) null else id;
+}
 
 fn partName(a: mem.Allocator, number: u32) OOM![]const u8 {
     return std.fmt.allocPrint(a, "part{d:0>4}.xhtml", .{number});

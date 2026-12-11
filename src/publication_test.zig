@@ -282,6 +282,15 @@ test "several threads may read one publication" {
             testing.allocator.free(expected);
         }
         for (expected, 0..) |*e, i| e.* = p.read(testing.allocator, @intCast(i), null) catch null;
+        // The expectations are known, not whatever `read` gave: names that
+        // normalization or case reach must be found, names it cannot must not.
+        if (file.ptr == epub_file.ptr) {
+            try testing.expectEqualStrings(nav_doc, expected[0].?);
+            try testing.expectEqualStrings("p {}", expected[1].?);
+            try testing.expect(expected[2] == null);
+        } else {
+            try testing.expect(expected.len > 0 and expected[0] != null);
+        }
 
         var failed: std.atomic.Value(bool) = .init(false);
         var threads: [4]std.Thread = undefined;
@@ -342,4 +351,74 @@ test "references resolve and covers are found" {
     try testing.expectEqual(null, p.resolve(99, "#a"));
     const long: [20000]u8 = @splat('a');
     try testing.expectEqual(null, p.resolve(0, &long));
+}
+
+const link_package = "<package xmlns='http://www.idpf.org/2007/opf' version='3.0'><metadata/><manifest>" ++
+    "<item id='n' href='nav.xhtml' media-type='application/xhtml+xml' properties='nav'/>" ++
+    "<item id='c' href='c.xhtml' media-type='application/xhtml+xml'/>" ++
+    "<item id='e' href='caf%C3%A9.xhtml' media-type='application/xhtml+xml'/></manifest><spine><itemref idref='c'/></spine>" ++
+    "<guide><reference type='text' title='Start' href=' c.xhtml#%C3%A9 '/></guide></package>";
+
+fn linkEpub(nav_bytes: []const u8) ![]u8 {
+    return zip.testArchive(&.{
+        .{ .name = "mimetype", .data = "application/epub+zip" },
+        .{ .name = "META-INF/container.xml", .data = container },
+        .{ .name = "p.opf", .data = link_package },
+        .{ .name = "nav.xhtml", .data = nav_bytes },
+        .{ .name = "c.xhtml", .data = "<html xmlns='http://www.w3.org/1999/xhtml'/>" },
+        .{ .name = "caf\u{e9}.xhtml", .data = "<html xmlns='http://www.w3.org/1999/xhtml'/>" },
+    });
+}
+
+test "navigation links: bare fragments, escapes, spellings and entities" {
+    const navigation =
+        \\<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+        \\<nav epub:type="toc"><ol>
+        \\<li><a href="#toc">Contents&nbsp;page</a></li>
+        \\<li><a href="c.xhtml#%C3%A9t%C3%A9">Escaped</a></li>
+        \\<li><a href="c.xhtml#a%zz">Not an escape</a></li>
+        \\<li><a href="cafe%CC%81.xhtml">Decomposed</a></li>
+        \\<li><a href="caf%C3%A9.xhtml">Precomposed</a></li>
+        \\<li><a href="C.xhtml">Other case</a></li>
+        \\<li><a href="c.xhtml#a&#x85;b">Control in id</a></li>
+        \\</ol></nav>
+        \\<nav epub:type="landmarks"><ol><li><a epub:type="toc" href="#toc">Contents</a></li></ol></nav>
+        \\</body></html>
+    ;
+    const file = try linkEpub(navigation);
+    defer testing.allocator.free(file);
+    var p = try Publication.open(testing.allocator, file, .{}, null);
+    defer p.deinit();
+    try testing.expect(p.problem == null);
+    try testing.expectEqual(7, p.toc.len);
+    try testing.expectEqualStrings("Contents\u{a0}page", p.toc[0].label);
+    try testing.expectEqual(0, p.toc[0].target.?.resource);
+    try testing.expectEqualStrings("toc", p.toc[0].target.?.fragment);
+    try testing.expectEqual(1, p.toc[1].target.?.resource);
+    try testing.expectEqualStrings("\u{e9}t\u{e9}", p.toc[1].target.?.fragment);
+    try testing.expectEqualStrings("a%zz", p.toc[2].target.?.fragment);
+    // Both spellings of the name reach the one file.
+    try testing.expectEqual(2, p.toc[3].target.?.resource);
+    try testing.expectEqual(2, p.toc[4].target.?.resource);
+    try testing.expectEqual(1, p.toc[5].target.?.resource);
+    // Fragments are not cleaned of control characters: they must equal the id.
+    try testing.expectEqualStrings("a\u{85}b", p.toc[6].target.?.fragment);
+    try testing.expectEqual(1, p.landmarks.len);
+    try testing.expectEqual(0, p.landmarks[0].target.?.resource);
+    try testing.expectEqualStrings("toc", p.landmarks[0].target.?.fragment);
+
+    // `resolve` accepts the same spellings and gives the fragment as written.
+    try testing.expectEqual(2, p.resolve(1, "cafe%CC%81.xhtml").?.resource);
+    try testing.expectEqual(1, p.resolve(2, "C.xhtml#%C3%A9").?.resource);
+    try testing.expectEqualStrings("%C3%A9", p.resolve(2, "C.xhtml#%C3%A9").?.fragment);
+}
+
+test "the EPUB 2 guide is trimmed and its fragments decoded" {
+    const file = try linkEpub("<html xmlns='http://www.w3.org/1999/xhtml' xmlns:epub='http://www.idpf.org/2007/ops'><body><nav epub:type='toc'><ol><li><a href='c.xhtml'>C</a></li></ol></nav></body></html>");
+    defer testing.allocator.free(file);
+    var p = try Publication.open(testing.allocator, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(1, p.landmarks.len);
+    try testing.expectEqual(1, p.landmarks[0].target.?.resource);
+    try testing.expectEqualStrings("\u{e9}", p.landmarks[0].target.?.fragment);
 }

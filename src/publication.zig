@@ -254,8 +254,17 @@ pub const Publication = struct {
             if (format != .mobi and format != .azw3) return unsupported(format, diag);
             return build(gpa, format, .{ .mobi = try Mobi.open(gpa, bytes, limits, diag) });
         }
-        // A damaged ZIP fails here, with the reason.
-        return fromArchive(gpa, try zip.Archive.open(gpa, bytes, limits, diag), diag);
+        // A damaged ZIP fails here, with the reason. A tar comic whose first
+        // member is named "PK..." is not a ZIP.
+        const archive = zip.Archive.open(gpa, bytes, limits, diag) catch |err| {
+            if (err == error.InvalidArchive and tar.isTar(bytes)) {
+                if (diag) |d| d.* = .{};
+                const tarball = try tar.Archive.open(gpa, bytes, limits, diag);
+                return build(gpa, .cbt, .{ .comic = try comic.Book.openTar(gpa, tarball, diag) });
+            }
+            return err;
+        };
+        return fromArchive(gpa, archive, diag);
     }
 
     /// Opens an unzipped EPUB or DAISY book. `dir` must have been opened for
@@ -722,7 +731,9 @@ const Builder = struct {
                 const folder = e.name[0 .. mem.lastIndexOfScalar(u8, e.name, '/') orelse 0];
                 if (i != 0 and mem.eql(u8, folder, previous)) continue;
                 previous = folder;
-                try toc.append(b.a, .{ .label = std.fs.path.basenamePosix(folder), .target = page_list[i].target });
+                // Pages in no folder are labelled by their file's name.
+                const label = if (folder.len != 0) std.fs.path.basenamePosix(folder) else std.fs.path.stem(std.fs.path.basenamePosix(e.name));
+                try toc.append(b.a, .{ .label = label, .target = page_list[i].target });
             }
             // One folder is no structure.
             if (toc.items.len < 2) toc.clearRetainingCapacity();

@@ -5,6 +5,7 @@ const testing = std.testing;
 const Diagnostic = @import("diagnostics.zig").Diagnostic;
 const Publication = @import("publication.zig").Publication;
 const zip = @import("zip.zig");
+const tar = @import("tar.zig");
 const daisy3 = @import("formats/daisy/daisy3.zig");
 const kf8 = @import("formats/mobi/kf8.zig");
 
@@ -421,4 +422,15 @@ test "the EPUB 2 guide is trimmed and its fragments decoded" {
     try testing.expectEqual(1, p.landmarks.len);
     try testing.expectEqual(1, p.landmarks[0].target.?.resource);
     try testing.expectEqualStrings("\u{e9}", p.landmarks[0].target.?.fragment);
+}
+
+test "a tar comic whose first member is named PK is still a tar" {
+    const gpa = testing.allocator;
+    const bytes = try tar.testArchive(gpa, &.{.{ .name = "PK1.png", .data = "x" }});
+    defer gpa.free(bytes);
+    try testing.expect(std.mem.startsWith(u8, bytes, "PK"));
+    var p = try Publication.open(gpa, bytes, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(@import("detect.zig").Format.cbt, p.format);
+    try testing.expectEqual(@as(usize, 1), p.sections.len);
 }

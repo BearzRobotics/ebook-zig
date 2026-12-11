@@ -24,6 +24,8 @@ const max_depth = 16;
 /// Codes decoded in one call, counting phrases inside phrases. Bounds the
 /// work a crafted dictionary can ask for.
 const max_steps = 1 << 24;
+/// Most phrases in all the dictionary records of a book (a record holds at most 65,536).
+const max_phrases = 1 << 20;
 
 const Phrase = struct { bytes: []const u8, literal: bool };
 
@@ -66,6 +68,8 @@ pub const Decoder = struct {
             const total = be32(c[8..]);
             const bits = be32(c[12..]);
             if (bits > 16) return error.CorruptEntry;
+            // A phrase costs 24 bytes here and 2 in the file.
+            if (total > max_phrases) return error.CorruptEntry;
             const room = @as(u64, total) -| list.items.len;
             const n: usize = @intCast(@min(@as(u64, 1) << @intCast(bits), room));
             if (16 + n * 2 > c.len) return error.CorruptEntry;

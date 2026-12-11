@@ -30,6 +30,9 @@ pub const Clip = struct {
     /// Null when absent or not a clock value this parser reads.
     begin_us: ?u64,
     end_us: ?u64,
+    /// A begin or end was written but is not a clock value this parser reads
+    /// (so `begin_us` or `end_us` is null although the book gave one).
+    malformed: bool = false,
 
     /// Length of the clip, if both ends are known and ordered.
     pub fn durationUs(c: Clip) ?u64 {
@@ -284,11 +287,7 @@ const Walker = struct {
             if (mem.eql(u8, n, "seq")) {
                 try w.walk(child, try w.container(child, inside), link);
             } else if (mem.eql(u8, n, "par")) {
-                var par = try w.newPar(child, inside, link);
-                var clips: std.ArrayList(Clip) = .empty;
-                try w.readPar(child, &par, &clips);
-                par.clips = clips.items;
-                try w.pars.append(w.a, par);
+                try w.addPar(child, inside, link);
             } else if (mem.eql(u8, n, "a")) {
                 try w.walk(child, inside, try w.attr(child, "href"));
             } else if (mem.eql(u8, n, "ref")) {
@@ -334,26 +333,63 @@ const Walker = struct {
         } else if (mem.eql(u8, n, "audio")) {
             const begin = el.attr(if (w.dialect == .smil1) "clip-begin" else "clipBegin");
             const end = el.attr(if (w.dialect == .smil1) "clip-end" else "clipEnd");
+            const begin_us = if (begin) |v| parseClock(v) else null;
+            const end_us = if (end) |v| parseClock(v) else null;
             try clips.append(w.a, .{
                 .id = try w.attr(el, "id"),
                 .src = try w.attr(el, "src"),
-                .begin_us = if (begin) |v| parseClock(v) else null,
-                .end_us = if (end) |v| parseClock(v) else null,
+                .begin_us = begin_us,
+                .end_us = end_us,
+                .malformed = (begin != null and begin_us == null) or (end != null and end_us == null),
             });
         } else return false;
         return true;
     }
 
-    fn readPar(w: *Walker, el: *const xmldoc.Element, par: *Par, clips: *std.ArrayList(Clip)) OOM!void {
+    /// A `par` being read. Its content can be interrupted by a `par` of its own
+    /// (`par > seq > par`, dtbsmil-2005-2.dtd), which comes between the media
+    /// before it and after it; each of the parts becomes one `Par`.
+    const OpenPar = struct {
+        par: Par,
+        clips: std.ArrayList(Clip) = .empty,
+        emitted: bool = false,
+        /// A `par` of its own was met inside.
+        split: bool = false,
+    };
+
+    /// Recursion (through `readPar`) is bounded by `Limits.max_xml_depth`.
+    fn addPar(w: *Walker, el: *const xmldoc.Element, inside: ?u32, link: []const u8) OOM!void {
+        var open: OpenPar = .{ .par = try w.newPar(el, inside, link) };
+        try w.readPar(el, &open);
+        try w.finish(&open, false);
+    }
+
+    /// Ends a part of `open`. A part with nothing in it is kept only if it is
+    /// the whole `par` (which then counts as one segment, as before).
+    fn finish(w: *Walker, open: *OpenPar, nested: bool) OOM!void {
+        if (nested) open.split = true;
+        const empty = open.clips.items.len == 0;
+        if (empty and (open.emitted or (open.split and open.par.text_src.len == 0))) return;
+        var par = open.par;
+        par.clips = open.clips.items;
+        try w.pars.append(w.a, par);
+        open.clips = .empty;
+        open.emitted = true;
+    }
+
+    fn readPar(w: *Walker, el: *const xmldoc.Element, open: *OpenPar) OOM!void {
         var it = el.elements();
         while (it.next()) |child| {
             const n = child.name.local;
             if (mem.eql(u8, n, "seq")) {
-                try w.readPar(child, par, clips);
+                try w.readPar(child, open);
+            } else if (mem.eql(u8, n, "par")) {
+                try w.finish(open, true);
+                try w.addPar(child, open.par.container, open.par.link);
             } else if (mem.eql(u8, n, "a")) {
-                if (par.link.len == 0) par.link = try w.attr(child, "href");
-                try w.readPar(child, par, clips);
-            } else if (!try w.readMedia(child, par, clips)) w.ignored += 1;
+                if (open.par.link.len == 0) open.par.link = try w.attr(child, "href");
+                try w.readPar(child, open);
+            } else if (!try w.readMedia(child, &open.par, &open.clips)) w.ignored += 1;
         }
     }
 };
@@ -377,11 +413,15 @@ pub fn parseClock(text: []const u8) ?u64 {
         }
         if (n < 2) return null;
         var total: u64 = 0;
-        for (fields[0 .. n - 1]) |f| {
-            const v = std.fmt.parseInt(u64, f, 10) catch return null;
+        // Hours are any number of digits; minutes and seconds are below 60
+        // (SMIL 1.0 §4.4.1 full and partial clock values).
+        for (fields[0 .. n - 1], 0..) |f, i| {
+            const v = parseDigits(f) orelse return null;
+            if (i != 0 or n == 2) if (v > 59) return null;
             total = std.math.add(u64, std.math.mul(u64, total, 60) catch return null, v) catch return null;
         }
         const secs = parseDecimalUs(fields[n - 1]) orelse return null;
+        if (secs >= 60_000_000) return null;
         // `total` counts the whole minutes (hours already folded in).
         const whole = std.math.mul(u64, total, 60_000_000) catch return null;
         return std.math.add(u64, whole, secs) catch null;
@@ -396,6 +436,14 @@ pub fn parseClock(text: []const u8) ?u64 {
     return parseDecimalUs(s);
 }
 
+/// A number of decimal digits and nothing else (`std.fmt.parseInt` also takes
+/// a sign and `_`, which no clock value may have).
+fn parseDigits(text: []const u8) ?u64 {
+    if (text.len == 0) return null;
+    for (text) |c| if (c < '0' or c > '9') return null;
+    return std.fmt.parseInt(u64, text, 10) catch null;
+}
+
 /// "12.345678" -> 12_345_678 (millionths); extra fraction digits are cut.
 fn parseDecimalUs(text: []const u8) ?u64 {
     if (text.len == 0) return null;
@@ -403,7 +451,7 @@ fn parseDecimalUs(text: []const u8) ?u64 {
     const whole_text = text[0 .. dot orelse text.len];
     const frac_text = if (dot) |d| text[d + 1 ..] else "";
     if (whole_text.len == 0 and frac_text.len == 0) return null;
-    const whole = if (whole_text.len == 0) 0 else std.fmt.parseInt(u64, whole_text, 10) catch return null;
+    const whole = if (whole_text.len == 0) 0 else parseDigits(whole_text) orelse return null;
     var frac: u64 = 0;
     var digits: usize = 0;
     for (frac_text) |c| {
@@ -437,6 +485,17 @@ test "end values of a sequence" {
     try testing.expectEqual(none, parseEnd("click"));
     try testing.expectEqual(none, parseEnd("DTBuserResume;x.end + bogus"));
     try testing.expectEqual(none, parseEnd("DTBuserEscape;DTBuserEscape"));
+    // Either order, with white space around; three items at most (§7.8.1).
+    const swapped = parseEnd(" DTBuserResume;x.end;DTBuserEscape");
+    try testing.expect(swapped.escapable and swapped.pause);
+    try testing.expectEqualStrings("x", swapped.child);
+    try testing.expectEqual(none, parseEnd("DTBuserEscape;DTBuserResume;x.end;y.end"));
+    try testing.expectEqual(none, parseEnd("DTBuserEscape;DTBuserResume;x.end;DTBuserEscape"));
+    // The time after a child's end needs its `+`, and the child needs an id.
+    try testing.expectEqual(none, parseEnd("DTBuserResume;x.end 5s"));
+    try testing.expectEqual(none, parseEnd("DTBuserResume;.end"));
+    try testing.expectEqual(none, parseEnd("x.end"));
+    try testing.expectEqual(none, parseEnd("DTBuserResume;x.end;y.end"));
 }
 
 test "clock values" {
@@ -463,6 +522,39 @@ test "clock values" {
         .{ "1.2.3s", null },
         .{ "99999999999999999999s", null },
         .{ "18446744073710s", null },
+        // The edges of u64 microseconds, in every unit and in clock form.
+        .{ "18446744073709.551615s", std.math.maxInt(u64) },
+        .{ "18446744073709.551616s", null },
+        // The whole part of a value is limited to 18446744073709 units.
+        .{ "18446744073709ms", 18446744073709000 },
+        .{ "18446744073710ms", null },
+        .{ "307445734561min", 18446744073660000000 },
+        .{ "307445734562min", null },
+        .{ "5124095576h", 18446744073600000000 },
+        .{ "5124095577h", null },
+        .{ "5124095576:00:00", 18446744073600000000 },
+        .{ "5124095577:00:00", null },
+        // Digits only: no sign, no `_` (SMIL 1.0 §4.4.1, SMIL 2.0 §10.5.2).
+        .{ "+5s", null },
+        .{ "1_0s", null },
+        .{ "1:+5:00", null },
+        .{ "-0:00", null },
+        .{ "-0s", null },
+        .{ "1_0:00", null },
+        .{ "0:00:+1", null },
+        .{ "0:00:1_0", null },
+        .{ "+5", null },
+        // Minutes and seconds are below 60.
+        .{ "0:59:59", 3_599_000_000 },
+        .{ "0:60:00", null },
+        .{ "0:99:99", null },
+        .{ "0:00:60", null },
+        .{ "59:59.999", 3_599_999_000 },
+        .{ "60:00", null },
+        .{ "00:60", null },
+        .{ "100:00:00", 360_000_000_000 }, // hours may be any number
+        .{ "1:00:59.999999", 3_659_999_999 },
+        .{ "1:00:60.0", null },
     };
     for (cases) |c| try testing.expectEqual(c[1], parseClock(c[0]));
 }
@@ -497,6 +589,62 @@ test "content SMIL" {
     try testing.expectEqual(@as(usize, 0), s.pars[2].clips.len);
     try testing.expectEqual(@as(u32, 2), s.ignored_elements); // img in par, stray audio under seq
     try testing.expectEqual(@as(u64, 888_000 + 1_612_000), s.audioDurationUs());
+}
+
+test "a par inside a seq inside a par keeps its place" {
+    // dtbsmil-2005-2.dtd: par (seq|...)+, seq (par|seq|...)+.
+    var s = try parse(testing.allocator,
+        \\<smil xmlns="http://www.w3.org/2001/SMIL20/"><body><seq><par id="outer" class="o"><text src="n.html#a" id="ta"/>
+        \\<seq><audio id="x1" src="a.mp3" clipBegin="0s" clipEnd="1s"/>
+        \\<par id="inner"><text src="n.html#b" id="tb"/><audio src="a.mp3" clipBegin="1s" clipEnd="60s"/></par>
+        \\<audio id="x3" src="a.mp3" clipBegin="60s" clipEnd="61s"/></seq></par>
+        \\<par id="after"><audio src="a.mp3" clipBegin="61s" clipEnd="62s"/></par></seq></body></smil>
+    , "x.smil", .{}, null);
+    defer s.deinit();
+    try testing.expectEqual(@as(u32, 0), s.ignored_elements);
+    try testing.expectEqual(4, s.pars.len);
+    // The media before the inner par, the inner par, the media after it.
+    try testing.expectEqualStrings("outer", s.pars[0].id);
+    try testing.expectEqualStrings("n.html#a", s.pars[0].text_src);
+    try testing.expectEqualStrings("x1", s.pars[0].clips[0].id);
+    try testing.expectEqual(1, s.pars[0].clips.len);
+    try testing.expectEqualStrings("inner", s.pars[1].id);
+    try testing.expectEqualStrings("n.html#b", s.pars[1].text_src);
+    try testing.expectEqual(@as(?u64, 59_000_000), s.pars[1].clips[0].durationUs());
+    try testing.expectEqualStrings("outer", s.pars[2].id);
+    try testing.expectEqualStrings("x3", s.pars[2].clips[0].id);
+    try testing.expectEqualStrings("o", s.pars[2].class);
+    try testing.expectEqualStrings("after", s.pars[3].id);
+    try testing.expectEqual(@as(u64, 62_000_000), s.audioDurationUs());
+
+    // A par with nothing before its inner par, or nothing after, adds no empty part.
+    var t = try parse(testing.allocator,
+        \\<smil><body><par id="o"><seq><par id="i"><audio src="a.mp3"/></par></seq></par>
+        \\<par id="e"/></body></smil>
+    , "x.smil", .{}, null);
+    defer t.deinit();
+    try testing.expectEqual(2, t.pars.len);
+    try testing.expectEqualStrings("i", t.pars[0].id);
+    try testing.expectEqualStrings("e", t.pars[1].id);
+    try testing.expectEqual(0, t.pars[1].clips.len);
+    var u = try parse(testing.allocator, "<smil><body><par id='o'><text src='n.html#a'/><par id='i'/></par></body></smil>", "x.smil", .{}, null);
+    defer u.deinit();
+    try testing.expectEqual(2, u.pars.len); // the text of o is kept, then i
+    try testing.expectEqualStrings("o", u.pars[0].id);
+    try testing.expectEqualStrings("i", u.pars[1].id);
+}
+
+test "clips that cannot be read are marked" {
+    var s = try parse(testing.allocator,
+        \\<smil><body><seq><par><audio src="a.mp3" clip-begin="junk" clip-end="3s"/><audio src="a.mp3" clip-begin="1s" clip-end="x"/>
+        \\<audio src="a.mp3" clip-begin="9s" clip-end="2s"/><audio src="a.mp3" clip-end="1s"/><audio src="a.mp3"/></par></seq></body></smil>
+    , "x.smil", .{}, null);
+    defer s.deinit();
+    const clips = s.pars[0].clips;
+    try testing.expect(clips[0].malformed and clips[1].malformed);
+    try testing.expect(!clips[2].malformed and !clips[3].malformed and !clips[4].malformed);
+    try testing.expectEqual(@as(?u64, null), clips[2].durationUs()); // reversed
+    try testing.expectEqual(@as(?u64, null), clips[3].durationUs()); // begin absent
 }
 
 test "master SMIL refs" {

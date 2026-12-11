@@ -85,7 +85,11 @@ building, a DAISY 3 spine naming one file, MOBI index tags) or gigabytes (MOBI
 conversion, shared contents labels). Fixed: tag lists are worked out once per
 container, DAISY 3 lists are bounded, a MOBI index may define 256 tags, a tag
 may have 256 attributes, and MOBI text is bounded by `Limits.max_mobi_text`
-(64 MiB; converting that much can still take about 1.1 GB).
+(64 MiB; converting that much can still take about 1.1 GB). Entries of an
+index may point into one string record at many places, so the labels of one
+table of contents may add up to 8 MiB, each entry counted for itself; labels
+past that are left out and the book reports an index problem. That bound is
+by reading the code, not measured.
 
 Still expensive: an XHTML document of nothing but elements costs the XML tree
 and the block list many times its size (16 MiB of `<br>` took about 1 GB),

@@ -97,9 +97,14 @@ pub fn split(a: mem.Allocator, xhtml: []const u8, target: usize) mem.Allocator.E
     for (parts.items, 0..) |part, n| {
         var tags: Tags = .{ .bytes = part };
         while (tags.next()) |tag| {
-            const id = attribute(tag, " id=\"") orelse continue;
-            const slot = try ids.getOrPut(a, id);
-            if (!slot.found_existing) slot.value_ptr.* = @intCast(n);
+            // Old HTML names a place with `<a name>`, and links to it the same
+            // way as to an id.
+            const names = [2]?[]const u8{ attribute(tag, " id=\""), if (mem.eql(u8, tagName(tag), "a")) attribute(tag, " name=\"") else null };
+            for (names) |maybe| {
+                const id = maybe orelse continue;
+                const slot = try ids.getOrPut(a, id);
+                if (!slot.found_existing) slot.value_ptr.* = @intCast(n);
+            }
         }
     }
     for (parts.items, 0..) |*part, n| part.* = try relink(a, part.*, @intCast(n), &ids);
@@ -110,15 +115,22 @@ fn document(a: mem.Allocator, head: []const u8, reopen: []const []const u8, body
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, head);
     for (reopen) |tag| {
-        // Without its id, which stays with the first piece.
-        const id = mem.indexOf(u8, tag, " id=\"");
+        // Without its id (and, for a link, its name), which stay with the
+        // first piece.
         if (tag.len > max_reopened) {
             try out.print(a, "<{s}>", .{tagName(tag)});
-        } else if (id) |at| {
-            const value_end = mem.indexOfScalarPos(u8, tag, at + 5, '"').? + 1;
-            try out.appendSlice(a, tag[0..at]);
-            try out.appendSlice(a, tag[value_end..]);
-        } else try out.appendSlice(a, tag);
+            continue;
+        }
+        var cuts: [2]?[2]usize = .{ attributeSpan(tag, " id=\""), null };
+        if (mem.eql(u8, tagName(tag), "a")) cuts[1] = attributeSpan(tag, " name=\"");
+        if (cuts[0] == null) mem.swap(?[2]usize, &cuts[0], &cuts[1]);
+        if (cuts[0] != null and cuts[1] != null and cuts[1].?[0] < cuts[0].?[0]) mem.swap(?[2]usize, &cuts[0], &cuts[1]);
+        var from: usize = 0;
+        for (cuts) |cut| if (cut) |range| {
+            try out.appendSlice(a, tag[from..range[0]]);
+            from = range[1];
+        };
+        try out.appendSlice(a, tag[from..]);
     }
     try out.appendSlice(a, body);
     var i = open.len;
@@ -128,6 +140,14 @@ fn document(a: mem.Allocator, head: []const u8, reopen: []const []const u8, body
     }
     try out.appendSlice(a, "</body></html>");
     return out.items;
+}
+
+/// Where ` name="value"` is in a start tag: from its space to past its closing
+/// quote.
+fn attributeSpan(tag: []const u8, opening: []const u8) ?[2]usize {
+    const at = mem.indexOf(u8, tag, opening) orelse return null;
+    const close = mem.indexOfScalarPos(u8, tag, at + opening.len, '"') orelse return null;
+    return .{ at, close + 1 };
 }
 
 /// Points `href="#id"` at the part that has the id.
@@ -219,4 +239,35 @@ test "long stretches are cut between blocks; odd input stays whole" {
     for ([_][]const u8{ "", "<html/>", "</body><body>", "<body></p></p></body>", "<body><p", "<body><a id=\"</body>" }) |odd| {
         _ = try split(a, odd, 1);
     }
+}
+
+test "links to an <a name> in another part are rewritten, as links to an id are" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const doc = "<html><body><p><a href=\"#BdToc_2\">go</a> <a href=\"#same\">same</a><a name=\"same\">here</a></p>" ++
+        "<div class=\"mbp-pagebreak\"/><p>two <a name=\"BdToc_2\">target</a> <a href=\"#BdToc_2\">self</a> <a href=\"#nowhere\">x</a></p></body></html>";
+    const s = try split(arena.allocator(), doc, target_bytes);
+    try testing.expectEqual(2, s.parts.len);
+    try testing.expectEqual(1, s.ids.get("BdToc_2").?);
+    try testing.expectEqual(0, s.ids.get("same").?);
+    try testing.expect(mem.indexOf(u8, s.parts[0], "<a href=\"part0001.xhtml#BdToc_2\">go</a>") != null);
+    try testing.expect(mem.indexOf(u8, s.parts[0], "<a href=\"#same\">same</a>") != null);
+    // Within its own part, and to nothing, a link stays as it is.
+    try testing.expect(mem.indexOf(u8, s.parts[1], "<a href=\"#BdToc_2\">self</a> <a href=\"#nowhere\">x</a>") != null);
+}
+
+test "a link left open across a cut is opened again without its name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const doc = "<html><body><a name=\"n\" id=\"i\" href=\"#m\">x<div class=\"mbp-pagebreak\"/>y</a><div class=\"mbp-pagebreak\"/>z <a name=\"m\">m</a></body></html>";
+    const s = try split(arena.allocator(), doc, target_bytes);
+    try testing.expectEqual(3, s.parts.len);
+    // The name and id stay in the first part, so each is defined once.
+    try testing.expect(mem.indexOf(u8, s.parts[0], "<a name=\"n\" id=\"i\" href=\"part0002.xhtml#m\">") != null);
+    try testing.expect(mem.indexOf(u8, s.parts[1], "<a href=\"part0002.xhtml#m\">") != null);
+    try testing.expect(mem.indexOf(u8, s.parts[1], "name=\"n\"") == null);
+    try testing.expect(mem.indexOf(u8, s.parts[1], "id=\"i\"") == null);
+    try testing.expectEqual(0, s.ids.get("n").?);
+    try testing.expectEqual(0, s.ids.get("i").?);
+    try testing.expectEqual(2, s.ids.get("m").?);
 }

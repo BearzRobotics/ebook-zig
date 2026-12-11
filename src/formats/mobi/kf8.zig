@@ -69,6 +69,26 @@ pub const Book = struct {
     }
 };
 
+/// How much the labels of one table of contents may add up to, each entry
+/// counted for itself. Entries can point into one string record at many
+/// places, each a label of its own; without a bound a file of a megabyte
+/// would make hundreds of megabytes of labels.
+pub const LabelBudget = struct {
+    limit: usize = 8 << 20,
+    used: usize = 0,
+    /// A label was left out.
+    cut: bool = false,
+
+    /// Whether a label of `len` bytes may still be shown; if not, remembers it.
+    pub fn allows(b: *LabelBudget, len: usize) bool {
+        if (len > b.limit -| b.used) {
+            b.cut = true;
+            return false;
+        }
+        return true;
+    }
+};
+
 const Skeleton = struct { fragments: u32, start: u32, length: u32 };
 const Fragment = struct { insert: u32, length: u32 };
 
@@ -104,11 +124,12 @@ pub fn read(gpa: mem.Allocator, m: *const Mobi, diag: ?*Diagnostic) Error!Book {
     mem.sort(u64, order.items, {}, std.sort.asc(u64));
     b.order = order.items;
 
+    const cp1252 = m.encoding == .cp1252;
     const parts = try b.a.alloc(File, b.raw_parts.len);
     for (b.raw_parts, parts, 0..) |raw, *file, i| file.* = .{
         .name = try partName(b.a, i),
         .media_type = "application/xhtml+xml",
-        .bytes = try xmlDoctype(b.a, try b.rewrite(raw, @intCast(i), flows)),
+        .bytes = try utf8Of(b.a, try xmlDoctype(b.a, try b.rewrite(raw, @intCast(i), flows)), cp1252),
     };
     const other = try b.a.alloc(File, flows.len - 1);
     for (flows[1..], other, 1..) |raw, *file, i| {
@@ -116,7 +137,7 @@ pub fn read(gpa: mem.Allocator, m: *const Mobi, diag: ?*Diagnostic) Error!Book {
         file.* = .{
             .name = try flowName(b.a, i, svg),
             .media_type = if (svg) "image/svg+xml" else "text/css",
-            .bytes = try b.rewrite(raw, null, flows),
+            .bytes = try utf8Of(b.a, try b.rewrite(raw, null, flows), cp1252),
         };
     }
     return .{
@@ -128,6 +149,14 @@ pub fn read(gpa: mem.Allocator, m: *const Mobi, diag: ?*Diagnostic) Error!Book {
         .landmarks = b.landmarks.items,
         .index_damaged = damaged,
     };
+}
+
+/// The parts are served as UTF-8. KindleGen writes it whatever the header says;
+/// text that is not valid UTF-8 in a book that declares windows-1252 is taken
+/// to be that, as MOBI text is.
+fn utf8Of(a: mem.Allocator, bytes: []const u8, cp1252: bool) mem.Allocator.Error![]const u8 {
+    if (!cp1252 or std.unicode.utf8ValidateSlice(bytes)) return bytes;
+    return markup.decodeString(a, bytes, true);
 }
 
 /// A part is served as XHTML, and some are written with HTML's `<!doctype`,
@@ -159,6 +188,8 @@ const Tag = struct {
     name_end: usize,
     /// `html` or `body`: the part itself.
     root: bool,
+    /// A `<style>`, whose text may hold `kindle:` references.
+    style: bool = false,
     id: ?[]const u8,
     aid: ?[]const u8,
     /// This or the nearest tag before it that has an id or is the root.
@@ -190,6 +221,9 @@ const Builder = struct {
     /// By part; filled by `tagsOf`.
     tags: []?[]const Tag = &.{},
     embeds: std.ArrayList(Embed) = .empty,
+    /// The ids given to elements, so that none is given twice.
+    used: std.StringHashMapUnmanaged(void) = .empty,
+    budget: LabelBudget = .{},
     /// Decoded contents labels, by where the text is.
     labels: std.AutoHashMapUnmanaged(usize, []const u8) = .empty,
     toc: std.ArrayList(Entry) = .empty,
@@ -296,7 +330,7 @@ const Builder = struct {
     fn listEmbeds(b: *Builder) OOM!void {
         const first = b.m.first_image_record;
         // In a combined file they end where the KF8 half begins.
-        const end = if (b.m.base != 0) b.m.base - 1 else b.m.db.recordCount();
+        const end = b.m.mediaEnd();
         if (first == 0 or first >= end) return;
         for (first..end, 1..) |record, number| {
             const data = b.m.db.record(record);
@@ -352,14 +386,16 @@ const Builder = struct {
                 else => damaged = true,
             }
         }
-        return damaged;
+        return damaged or b.budget.cut;
     }
 
     fn label(b: *Builder, from: *const index.Index, offset: ?u32) OOM![]const u8 {
         const raw = from.string(offset orelse return "") orelse return "";
         if (raw.len == 0) return "";
+        if (!b.budget.allows(raw.len)) return "";
         const slot = try b.labels.getOrPut(b.a, @intFromPtr(raw.ptr));
         if (!slot.found_existing) slot.value_ptr.* = try markup.decodeString(b.a, raw, b.m.encoding == .cp1252);
+        b.budget.used += slot.value_ptr.len;
         return slot.value_ptr.*;
     }
 
@@ -388,6 +424,11 @@ const Builder = struct {
         var anchorable: ?u32 = null;
         while (mem.indexOfScalarPos(u8, part, at, '<')) |lt| {
             at = lt + 1;
+            if (mem.startsWith(u8, part[lt..], "<!--")) {
+                // A tag in a comment is not an element: it gets no id.
+                at = if (mem.indexOfPos(u8, part, lt + 4, "-->")) |e| e + 3 else part.len;
+                continue;
+            }
             if (lt + 1 >= part.len or !std.ascii.isAlphabetic(part[lt + 1])) continue;
             const close = tagEnd(part, lt);
             at = close;
@@ -400,6 +441,7 @@ const Builder = struct {
                 .end = close,
                 .name_end = lt + name_end,
                 .root = mem.eql(u8, name, "body") or mem.eql(u8, name, "html"),
+                .style = mem.eql(u8, name, "style"),
                 .id = attribute(text, "id"),
                 .aid = attribute(text, "aid"),
                 .anchorable = null,
@@ -433,11 +475,43 @@ const Builder = struct {
         if (tag.root) return "";
         if (tag.id) |id| return if (id.len > max_id) "" else id;
         const slot = try b.added.getOrPut(b.a, (@as(u64, part_index) << 32) | tag.name_end);
-        if (!slot.found_existing) slot.value_ptr.* = .{
-            .at = tag.name_end,
-            .id = if (tag.aid) |v| try std.fmt.allocPrint(b.a, "aid-{s}", .{v}) else try std.fmt.allocPrint(b.a, "kf8-{d}", .{position}),
-        };
+        if (!slot.found_existing) {
+            // The id is written between quotes, so it takes only plain
+            // characters; two elements with one aid do not share an id.
+            var id: []const u8 = "";
+            if (tag.aid) |v| if (safeId(v)) {
+                id = try std.fmt.allocPrint(b.a, "aid-{s}", .{v});
+            };
+            if (id.len == 0 or b.used.contains(id)) id = try std.fmt.allocPrint(b.a, "kf8-{d}", .{position});
+            if (b.used.contains(id)) id = try std.fmt.allocPrint(b.a, "kf8-{d}-{d}-{d}", .{ position, part_index, tag.name_end });
+            try b.used.put(b.a, id, {});
+            slot.value_ptr.* = .{ .at = tag.name_end, .id = id };
+        }
         return slot.value_ptr.id;
+    }
+
+    /// Whether `Tag.aid` can go into an id as written.
+    fn safeId(v: []const u8) bool {
+        if (v.len == 0) return false;
+        for (v) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-' and c != '.') return false;
+        return true;
+    }
+
+    /// Whether `pos` of a part is where a `kindle:` reference means something:
+    /// inside a tag, or in the text of a `<style>`. In prose or a comment it is
+    /// only characters.
+    fn inMarkup(b: *Builder, part_index: u32, pos: usize) OOM!bool {
+        const tags = try b.tagsOf(part_index);
+        var low: usize = 0;
+        var high: usize = tags.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (tags[middle].start <= pos) low = middle + 1 else high = middle;
+        }
+        if (low == 0) return false;
+        const tag = tags[low - 1];
+        if (pos < tag.end) return true;
+        return tag.style and mem.indexOf(u8, b.raw_parts[part_index][tag.end..pos], "</style") == null;
     }
 
     fn findLinks(b: *Builder, data: []const u8) OOM!void {
@@ -484,8 +558,9 @@ const Builder = struct {
             if (link == data.len) break;
             var end = link;
             while (end < data.len and mem.indexOfScalar(u8, "\"' )<>\t\r\n", data[end]) == null) end += 1;
-            search = end;
+            search = @max(end, link + 1);
             if (growth == 0) continue;
+            if (part) |p| if (!try b.inMarkup(p, link)) continue;
             const replacement = try b.relative(data[link..end], flows) orelse continue;
             try out.appendSlice(b.a, data[copied..link]);
             try out.appendSlice(b.a, replacement);
@@ -604,6 +679,7 @@ fn badFont(diag: ?*Diagnostic) Error {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const xml = @import("xml");
 const palmdb = @import("palmdb.zig");
 
 const skeleton_text = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><link rel=\"stylesheet\" href=\"kindle:flow:0001?mime=text/css\"/></head><body aid=\"0\"></body></html>";
@@ -613,21 +689,34 @@ const css_text = "@font-face{src:url(kindle:embed:0002)}";
 /// A one-part KF8 book with a style sheet, a picture, a font and a table of
 /// contents.
 pub fn testBook(gpa: mem.Allocator) ![]u8 {
+    return testBookWith(gpa, .{});
+}
+
+const TestOptions = struct {
+    /// What goes inside the body of the one part.
+    fragment: []const u8 = fragment_text,
+    encoding: u32 = 65001,
+    /// The PalmDOC header's encryption type.
+    encryption: u16 = 0,
+};
+
+fn testBookWith(gpa: mem.Allocator, options: TestOptions) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
 
-    const text = skeleton_text ++ fragment_text ++ css_text;
+    const fragment = options.fragment;
+    const text = try mem.concat(a, u8, &.{ skeleton_text, fragment, css_text });
     const insert = mem.indexOf(u8, skeleton_text, "</body>").?;
     var name: [16]u8 = undefined;
     const skeletons = try index.TestIndex.records(a, &.{ 1, 6 }, &.{.{ .name = "SKEL0", .values = &.{ &.{1}, &.{ 0, skeleton_text.len } } }}, &.{});
-    const fragments = try index.TestIndex.records(a, &.{6}, &.{.{ .name = try std.fmt.bufPrint(&name, "{d}", .{insert}), .values = &.{&.{ 0, fragment_text.len }} }}, &.{});
+    const fragments = try index.TestIndex.records(a, &.{6}, &.{.{ .name = try std.fmt.bufPrint(&name, "{d}", .{insert}), .values = &.{&.{ 0, @intCast(fragment.len) }} }}, &.{});
     const ncx = try index.TestIndex.records(a, &.{ 3, 6, 4 }, &.{.{ .name = "0", .values = &.{ &.{0}, &.{ 0, 0 }, &.{0} } }}, &.{"Chapter"});
 
     var fdst: std.ArrayList(u8) = .empty;
     try fdst.appendSlice(a, "FDST");
-    const flow_end = skeleton_text.len + fragment_text.len;
-    for ([_]u32{ 12, 2, 0, flow_end, flow_end, text.len }) |v| try fdst.appendSlice(a, &mem.toBytes(mem.nativeToBig(u32, v)));
+    const flow_end: u32 = @intCast(skeleton_text.len + fragment.len);
+    for ([_]u32{ 12, 2, 0, flow_end, flow_end, @intCast(text.len) }) |v| try fdst.appendSlice(a, &mem.toBytes(mem.nativeToBig(u32, v)));
 
     // An obfuscated, uncompressed font.
     var face = "OTTO-font".*;
@@ -647,13 +736,14 @@ pub fn testBook(gpa: mem.Allocator) ![]u8 {
         }
     }.at;
     mem.writeInt(u16, r0[0..2], 1, .big); // not compressed
-    put(r0, 4, text.len);
+    put(r0, 4, @intCast(text.len));
     mem.writeInt(u16, r0[8..10], 1, .big);
     mem.writeInt(u16, r0[10..12], 4096, .big);
+    mem.writeInt(u16, r0[12..14], options.encryption, .big);
     @memcpy(r0[16..20], "MOBI");
     put(r0, 20, header_length);
     put(r0, 24, 2);
-    put(r0, 28, 65001);
+    put(r0, 28, options.encoding);
     put(r0, 36, 8);
     // Records: 0 header, 1 text, then the indexes.
     const skeleton_at = 2;
@@ -736,6 +826,81 @@ test "damage anywhere is an error or a result, never a crash" {
             byte.* = bad;
             readAndFree(testing.allocator, file) catch {};
         }
+    }
+}
+
+test "damage to the picture and font records changes nothing else" {
+    const gpa = testing.allocator;
+    const good = try testBook(gpa);
+    defer gpa.free(good);
+    var reference = try Mobi.open(gpa, good, .{}, null);
+    defer reference.deinit();
+    var expected = try read(gpa, &reference, null);
+    defer expected.deinit();
+
+    const work = try gpa.dupe(u8, good);
+    defer gpa.free(work);
+    // The picture and the font are the last two records, at the end of the file.
+    // Their first bytes say what they are, which the book does use.
+    const picture = mem.indexOf(u8, good, "\x89PNG").? + 8;
+    const face = mem.indexOf(u8, good, "FONT").? + 4;
+    for (picture..work.len) |at| {
+        if (at >= picture + 2 and at < face) continue;
+        @memcpy(work, good);
+        for ([_]u8{ 0, 0xff }) |bad| {
+            work[at] = bad;
+            var m = try Mobi.open(gpa, work, .{}, null);
+            defer m.deinit();
+            var book = try read(gpa, &m, null);
+            defer book.deinit();
+            try testing.expectEqualStrings(expected.parts[0].bytes, book.parts[0].bytes);
+            try testing.expectEqualStrings(expected.flows[0].bytes, book.flows[0].bytes);
+            try testing.expectEqual(expected.toc.len, book.toc.len);
+            try testing.expectEqualStrings(expected.toc[0].label, book.toc[0].label);
+            try testing.expect(!book.index_damaged);
+        }
+    }
+}
+
+test "damage to a table that the book needs is reported, not hidden" {
+    const gpa = testing.allocator;
+    const good = try testBook(gpa);
+    defer gpa.free(good);
+    // The first flow ends past the text.
+    {
+        const file = try gpa.dupe(u8, good);
+        defer gpa.free(file);
+        const fdst = mem.indexOf(u8, file, "FDST").?;
+        mem.writeInt(u32, file[fdst + 16 ..][0..4], 0x00ff_ffff, .big);
+        var m = try Mobi.open(gpa, file, .{}, null);
+        defer m.deinit();
+        try testing.expectError(error.CorruptEntry, read(gpa, &m, null));
+    }
+    // The flow table is not one.
+    {
+        const file = try gpa.dupe(u8, good);
+        defer gpa.free(file);
+        const fdst = mem.indexOf(u8, file, "FDST").?;
+        file[fdst] = 'X';
+        var m = try Mobi.open(gpa, file, .{}, null);
+        defer m.deinit();
+        var d: Diagnostic = .{};
+        try testing.expectError(error.CorruptEntry, read(gpa, &m, &d));
+        try testing.expectEqual(diagnostics.Code.mobi_index_invalid, d.code.?);
+    }
+    // A table of contents that cannot be read leaves the book readable, and says so.
+    {
+        const file = try gpa.dupe(u8, good);
+        defer gpa.free(file);
+        const toc = mem.lastIndexOf(u8, file[0..mem.indexOf(u8, file, "FDST").?], "INDX").?;
+        file[toc] = 'X';
+        var m = try Mobi.open(gpa, file, .{}, null);
+        defer m.deinit();
+        var book = try read(gpa, &m, null);
+        defer book.deinit();
+        try testing.expect(book.index_damaged);
+        try testing.expectEqual(0, book.toc.len);
+        try testing.expect(mem.indexOf(u8, book.parts[0].bytes, "<h1 id=\"aid-1\"") != null);
     }
 }
 
@@ -824,6 +989,265 @@ test "the KF8 half of a combined file" {
     const body = try p.read(gpa, 0, null);
     defer gpa.free(body);
     try testing.expect(mem.indexOf(u8, body, "old half") != null);
+}
+
+/// `kindle:pos:fid:0000:off:` and the ten base 32 digits of `offset`.
+fn posLink(buf: *[40]u8, offset: usize) []const u8 {
+    const digits = "0123456789abcdefghijklmnopqrstuv";
+    var n = offset;
+    var tail: [10]u8 = undefined;
+    var i: usize = 10;
+    while (i > 0) {
+        i -= 1;
+        tail[i] = digits[n % 32];
+        n /= 32;
+    }
+    return std.fmt.bufPrint(buf, "kindle:pos:fid:0000:off:{s}", .{tail[0..]}) catch unreachable;
+}
+
+test "kindle: references change in markup, not in prose or comments" {
+    const gpa = testing.allocator;
+    const mid = "<h1 aid=\"1\">One</h1><p>kindle:flow:0001 and kindle:embed:0001 in prose <!-- ";
+    const comment = "<a aid=\"9\">c</a> kindle:flow:0001 -->";
+    var link: [40]u8 = undefined;
+    // The link leads into the comment, where no element is.
+    const fragment = try std.fmt.allocPrint(gpa, "{s}{s}<a aid=\"7\" href=\"{s}\">up</a></p><style>p{{background:url(kindle:embed:0001)}}</style>", .{ mid, comment, posLink(&link, mid.len) });
+    defer gpa.free(fragment);
+    const file = try testBookWith(gpa, .{ .fragment = fragment });
+    defer gpa.free(file);
+    var m = try Mobi.open(gpa, file, .{}, null);
+    defer m.deinit();
+    var book = try read(gpa, &m, null);
+    defer book.deinit();
+    const part = book.parts[0].bytes;
+    try testing.expect(mem.indexOf(u8, part, "<p>kindle:flow:0001 and kindle:embed:0001 in prose <!-- <a aid=\"9\">c</a> kindle:flow:0001 --><a aid=\"7\"") != null);
+    // The link is read, and its target is the element before the comment; the comment has no id.
+    try testing.expect(mem.indexOf(u8, part, "href=\"part0000.xhtml#aid-1\"") != null);
+    try testing.expect(mem.indexOf(u8, part, "aid-9") == null);
+    // A style sheet inside the part is markup too.
+    try testing.expect(mem.indexOf(u8, part, "<style>p{background:url(images/1)}</style>") != null);
+    // Style sheets of their own are all references.
+    try testing.expectEqualStrings("@font-face{src:url(fonts/2)}", book.flows[0].bytes);
+}
+
+test "an aid that is not a plain id is not written as one, and two of one are told apart" {
+    const gpa = testing.allocator;
+    const head = "<h1 aid='x\"y'>One</h1><p aid=\"d\">a</p>";
+    const second = "<p aid=\"d\">b</p>";
+    var l1: [40]u8 = undefined;
+    var l2: [40]u8 = undefined;
+    var l3: [40]u8 = undefined;
+    const fragment = try std.fmt.allocPrint(gpa, "{s}{s}<a href=\"{s}\">1</a><a href=\"{s}\">2</a><a href=\"{s}\">3</a>", .{
+        head, second, posLink(&l1, 0), posLink(&l2, mem.indexOf(u8, head, "<p").?), posLink(&l3, head.len),
+    });
+    defer gpa.free(fragment);
+    const file = try testBookWith(gpa, .{ .fragment = fragment });
+    defer gpa.free(file);
+    var m = try Mobi.open(gpa, file, .{}, null);
+    defer m.deinit();
+    var book = try read(gpa, &m, null);
+    defer book.deinit();
+    // The part is still XML (an id of `aid-x"y` would end its own quotes).
+    var doc = try xml.Document.parse(gpa, book.parts[0].bytes, .{}, null);
+    doc.deinit();
+    // Three links, to three places with three ids.
+    var seen: [3][]const u8 = undefined;
+    var at: usize = 0;
+    for (&seen) |*s| {
+        const start = mem.indexOfPos(u8, book.parts[0].bytes, at, "href=\"part0000.xhtml#").? + "href=\"part0000.xhtml#".len;
+        const end = mem.indexOfScalarPos(u8, book.parts[0].bytes, start, '"').?;
+        s.* = book.parts[0].bytes[start..end];
+        at = end;
+    }
+    try testing.expect(!mem.eql(u8, seen[0], seen[1]));
+    try testing.expect(!mem.eql(u8, seen[1], seen[2]));
+    try testing.expect(!mem.eql(u8, seen[0], seen[2]));
+    for (seen) |id| {
+        var needle: [160]u8 = undefined;
+        const attr = try std.fmt.bufPrint(&needle, " id=\"{s}\"", .{id});
+        try testing.expectEqual(1, mem.count(u8, book.parts[0].bytes, attr));
+    }
+}
+
+test "a windows-1252 book's parts are served as UTF-8" {
+    const gpa = testing.allocator;
+    const file = try testBookWith(gpa, .{ .fragment = "<p>caf\xe9 \x93q\x94</p>", .encoding = 1252 });
+    defer gpa.free(file);
+    var m = try Mobi.open(gpa, file, .{}, null);
+    defer m.deinit();
+    var book = try read(gpa, &m, null);
+    defer book.deinit();
+    try testing.expect(std.unicode.utf8ValidateSlice(book.parts[0].bytes));
+    try testing.expect(mem.indexOf(u8, book.parts[0].bytes, ">caf\u{e9} \u{201c}q\u{201d}</p>") != null);
+
+    // Text that is valid UTF-8 already is not taken for windows-1252.
+    const utf8 = try testBookWith(gpa, .{ .fragment = "<p>caf\xc3\xa9</p>", .encoding = 1252 });
+    defer gpa.free(utf8);
+    var m3 = try Mobi.open(gpa, utf8, .{}, null);
+    defer m3.deinit();
+    var book3 = try read(gpa, &m3, null);
+    defer book3.deinit();
+    try testing.expect(mem.indexOf(u8, book3.parts[0].bytes, ">caf\u{e9}</p>") != null);
+
+    const only = try testBookWith(gpa, .{ .fragment = "<p>caf\xe9 \x93q\x94</p>", .encoding = 1252 });
+    defer gpa.free(only);
+    var m2 = try Mobi.open(gpa, only, .{}, null);
+    defer m2.deinit();
+    var book2 = try read(gpa, &m2, null);
+    defer book2.deinit();
+    try testing.expect(mem.indexOf(u8, book2.parts[0].bytes, ">caf\u{e9} \u{201c}q\u{201d}</p>") != null);
+    const Publication = @import("../../publication.zig").Publication;
+    var p = try Publication.open(gpa, only, .{}, null);
+    defer p.deinit();
+    var blocks = try p.blocks(gpa, 0, null);
+    defer blocks.deinit();
+    try testing.expect(mem.indexOf(u8, blocks.text, "caf\u{e9}") != null);
+}
+
+test "labels that add up to too much are left out and reported" {
+    var budget: LabelBudget = .{ .limit = 10 };
+    try testing.expect(budget.allows(6));
+    budget.used += 6;
+    try testing.expect(!budget.cut);
+    try testing.expect(!budget.allows(5));
+    try testing.expect(budget.cut);
+    try testing.expect(budget.allows(4));
+
+    // The same through the table of contents: the second label does not fit.
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const records = try index.TestIndex.records(arena.allocator(), &.{3}, &.{.{ .name = "0", .values = &.{&.{0}} }}, &.{ "Label", "Other" });
+    const book = try palmdb.testDatabase(gpa, "BOOKMOBI", records);
+    defer gpa.free(book);
+    var db = try palmdb.Database.open(gpa, book, .{}, null);
+    defer db.deinit();
+    var found = try index.read(gpa, &db, 0);
+    defer found.deinit();
+    const file = try testBook(gpa);
+    defer gpa.free(file);
+    var m = try Mobi.open(gpa, file, .{}, null);
+    defer m.deinit();
+    var b: Builder = .{ .a = arena.allocator(), .gpa = gpa, .m = &m, .diag = null, .budget = .{ .limit = 8 } };
+    defer b.labels.deinit(arena.allocator());
+    try testing.expectEqualStrings("Label", try b.label(&found, 0));
+    try testing.expect(!b.budget.cut);
+    try testing.expectEqualStrings("", try b.label(&found, 6)); // 5 more would be 10 of 8
+    try testing.expect(b.budget.cut);
+}
+
+test "compressed and obfuscated fonts" {
+    const gpa = testing.allocator;
+    const face_bytes = blk: {
+        var buf: [304]u8 = undefined;
+        @memcpy(buf[0..4], "OTTO");
+        for (0..30) |i| @memcpy(buf[4 + i * 10 ..][0..10], "abcdefghij");
+        break :blk buf;
+    };
+    const face: []const u8 = &face_bytes;
+    const zlib_face = [_]u8{ 0x78, 0xda, 0xf3, 0x0f, 0x09, 0xf1, 0x4f, 0x4c, 0x4a, 0x4e, 0x49, 0x4d, 0x4b, 0xcf, 0xc8, 0xcc, 0x1a, 0x65, 0x11, 0x62, 0x01, 0x00, 0x6a, 0x2a, 0x78, 0x39 };
+
+    // Compressed: flag 1.
+    const compressed = try fontRecord(gpa, face.len, 1, &zlib_face, "");
+    defer gpa.free(compressed);
+    const out = try font(gpa, compressed, .{}, null);
+    defer gpa.free(out);
+    try testing.expectEqualStrings(face, out);
+
+    // Compressed, then obfuscated: flags 1 and 2; the key undoes the XOR first.
+    var hidden = zlib_face;
+    for (&hidden, 0..) |*byte, i| byte.* ^= "k3y"[i % 3];
+    const both = try fontRecord(gpa, face.len, 3, &hidden, "k3y");
+    defer gpa.free(both);
+    const out2 = try font(gpa, both, .{}, null);
+    defer gpa.free(out2);
+    try testing.expectEqualStrings(face, out2);
+
+    // Without the key it is not a font.
+    const nokey = try fontRecord(gpa, face.len, 3, &hidden, "");
+    defer gpa.free(nokey);
+    try testing.expectError(error.CorruptEntry, font(gpa, nokey, .{}, null));
+    // The size in the header must be what comes out.
+    const wrong = try fontRecord(gpa, face.len + 1, 1, &zlib_face, "");
+    defer gpa.free(wrong);
+    try testing.expectError(error.CorruptEntry, font(gpa, wrong, .{}, null));
+    // A size no stream of that length can have is refused before anything is allocated.
+    const huge = try fontRecord(gpa, 30000, 1, &zlib_face, "");
+    defer gpa.free(huge);
+    try testing.expectError(error.CorruptEntry, font(gpa, huge, .{}, null));
+    try testing.expectError(error.LimitExceeded, font(gpa, huge, .{ .max_entry_bytes = 1000 }, null));
+    // A stream that is cut short.
+    const cut = try fontRecord(gpa, face.len, 1, zlib_face[0..16], "");
+    defer gpa.free(cut);
+    try testing.expectError(error.CorruptEntry, font(gpa, cut, .{}, null));
+    // Not a stream at all.
+    const junk = try fontRecord(gpa, face.len, 1, "not zlib data at all", "");
+    defer gpa.free(junk);
+    try testing.expectError(error.CorruptEntry, font(gpa, junk, .{}, null));
+    // Allocation failure frees what was taken.
+    try testing.checkAllAllocationFailures(gpa, struct {
+        fn run(a: mem.Allocator, record: []const u8) !void {
+            const f = try font(a, record, .{}, null);
+            a.free(f);
+        }
+    }.run, .{both});
+}
+
+fn fontRecord(gpa: mem.Allocator, size: usize, flags: u32, data: []const u8, key: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, "FONT");
+    const data_start: u32 = @intCast(24 + key.len);
+    for ([_]u32{ @intCast(size), flags, data_start, @intCast(key.len), 24 }) |v| try out.appendSlice(gpa, &mem.toBytes(mem.nativeToBig(u32, v)));
+    try out.appendSlice(gpa, key);
+    try out.appendSlice(gpa, data);
+    return out.toOwnedSlice(gpa);
+}
+
+test "an encrypted AZW3 is reported, and its pictures are still listed" {
+    const gpa = testing.allocator;
+    const Publication = @import("../../publication.zig").Publication;
+    const file = try testBookWith(gpa, .{ .encryption = 2 });
+    defer gpa.free(file);
+    var p = try Publication.open(gpa, file, .{}, null);
+    defer p.deinit();
+    try testing.expect(p.problem != null);
+    try testing.expectEqual(diagnostics.Code.mobi_encrypted, p.problem.?.code.?);
+    // Nothing is decrypted: the book has no text, and reading says why.
+    try testing.expectEqual(0, p.toc.len);
+    var d: Diagnostic = .{};
+    try testing.expectError(error.Unsupported, p.read(gpa, 0, &d));
+    try testing.expectEqual(diagnostics.Code.mobi_encrypted, d.code.?);
+    var pictures: usize = 0;
+    for (p.resources) |r| {
+        if (mem.startsWith(u8, r.media_type, "image/png")) pictures += 1;
+    }
+    try testing.expectEqual(1, pictures);
+}
+
+test "a combined file whose KF8 half cannot be put together is read as the MOBI book" {
+    const gpa = testing.allocator;
+    const Publication = @import("../../publication.zig").Publication;
+    const file = try combinedBook(gpa, "BOUNDARY");
+    defer gpa.free(file);
+    // Damage the half's flow table, which is the second to last of its records.
+    const fdst = mem.lastIndexOf(u8, file, "FDST").?;
+    file[fdst] = 'X';
+    var p = try Publication.open(gpa, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(.mobi, p.format);
+    // Why the better half was not used.
+    try testing.expect(p.problem != null);
+    try testing.expectEqual(diagnostics.Code.mobi_index_invalid, p.problem.?.code.?);
+    const body = try p.read(gpa, 0, null);
+    defer gpa.free(body);
+    try testing.expect(mem.indexOf(u8, body, "old half") != null);
+    // The picture is listed once: the half's own records are not pictures.
+    var pictures: usize = 0;
+    for (p.resources) |r| {
+        if (mem.startsWith(u8, r.path, "images/")) pictures += 1;
+    }
+    try testing.expectEqual(1, pictures);
 }
 
 test "combined file under allocation failure" {

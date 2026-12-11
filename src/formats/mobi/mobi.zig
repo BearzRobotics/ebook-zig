@@ -154,7 +154,9 @@ pub const Mobi = struct {
             .first_image_record = field(hdr, 92),
             .huff_first = field(hdr, 96),
             .huff_count = field(hdr, 100),
-            .extra_flags = field(hdr, 224),
+            // Only newer headers have the field (calibre and KindleUnpack both
+            // check); older ones hold something else there.
+            .extra_flags = if (field(hdr, 20) >= 5) field(hdr, 224) else 0,
             .ncx_index = recordIndex(hdr, 228),
             // Before KF8 these places hold other things.
             // With a count of 1 or less the number can be anything (libmobi
@@ -239,6 +241,18 @@ pub const Mobi = struct {
         m.gpa.free(half.exth);
     }
 
+    /// The record where pictures and fonts end. In a combined file they are
+    /// stored once, before the `BOUNDARY` that starts the KF8 half, whichever
+    /// half is read; the records after it are that half's own.
+    pub fn mediaEnd(m: *const Mobi) u32 {
+        if (m.base != 0) return m.base - 1;
+        if (m.version < 8) if (m.exthRecord(121)) |r| if (r.data.len == 4) {
+            const half = be32(r.data);
+            if (half != 0 and half < m.db.recordCount() and mem.startsWith(u8, m.db.record(half - 1), "BOUNDARY")) return half - 1;
+        };
+        return @intCast(m.db.recordCount());
+    }
+
     /// Replaces this book with its KF8 half.
     pub fn adopt(m: *Mobi, half: Mobi) void {
         m.gpa.free(m.exth);
@@ -267,7 +281,9 @@ pub const Mobi = struct {
         }
         const full = m.flowsEnd();
         if (full > @min(m.limits.max_entry_bytes, m.limits.max_mobi_text)) return fail(diag, .limit_entry_bytes, m.db.offsets[m.base] + 4, error.LimitExceeded);
-        var out = try gpa.alloc(u8, full);
+        // Room for a book whose records hold more than the header says: the
+        // surplus is cut off below, as KindleUnpack and calibre do.
+        var out = try gpa.alloc(u8, @as(usize, full) + max_surplus);
         errdefer gpa.free(out);
         var huff: ?huffcdic.Decoder = null;
         defer if (huff) |*h| h.deinit();
@@ -276,10 +292,14 @@ pub const Mobi = struct {
         for (1..@as(usize, m.text_record_count) + 1) |i| {
             n += try m.decodeRecord(i, if (huff) |*h| h else null, out[n..], diag);
         }
-        if (n == out.len) return out;
-        if (n != m.text_length) return fail(diag, .mobi_text_invalid, m.db.offsets[m.base] + 4, error.CorruptEntry);
+        if (n > full) n = full;
+        if (n != full and n != m.text_length) return fail(diag, .mobi_text_invalid, m.db.offsets[m.base] + 4, error.CorruptEntry);
         return gpa.realloc(out, n);
     }
+
+    /// Bytes the text records may hold beyond the declared length before the
+    /// book counts as damaged.
+    const max_surplus = 1 << 16;
 
     /// How long the text records are together. Some KF8 headers count only
     /// the first flow, and the flow table (`FDST`) says where the last ends.
@@ -319,7 +339,7 @@ pub const Mobi = struct {
             else => return fail(diag, .mobi_compression, m.db.offsets[m.base], error.Unsupported),
         }
         const set = try m.charset(diag);
-        const out = try gpa.alloc(u8, m.text_length);
+        const out = try gpa.alloc(u8, @as(usize, m.text_length) + max_surplus);
         defer gpa.free(out);
         var huff: ?huffcdic.Decoder = null;
         defer if (huff) |*h| h.deinit();
@@ -334,7 +354,7 @@ pub const Mobi = struct {
             }
             end = n;
         }
-        return markup.convert(gpa, out[0..end], set, m.limits, diag);
+        return markup.convert(gpa, out[0..@min(end, m.text_length)], set, m.limits, diag);
     }
 
     const max_head_records = 16;
@@ -377,8 +397,10 @@ pub const Mobi = struct {
                 for (ncx.entries) |e| if (e.get(1, 0)) |position| try anchors.append(gpa, position);
             }
         } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (m.header_length == 0 and !mem.startsWith(u8, mem.trimStart(u8, t, " \t\r\n"), "<")) {
-            const marked = try paragraphs(gpa, t);
+        // A byte order mark is not part of the text.
+        const unmarked = if (mem.startsWith(u8, t, "\xef\xbb\xbf")) t[3..] else t;
+        if (m.header_length == 0 and !mem.startsWith(u8, mem.trimStart(u8, unmarked, " \t\r\n"), "<")) {
+            const marked = try paragraphs(gpa, unmarked);
             defer gpa.free(marked);
             return markup.convert(gpa, marked, set, m.limits, diag);
         }
@@ -719,6 +741,131 @@ test "trailing entries are stripped from text records" {
     try testing.expectEqual(@as(usize, 0), trailingSize("", 0xffff));
     // More flags set than data cannot underflow.
     try testing.expect(trailingSize(&[_]u8{ 0x81, 0x81 }, 0xffff) <= 2);
+}
+
+test "trailing entries: several flag bits, long sizes and the multibyte bit together" {
+    // Bits 1 and 2: two entries, the one of bit 1 last. Each size counts its own bytes.
+    const two = "hi" ++ [_]u8{ 0xbb, 0xbb, 0x83 } ++ [_]u8{ 0xcc, 0x82 };
+    try testing.expectEqual(@as(usize, 5), trailingSize(two, 0b110));
+    try testing.expectEqual(@as(usize, 2), trailingSize(two, 0b010));
+    // Bit 0 as well: its count is the byte before the entries (low two bits, plus one).
+    const three = "hi" ++ [_]u8{ 0x99, 0x01 } ++ [_]u8{ 0xbb, 0xbb, 0x83 } ++ [_]u8{ 0xcc, 0x82 };
+    try testing.expectEqual(@as(usize, 7), trailingSize(three, 0b111));
+    try testing.expectEqual(@as(usize, 1), trailingSize("hi\x00", 0b001));
+    try testing.expectEqual(@as(usize, 2), trailingSize("text\xa9\x01", 0b001));
+    // A count that reaches past the start cannot underflow.
+    try testing.expectEqual(@as(usize, 3), trailingSize("hi\x03", 0b001));
+    // A size of two bytes: 130 = 1 * 128 + 2.
+    const long = "text" ++ @as([128]u8, @splat('x')) ++ [_]u8{ 0x81, 0x02 };
+    try testing.expectEqual(@as(usize, 130), trailingSize(long, 0b10));
+    // A flag bit above the ones that matter still reads one entry.
+    try testing.expectEqual(@as(usize, 3), trailingSize("hi" ++ [_]u8{ 0xaa, 0xaa, 0x83 }, 0b1000));
+    try testing.expectEqual(@as(usize, 0), trailingSize("hi", 0));
+}
+
+test "trailing entries are dropped when the text is read, but only where the header has the field" {
+    const gpa = testing.allocator;
+    const first = "Hello" ++ [_]u8{ 0xbb, 0xbb, 0x83, 0xcc, 0x82 };
+    const second = "!" ++ [_]u8{ 0xcc, 0x82, 0xdd, 0x82 };
+    const file = try testBook(.{ .compression = 1, .extra_flags = 0b110 }, &.{ first, second }, 6);
+    defer gpa.free(file);
+    var m = try Mobi.open(gpa, file, .{}, null);
+    defer m.deinit();
+    const t = try m.text(gpa, null);
+    defer gpa.free(t);
+    try testing.expectEqualStrings("Hello!", t);
+    // Before version 5 those bytes are something else, and the text is whole.
+    const old = try testBook(.{ .compression = 1, .extra_flags = 0b10, .version = 4 }, &.{"Hello\xaa\x82"}, 7);
+    defer gpa.free(old);
+    var o = try Mobi.open(gpa, old, .{}, null);
+    defer o.deinit();
+    try testing.expectEqual(@as(u32, 0), o.extra_flags);
+    const whole = try o.text(gpa, null);
+    defer gpa.free(whole);
+    try testing.expectEqualStrings("Hello\xaa\x82", whole);
+}
+
+test "records that hold more than the declared length are cut to it" {
+    const gpa = testing.allocator;
+    const file = try testBook(.{ .compression = 1 }, &.{ "Hello, ", "world!!" }, 12);
+    defer gpa.free(file);
+    var m = try Mobi.open(gpa, file, .{}, null);
+    defer m.deinit();
+    const t = try m.text(gpa, null);
+    defer gpa.free(t);
+    try testing.expectEqualStrings("Hello, world", t);
+    var x = try m.xhtml(gpa, null);
+    x.deinit();
+    // The head is cut the same way.
+    var h = try m.head(gpa, null);
+    h.deinit();
+    // Records that hold less are still damage.
+    const short = try testBook(.{ .compression = 1 }, &.{ "Hello, ", "wor" }, 12);
+    defer gpa.free(short);
+    var s = try Mobi.open(gpa, short, .{}, null);
+    defer s.deinit();
+    try testing.expectError(error.CorruptEntry, s.text(gpa, null));
+}
+
+test "a PalmDOC book that starts with a byte order mark" {
+    const gpa = testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "\xef\xbb\xbf<html><body><p>one</p></body></html>", "<p>one</p>" },
+        .{ "\xef\xbb\xbfplain\n\nwords", "<p>plain</p><p>words</p>" },
+    };
+    for (cases) |case| {
+        var r0: [16]u8 = @splat(0);
+        mem.writeInt(u16, r0[0..2], 1, .big);
+        mem.writeInt(u32, r0[4..8], @intCast(case[0].len), .big);
+        mem.writeInt(u16, r0[8..10], 1, .big);
+        const file = try palmdb.testDatabase(gpa, "TEXtREAd", &.{ &r0, case[0] });
+        defer gpa.free(file);
+        var m = try Mobi.open(gpa, file, .{}, null);
+        defer m.deinit();
+        var x = try m.xhtml(gpa, null);
+        defer x.deinit();
+        try testing.expect(mem.indexOf(u8, x.bytes, case[1]) != null);
+        try testing.expect(mem.indexOf(u8, x.bytes, "\xc3\xaf") == null); // no `ï`
+        try testing.expect(mem.indexOf(u8, x.bytes, "\u{feff}") == null);
+        try testing.expect(mem.indexOf(u8, x.bytes, "&lt;") == null);
+    }
+}
+
+test "a book whose head is never closed keeps its text" {
+    const gpa = testing.allocator;
+    const html = "<html><head><title>T</title><body><p>The whole book</p></body></html>";
+    const file = try testBook(.{ .compression = 1 }, &.{html}, html.len);
+    defer gpa.free(file);
+    var m = try Mobi.open(gpa, file, .{}, null);
+    defer m.deinit();
+    var x = try m.xhtml(gpa, null);
+    defer x.deinit();
+    try testing.expect(mem.indexOf(u8, x.bytes, "<p>The whole book</p>") != null);
+    try testing.expectEqual(@as(u32, 1), x.stats.unclosed_head);
+}
+
+test "damage in the picture records or the padding leaves the text as it was" {
+    // The fuzz test above only asks that nothing crashes; this asks that what
+    // does not matter does not change the result.
+    const gpa = testing.allocator;
+    const r0 = try record0(gpa, .{ .compression = 1, .exth = true }, 2, 12);
+    defer gpa.free(r0);
+    const good = try palmdb.testDatabase(gpa, "BOOKMOBI", &.{ r0, "Hello, ", "world", "\x89PNG\r\n\x1a\nxx" });
+    defer gpa.free(good);
+    const work = try gpa.dupe(u8, good);
+    defer gpa.free(work);
+    const picture = mem.indexOf(u8, good, "\x89PNG").?;
+    for (picture..work.len) |at| {
+        @memcpy(work, good);
+        for ([_]u8{ 0, 0xff, '<' }) |bad| {
+            work[at] = bad;
+            var m = try Mobi.open(gpa, work, .{}, null);
+            defer m.deinit();
+            const t = try m.text(gpa, null);
+            defer gpa.free(t);
+            try testing.expectEqualStrings("Hello, world", t);
+        }
+    }
 }
 
 test "HUFF/CDIC text, end to end" {

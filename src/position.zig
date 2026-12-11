@@ -20,6 +20,7 @@ const Error = diagnostics.Error;
 const block_list = @import("blocks.zig");
 const publication = @import("publication.zig");
 const Publication = publication.Publication;
+const Format = @import("detect.zig").Format;
 
 const OOM = mem.Allocator.Error;
 
@@ -212,7 +213,7 @@ pub fn capture(gpa: mem.Allocator, p: *const Publication, resource: u32, doc: *c
     var squeezed: Squeezed = try .init(gpa, doc);
     defer squeezed.deinit(gpa);
     // A comic's page holds only its number: the picture's name is the place.
-    if (p.format == .cbz or p.format == .cbr) squeezed.text = squeezed.text[0..0];
+    if (isComic(p.format)) squeezed.text = squeezed.text[0..0];
     const at = @min(squeezed.index(offset), squeezed.text.len);
 
     var start = at;
@@ -247,6 +248,13 @@ pub fn capture(gpa: mem.Allocator, p: *const Publication, resource: u32, doc: *c
         .lean = lean,
         .before = before,
         .after = after,
+    };
+}
+
+fn isComic(format: Format) bool {
+    return switch (format) {
+        .cbz, .cbr, .cb7, .cbt => true,
+        else => false,
     };
 }
 
@@ -362,7 +370,7 @@ fn comicPage(p: *const Publication, point: Point) ?Resolved {
 /// text documents. Several threads may call it at once, as `p.blocks`.
 pub fn resolve(gpa: mem.Allocator, p: *Publication, point: Point) Error!?Resolved {
     const count = p.resources.len;
-    if (p.format == .cbz or p.format == .cbr) return comicPage(p, point);
+    if (isComic(p.format)) return comicPage(p, point);
     // The document that had the point: by path, else by index.
     var home: ?usize = null;
     var by_path = false;

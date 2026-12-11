@@ -26,6 +26,9 @@
 //!   `.fb2` file.
 //! - CBR: anything with a RAR signature, since comics are the only use read
 //!   here. Whether it holds pictures is found when it is opened.
+//! - CB7: anything with a 7z signature, as for CBR.
+//! - CBT: a first block that is a tar header with a right checksum, and
+//!   nothing above.
 //! - CBZ: a ZIP none of the above, holding pictures and beside them only
 //!   notes and metadata. Heuristic: there is no specification.
 
@@ -36,6 +39,8 @@ const Limits = @import("limits.zig").Limits;
 const zip = @import("zip.zig");
 const comic = @import("formats/comic/comic.zig");
 const rar = @import("rar.zig");
+const sevenz = @import("sevenz.zig");
+const tar = @import("tar.zig");
 
 pub const Format = enum {
     epub,
@@ -49,6 +54,10 @@ pub const Format = enum {
     cbz,
     /// A comic: page pictures in a RAR.
     cbr,
+    /// A comic: page pictures in a 7z archive.
+    cb7,
+    /// A comic: page pictures in a tar archive.
+    cbt,
     /// A ZIP archive that none of the rules above recognizes.
     zip,
     unknown,
@@ -59,7 +68,10 @@ const epub_mimetype = "application/epub+zip";
 pub fn detect(gpa: mem.Allocator, bytes: []const u8, limits: Limits) error{OutOfMemory}!Format {
     if (mem.startsWith(u8, bytes, "PK")) return detectZip(gpa, bytes, limits);
     if (rar.isRar(bytes)) return .cbr;
-    return detectPalm(bytes) orelse if (isFictionBook(bytes)) .fb2 else .unknown;
+    if (sevenz.is7z(bytes)) return .cb7;
+    if (detectPalm(bytes)) |found| return found;
+    if (tar.isTar(bytes)) return .cbt;
+    return if (isFictionBook(bytes)) .fb2 else .unknown;
 }
 
 fn detectZip(gpa: mem.Allocator, bytes: []const u8, limits: Limits) error{OutOfMemory}!Format {

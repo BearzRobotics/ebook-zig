@@ -13,7 +13,7 @@ tested.
 
 | | |
 |---|---|
-| Read | EPUB 2 and 3, DAISY 2.02 and 3, MOBI (and PalmDOC), AZW3/KF8, FictionBook 2, CBZ and CBR comics; EPUB and DAISY also unzipped |
+| Read | EPUB 2 and 3, DAISY 2.02 and 3, MOBI (and PalmDOC), AZW3/KF8, FictionBook 2, CBZ, CBR, CB7 and CBT comics; EPUB and DAISY also unzipped |
 | One model | metadata, cover, resources, reading order, contents, page list, landmarks |
 | Content | any text document as a flat list of blocks: headings, paragraphs, lists, tables, notes, pictures, links, anchors; language and direction |
 | Saved places | reading positions and highlights that survive a new version of the library |

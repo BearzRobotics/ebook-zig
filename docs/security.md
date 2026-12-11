@@ -82,6 +82,16 @@ the XML depth; sections, pictures and contents entries by
 `max_package_entries`. It is tested with allocation failures and random byte
 changes. CBZ archives go through the ZIP reader and its limits.
 
+## CB7 and CBT, 2026-12-10
+
+Not separately reviewed. The 7z, LZMA and tar readers are Zig (decision 0011).
+Entry and folder counts follow `max_archive_entries`; headers are at most
+64 MiB; a file, and the LZMA window, at most `max_entry_bytes`; what one read
+decompresses at most `max_inflated_bytes`; what is kept of solid blocks at
+most `max_solid_cache`. Tested with cut and changed files, changed headers with
+right checksums, random input to the decoders and allocation failures. A read
+of a solid block can cost as much time as decompressing the whole block.
+
 ## CBR and libarchive, 2026-12-08
 
 C code now parses untrusted input when built with `-Dcbr` (decision 0009).

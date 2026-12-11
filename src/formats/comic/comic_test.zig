@@ -161,3 +161,159 @@ test "a CBR under allocation failure" {
         }
     }.run, .{file});
 }
+
+const pages = [_][]const u8{
+    @embedFile("../../testdata/p1.png"),
+    @embedFile("../../testdata/p2.png"),
+    @embedFile("../../testdata/p10.png"),
+};
+
+/// Opens `file` and expects the three test pages and the metadata.
+fn expectPages(file: []const u8, format: ebook.Format) !void {
+    const gpa = testing.allocator;
+    var p = try Publication.open(gpa, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(format, p.format);
+    try testing.expectEqualStrings("Tales #3", p.metadata.titles[0]);
+    try testing.expect(p.problem == null);
+    try testing.expectEqual(pages.len, p.sections.len);
+    // Backwards, so that no read leans on the one before.
+    var i: usize = pages.len;
+    while (i > 0) {
+        i -= 1;
+        const picture = try p.read(gpa, p.pageImage(@intCast(i)).?, null);
+        defer gpa.free(picture);
+        try testing.expectEqualStrings(pages[i], picture);
+    }
+}
+
+// Written by 7-Zip 26.00: solid LZMA2 and LZMA with a 4 KiB dictionary,
+// which the files are longer than, Deflate, and Delta before LZMA2.
+test "CB7 comics from 7-Zip" {
+    try expectPages(@embedFile("../../testdata/lzma2.cb7"), .cb7);
+    try expectPages(@embedFile("../../testdata/lzma.cb7"), .cb7);
+    try expectPages(@embedFile("../../testdata/deflate.cb7"), .cb7);
+    try expectPages(@embedFile("../../testdata/delta.cb7"), .cb7);
+}
+
+test "CB7 entries that are not read" {
+    const gpa = testing.allocator;
+    var diag: ebook.Diagnostic = .{};
+    // PPMd, and encryption: the archive lists, the pages do not read.
+    for ([_][]const u8{ @embedFile("../../testdata/ppmd.cb7"), @embedFile("../../testdata/encrypted.cb7") }, [_]ebook.diagnostics.Code{ .sevenz_invalid, .sevenz_encrypted }) |file, code| {
+        var p = try Publication.open(gpa, file, .{}, null);
+        defer p.deinit();
+        try testing.expectEqual(3, p.sections.len);
+        try testing.expectError(error.Unsupported, p.read(gpa, 0, &diag));
+        try testing.expectEqual(code, diag.code);
+    }
+    // With the names encrypted too there is nothing to list.
+    try testing.expectError(error.Unsupported, Publication.open(gpa, @embedFile("../../testdata/hidden.cb7"), .{}, &diag));
+    try testing.expectEqual(.sevenz_encrypted, diag.code);
+}
+
+/// Opens every cut and many changed bytes of `file`, and reads what lists.
+fn damage(file: []const u8) !void {
+    const gpa = testing.allocator;
+    const copy = try gpa.dupe(u8, file);
+    defer gpa.free(copy);
+    var prng = std.Random.DefaultPrng.init(0xc0);
+    const random = prng.random();
+    for (0..600) |round| {
+        @memcpy(copy, file);
+        var cut = copy;
+        if (round < 200) cut = copy[0 .. copy.len * round / 200] else for (0..random.intRangeAtMost(usize, 1, 4)) |_| {
+            copy[random.uintLessThan(usize, copy.len)] ^= random.int(u8);
+        }
+        var p = Publication.open(gpa, cut, .{ .max_entry_bytes = 1 << 20 }, null) catch continue;
+        defer p.deinit();
+        for (0..p.sections.len) |i| {
+            const picture = p.read(gpa, @intCast(i), null) catch continue;
+            gpa.free(picture);
+        }
+    }
+}
+
+test "damaged CB7 and CBT comics are errors, never crashes" {
+    try damage(@embedFile("../../testdata/lzma2.cb7"));
+    try damage(@embedFile("../../testdata/lzma.cb7"));
+    try damage(@embedFile("../../testdata/delta.cb7"));
+    try damage(@embedFile("../../testdata/pax.cbt"));
+    try damage(@embedFile("../../testdata/gnu.cbt"));
+}
+
+// Changed headers with their checksum put right, so that the parser and not
+// the checksum meets them.
+test "a 7z header with changes and a right checksum" {
+    const gpa = testing.allocator;
+    const file = try ebook.sevenz.testArchive(gpa, &.{ .{ "1.jpg", jpeg }, .{ "a/2.jpg", jpeg }, .{ "ComicInfo.xml", info } });
+    defer gpa.free(file);
+    const header = 32 + mem.readInt(u64, file[12..20], .little);
+    const copy = try gpa.dupe(u8, file);
+    defer gpa.free(copy);
+    var prng = std.Random.DefaultPrng.init(0x72);
+    const random = prng.random();
+    for (0..4000) |_| {
+        @memcpy(copy, file);
+        for (0..random.intRangeAtMost(usize, 1, 5)) |_| {
+            copy[random.intRangeLessThan(usize, @intCast(header), copy.len)] = random.int(u8);
+        }
+        mem.writeInt(u32, copy[28..32], std.hash.Crc32.hash(copy[@intCast(header)..]), .little);
+        mem.writeInt(u32, copy[8..12], std.hash.Crc32.hash(copy[12..32]), .little);
+        var p = Publication.open(gpa, copy, .{ .max_entry_bytes = 1 << 20 }, null) catch continue;
+        defer p.deinit();
+        for (0..p.sections.len) |i| {
+            const picture = p.read(gpa, @intCast(i), null) catch continue;
+            gpa.free(picture);
+        }
+    }
+}
+
+test "a stored 7z and a CBT built here" {
+    const gpa = testing.allocator;
+    const seven = try ebook.sevenz.testArchive(gpa, &.{ .{ "p10.png", "ten" }, .{ "../p1.jpg", "one" }, .{ "p2.jpg", "two" }, .{ "ComicInfo.xml", info } });
+    defer gpa.free(seven);
+    const tarred = try ebook.tar.testArchive(gpa, &.{
+        .{ .name = "dir/", .data = "", .kind = '5' },
+        .{ .name = "./p10.png", .data = "ten" },
+        .{ .name = "link.png", .data = "", .kind = '2' },
+        .{ .name = "../p1.jpg", .data = "one" },
+        .{ .name = "p2.jpg", .data = "two" },
+        .{ .name = "ComicInfo.xml", .data = info },
+    });
+    defer gpa.free(tarred);
+    for ([_][]const u8{ seven, tarred }, [_]ebook.Format{ .cb7, .cbt }) |file, format| {
+        try testing.expectEqual(format, try ebook.detect.detect(gpa, file, .{}));
+        var p = try Publication.open(gpa, file, .{}, null);
+        defer p.deinit();
+        try testing.expectEqual(3, p.sections.len);
+        // The unsafe name was replaced, so it sorts as `entry<n>.jpg`.
+        for ([_][]const u8{ "one", "two", "ten" }, 0..) |expected, i| {
+            const picture = try p.read(gpa, p.pageImage(@intCast(i)).?, null);
+            defer gpa.free(picture);
+            try testing.expectEqualStrings(expected, picture);
+        }
+        try testing.expectError(error.LimitExceeded, Publication.open(gpa, file, .{ .max_archive_entries = 1 }, null));
+        var small = try Publication.open(gpa, file, .{ .max_entry_bytes = 2 }, null);
+        defer small.deinit();
+        try testing.expectError(error.LimitExceeded, small.read(gpa, 0, null));
+    }
+    // A tar cut inside its second file keeps the first and says so.
+    var cut = try Publication.open(gpa, tarred[0 .. 4 * 512 + 100], .{}, null);
+    defer cut.deinit();
+    try testing.expectEqual(1, cut.sections.len);
+    try testing.expectEqual(.tar_invalid, cut.problem.?.code);
+}
+
+test "CB7 and CBT under allocation failure" {
+    for ([_][]const u8{ @embedFile("../../testdata/lzma2.cb7"), @embedFile("../../testdata/lzma.cb7"), @embedFile("../../testdata/gnu.cbt") }) |file| {
+        try testing.checkAllAllocationFailures(testing.allocator, struct {
+            fn run(gpa: mem.Allocator, bytes: []const u8) !void {
+                var p = try Publication.open(gpa, bytes, .{}, null);
+                defer p.deinit();
+                const picture = try p.read(gpa, 0, null);
+                gpa.free(picture);
+            }
+        }.run, .{file});
+    }
+}

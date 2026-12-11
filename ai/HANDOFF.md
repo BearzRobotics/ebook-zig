@@ -34,6 +34,10 @@ Chrome 158. The most important: `white-space: pre-wrap` followed by
 Consumers must note: default margins are logical, and `style.Box` has `mask_*`
 fields.
 
+On `main`, after rc.8 (unreleased): CB7 and CBT comics (decision 0011).
+Consumers with exhaustive switches must handle `Format.cb7` and `.cbt`;
+`Limits.max_solid_cache` is new.
+
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.
 

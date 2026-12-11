@@ -212,7 +212,7 @@ fn checkOther(gpa: mem.Allocator, c: *Collector, bytes: []const u8, limits: Limi
     if (p.containerArchive()) |a| a.metered = true;
     if (p.problem) |d| try c.diagnostic(.unreadable, d);
     // A comic need not say anything about itself.
-    if (p.metadata.titles.len == 0 and p.format != .cbz and p.format != .cbr) try c.add(.required_metadata, "", "no title");
+    if (p.metadata.titles.len == 0 and p.source != .comic) try c.add(.required_metadata, "", "no title");
     try checkTargets(c, p.toc);
     try checkTargets(c, p.page_list);
 

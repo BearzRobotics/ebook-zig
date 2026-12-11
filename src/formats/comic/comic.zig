@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
-//! Comic book archives: page pictures in a ZIP (`.cbz`) or a RAR (`.cbr`,
-//! see `rar.zig`). There is no formal specification; pages are read in the order of their names, with numbers
+//! Comic book archives: page pictures in a ZIP (`.cbz`), a RAR (`.cbr`, see
+//! `rar.zig`), a 7z (`.cb7`, `sevenz.zig`) or a tar archive (`.cbt`,
+//! `tar.zig`). There is no formal specification; pages are read in the order of their names, with numbers
 //! compared as numbers, which is what comic readers do. Metadata comes from
 //! `ComicInfo.xml` when there is one (schema 2.0,
 //! github.com/anansi-project/comicinfo).
-//!
-//! `.cb7` (7-Zip) and `.cbt` (tar) archives are not read.
 
 const std = @import("std");
 const mem = std.mem;
@@ -15,6 +14,8 @@ const Diagnostic = diagnostics.Diagnostic;
 const Error = diagnostics.Error;
 const zip = @import("../../zip.zig");
 const rar = @import("../../rar.zig");
+const sevenz = @import("../../sevenz.zig");
+const tar = @import("../../tar.zig");
 const Limits = @import("../../limits.zig").Limits;
 const xmldoc = @import("../../xmldoc.zig");
 const package = @import("../epub/package.zig");
@@ -121,6 +122,8 @@ pub const Info = struct {
 pub const Container = union(enum) {
     zip: zip.Archive,
     rar: rar.Archive,
+    sevenz: sevenz.Archive,
+    tar: tar.Archive,
 
     fn deinit(c: *Container) void {
         switch (c.*) {
@@ -150,7 +153,7 @@ pub const Container = union(enum) {
     fn read(c: *Container, gpa: mem.Allocator, index: u32, diag: ?*Diagnostic) Error![]u8 {
         return switch (c.*) {
             .zip => |*z| z.read(gpa, &z.entries[index], diag),
-            .rar => |*r| r.read(gpa, &r.entries[index], diag),
+            inline .rar, .sevenz, .tar => |*r| r.read(gpa, &r.entries[index], diag),
         };
     }
 };
@@ -173,6 +176,16 @@ pub const Book = struct {
     /// Takes ownership of `archive`, also when it fails.
     pub fn openArchive(gpa: mem.Allocator, archive: zip.Archive, diag: ?*Diagnostic) Error!Book {
         return open(gpa, .{ .zip = archive }, diag);
+    }
+
+    /// Takes ownership of `archive`, also when it fails.
+    pub fn openSevenz(gpa: mem.Allocator, archive: sevenz.Archive, diag: ?*Diagnostic) Error!Book {
+        return open(gpa, .{ .sevenz = archive }, diag);
+    }
+
+    /// Takes ownership of `archive`, also when it fails.
+    pub fn openTar(gpa: mem.Allocator, archive: tar.Archive, diag: ?*Diagnostic) Error!Book {
+        return open(gpa, .{ .tar = archive }, diag);
     }
 
     /// Takes ownership of `archive`, also when it fails.
@@ -214,8 +227,8 @@ pub const Book = struct {
 
         var info: Info = .{};
         var problem: ?Diagnostic = switch (owned) {
-            .zip => null,
-            .rar => |r| r.problem,
+            .zip, .sevenz => null,
+            inline .rar, .tar => |r| r.problem,
         };
         if (info_entry) |e| {
             var found: Diagnostic = .{};

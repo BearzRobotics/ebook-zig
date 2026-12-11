@@ -7,8 +7,8 @@ accepts it. Sizes are rough: S is one sitting, M a few, L a project of its own.
 ## 1. Finish measuring (mostly done)
 
 The public corpus is downloaded and checksummed (`tests/corpus/SHA256SUMS`).
-Left: a real HUFF/CDIC book; that decoder is unverified, and no Gutenberg file
-surveyed uses it.
+Left: more HUFF/CDIC books; the decoder is checked on libmobi's sample only, and
+no Gutenberg file surveyed uses it.
 
 ## 2. Close the small EPUB gaps (done 2026-12-06)
 
@@ -81,12 +81,12 @@ Proposed order; nothing is scheduled.
    Dictionaries 1.0 §2.5.1.3, Manifest Role §2.2, Previews 1.0 §3.4). Region-Based
    Navigation does not use package collections; its data navigation document and `nav`
    are checked (§2 and §3, `EBZ-VAL` navigation document findings), 2026-12-10.
-7. **Samples.** Still none with HUFF/CDIC; one DAISY 3 book.
+7. **Samples.** One HUFF/CDIC book (libmobi's) and one DAISY 3 book.
 8. A review of the code by a person, and longer coverage-guided fuzzing.
 
 FictionBook, CBZ and CBR were added 2026-12-08 (SPEC 3.5, 3.6). Left for them: full
-FictionBook books, real CBZ comics and real RAR 5 comics to test with; CB7 and
-CBT; keeping the vendored libarchive current.
+FictionBook books, real CBZ, CB7 and CBT comics and real RAR 5 comics to test
+with (CB7 and CBT were added 2026-12-10, decision 0011); keeping the vendored libarchive current.
 
 ## Not planned until decided
 

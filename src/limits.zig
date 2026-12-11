@@ -24,6 +24,10 @@ pub const Limits = struct {
     /// bounded by `max_entry_bytes`. A `zip.Archive` used directly counts
     /// every read unless sealed.
     max_inflated_bytes: u64 = 4 * gib,
+    /// Most memory a CB7 comic keeps of its decompressed "solid" blocks, so
+    /// that each page does not decompress all those before it again. 0 keeps
+    /// nothing.
+    max_solid_cache: u64 = 512 * mib,
     /// XML nesting depth, forwarded to xml-zig's `max_depth`.
     max_xml_depth: u32 = 256,
     /// Largest XML document accepted, forwarded to xml-zig's `max_input_bytes`.

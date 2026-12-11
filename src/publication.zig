@@ -30,6 +30,8 @@ const split = @import("formats/mobi/split.zig");
 const fb2 = @import("formats/fb2/fb2.zig");
 const comic = @import("formats/comic/comic.zig");
 const rar = @import("rar.zig");
+const sevenz = @import("sevenz.zig");
+const tar = @import("tar.zig");
 
 pub const Format = detect.Format;
 
@@ -41,7 +43,7 @@ pub const Source = union(enum) {
     /// An AZW3 book whose structure could be read.
     kf8: Kf8,
     fb2: fb2.Book,
-    /// A CBZ or CBR comic.
+    /// A CBZ, CBR, CB7 or CBT comic.
     comic: comic.Book,
 };
 
@@ -181,14 +183,24 @@ pub const Publication = struct {
     problem: ?Diagnostic,
 
     /// Opens an EPUB, DAISY 2.02, DAISY 3, MOBI, AZW3, FictionBook or comic
-    /// (CBZ or CBR) publication. `bytes` must outlive it.
+    /// (CBZ, CBR, CB7 or CBT) publication. `bytes` must outlive it. A CB7 may
+    /// keep what it decompresses, allocated with `gpa`: if several threads
+    /// read it, `gpa` must allow that.
     pub fn open(gpa: mem.Allocator, bytes: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Publication {
         if (rar.isRar(bytes)) {
             const archive = try rar.Archive.open(gpa, bytes, limits, diag);
             return build(gpa, .cbr, .{ .comic = try comic.Book.openRar(gpa, archive, diag) });
         }
+        if (sevenz.is7z(bytes)) {
+            const archive = try sevenz.Archive.open(gpa, bytes, limits, diag);
+            return build(gpa, .cb7, .{ .comic = try comic.Book.openSevenz(gpa, archive, diag) });
+        }
         if (!mem.startsWith(u8, bytes, "PK")) {
             const format = try detect.detect(gpa, bytes, limits);
+            if (format == .cbt) {
+                const archive = try tar.Archive.open(gpa, bytes, limits, diag);
+                return build(gpa, format, .{ .comic = try comic.Book.openTar(gpa, archive, diag) });
+            }
             if (format == .fb2) return build(gpa, format, .{ .fb2 = try fb2.Book.open(gpa, bytes, limits, diag) });
             if (format != .mobi and format != .azw3) return unsupported(format, diag);
             return build(gpa, format, .{ .mobi = try Mobi.open(gpa, bytes, limits, diag) });
@@ -224,7 +236,7 @@ pub const Publication = struct {
                 break :blk .{ .fb2 = try fb2.Book.open(gpa, bytes, owned.limits, diag) };
             },
             .cbz => .{ .comic = try comic.Book.openArchive(gpa, owned, diag) },
-            .mobi, .azw3, .cbr, .zip, .unknown => {
+            .mobi, .azw3, .cbr, .cb7, .cbt, .zip, .unknown => {
                 owned.deinit();
                 return unsupported(format, diag);
             },
@@ -402,7 +414,7 @@ pub const Publication = struct {
             .daisy3 => |*d| &d.archive,
             .comic => |*c| switch (c.container) {
                 .zip => |*z| z,
-                .rar => null,
+                .rar, .sevenz, .tar => null,
             },
             .mobi, .kf8, .fb2 => null,
         };

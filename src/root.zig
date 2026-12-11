@@ -38,6 +38,9 @@ pub const mobi = struct {
 pub const fb2 = @import("formats/fb2/fb2.zig");
 pub const comic = @import("formats/comic/comic.zig");
 pub const rar = @import("rar.zig");
+pub const sevenz = @import("sevenz.zig");
+pub const tar = @import("tar.zig");
+pub const lzma = @import("lzma.zig");
 /// Saved reading positions and highlights.
 pub const position = @import("position.zig");
 pub const smil = @import("smil.zig");
@@ -83,6 +86,9 @@ test {
     _ = @import("position_test.zig");
     _ = comic;
     _ = rar;
+    _ = sevenz;
+    _ = tar;
+    _ = lzma;
     _ = @import("formats/fb2/charset.zig");
     _ = @import("formats/fb2/fb2_test.zig");
     _ = @import("formats/comic/comic_test.zig");

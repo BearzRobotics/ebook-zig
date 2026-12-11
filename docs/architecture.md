@@ -41,6 +41,7 @@ Only what exists is described here; the plan is in `ai/SPEC.md`.
 | `src/formats/mobi/split.zig` | Cutting converted MOBI text into parts. |
 | `src/limits.zig` | `Limits`: every resource bound, with defaults. |
 | `src/diagnostics.zig` | `Error`, `Code` (stable ids `EBZ-...`), `Category` (SPEC §7), `Diagnostic` (fixed size, no allocation). |
+| `src/sevenz.zig`, `src/lzma.zig`, `src/tar.zig` | The 7z, LZMA and tar readers, for comics. |
 | `src/zip.zig` | Read-only ZIP over an in-memory file. Rejects unsafe names on read, duplicate names on open. |
 | `src/xmldoc.zig` | The only place that calls xml-zig; maps limits and errors. |
 | `src/detect.zig` | Format detection (claims, not validity). |

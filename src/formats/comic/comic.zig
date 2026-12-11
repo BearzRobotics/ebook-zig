@@ -34,6 +34,24 @@ pub fn imageType(name: []const u8) ?[]const u8 {
     return null;
 }
 
+/// `name`, or if a page has it already, the name with `~<index>` before its
+/// extension (and a number after that, in the unlikely case that it is taken
+/// too). The result is remembered in `taken`.
+fn uniqueName(a: mem.Allocator, taken: *std.StringHashMapUnmanaged(void), name: []const u8, index: usize) OOM![]const u8 {
+    var candidate = name;
+    var attempt: u32 = 0;
+    while (taken.contains(candidate)) : (attempt += 1) {
+        const extension = std.fs.path.extension(name);
+        const stem = name[0 .. name.len - extension.len];
+        candidate = if (attempt == 0)
+            try std.fmt.allocPrint(a, "{s}~{d}{s}", .{ stem, index, extension })
+        else
+            try std.fmt.allocPrint(a, "{s}~{d}-{d}{s}", .{ stem, index, attempt, extension });
+    }
+    try taken.put(a, candidate, {});
+    return candidate;
+}
+
 /// Files that systems and tools leave in archives.
 fn isClutter(name: []const u8) bool {
     if (mem.startsWith(u8, name, "__MACOSX/")) return true;
@@ -207,6 +225,9 @@ pub const Book = struct {
         const a = arena.allocator();
 
         var pages: std.ArrayList(Page) = .empty;
+        // The names given to pages, which must stay one page each: a name that
+        // is safe may be that of another entry, as `/1.jpg` and `1.jpg` are.
+        var taken: std.StringHashMapUnmanaged(void) = .empty;
         var info_entry: ?Page = null;
         for (0..owned.count()) |index| {
             const raw = owned.name(index);
@@ -214,9 +235,10 @@ pub const Book = struct {
             if (mem.endsWith(u8, raw, "/")) continue;
             const name = try zip.safeName(a, raw, index);
             if (isClutter(name)) continue;
-            const found: Page = .{ .name = name, .index = @intCast(index) };
+            var found: Page = .{ .name = name, .index = @intCast(index) };
             if (std.ascii.eqlIgnoreCase(std.fs.path.basenamePosix(name), "ComicInfo.xml")) info_entry = found;
             if (imageType(name) == null) continue;
+            found.name = try uniqueName(a, &taken, name, index);
             if (pages.items.len == owned.limits().max_package_entries) {
                 Diagnostic.report(diag, .limit_package_entries, "", null);
                 return error.LimitExceeded;
@@ -326,7 +348,7 @@ fn readInfo(gpa: mem.Allocator, a: mem.Allocator, container: *Container, entry: 
     var credits: std.ArrayList(Credit) = .empty;
     const roles = [_][2][]const u8{
         .{ "Writer", "aut" },   .{ "Penciller", "art" }, .{ "Inker", "art" },
-        .{ "Colorist", "clr" }, .{ "Letterer", "ill" },  .{ "CoverArtist", "cov" },
+        .{ "Colorist", "clr" }, .{ "Letterer", "ctb" },  .{ "CoverArtist", "cov" },
         .{ "Editor", "edt" },
     };
     for (roles) |role| {

@@ -99,7 +99,9 @@ const Streams = struct {
     parts: []Part = &.{},
 };
 
-const ParseError = error{ Bad, OutOfMemory, TooMany };
+/// `TooMany` is for more things than the limits allow, `TooBig` for a size
+/// that this platform cannot address.
+const ParseError = error{ Bad, OutOfMemory, TooMany, TooBig };
 
 const Cursor = struct {
     data: []const u8,
@@ -136,6 +138,16 @@ const Cursor = struct {
         if (n > most) return error.TooMany;
         if (n > c.data.len *| 8) return error.Bad;
         return @intCast(n);
+    }
+
+    /// Like `count`, for a number that the format itself bounds (7-Zip's
+    /// readers refuse more than 64 coders and streams in a folder): more is a
+    /// bad archive, not one over a limit.
+    fn countOfFormat(c: *Cursor, most: u64) ParseError!usize {
+        return c.count(most) catch |err| switch (err) {
+            error.TooMany => error.Bad,
+            else => err,
+        };
     }
 
     fn bits(c: *Cursor, a: mem.Allocator, n: usize) ParseError![]bool {
@@ -241,10 +253,14 @@ const Coder = struct {
 const Bond = struct { in: u64, out: u64 };
 
 /// Reads one folder's description: its coders and how they are joined.
-fn parseFolder(a: mem.Allocator, c: *Cursor) ParseError!Folder {
+/// `coders_left` is how many coders the folders still to come may hold in all:
+/// a coder costs far more memory than the bytes that describe it.
+fn parseFolder(a: mem.Allocator, c: *Cursor, coders_left: *u64) ParseError!Folder {
     var folder: Folder = .{};
-    const n = try c.count(64);
+    const n = try c.countOfFormat(64);
     if (n == 0) return error.Bad;
+    if (n > coders_left.*) return error.TooMany;
+    coders_left.* -= n;
     const coders = try a.alloc(Coder, n);
     var inputs: u64 = 0;
     var outputs: u64 = 0;
@@ -253,12 +269,14 @@ fn parseFolder(a: mem.Allocator, c: *Cursor) ParseError!Folder {
         if (flags & 0x80 != 0) return error.Bad;
         coder.* = .{ .kind = kindOf(try c.take(flags & 0x0f)), .props = &.{}, .inputs = 1, .outputs = 1 };
         if (flags & 0x10 != 0) {
-            coder.inputs = try c.count(64);
-            coder.outputs = try c.count(64);
+            coder.inputs = try c.countOfFormat(64);
+            coder.outputs = try c.countOfFormat(64);
         }
         if (flags & 0x20 != 0) coder.props = try c.take(try c.number());
         inputs += coder.inputs;
         outputs += coder.outputs;
+        // The streams of a folder are at most 64, which also bounds the bonds.
+        if (inputs > 64 or outputs > 64) return error.Bad;
     }
     if (outputs == 0 or outputs - 1 > inputs) return error.Bad;
     const pairs = outputs - 1;
@@ -361,8 +379,10 @@ fn parseStreams(a: mem.Allocator, c: *Cursor, limits: Limits) ParseError!Streams
         if (try c.byte() != 0) return error.Bad;
         out.folders = try a.alloc(Folder, n);
         var pack_stream: u64 = 0;
+        // Real folders have one coder to four; this is far above that.
+        var coders_left: u64 = @as(u64, limits.max_archive_entries) * 4;
         for (out.folders) |*folder| {
-            folder.* = try parseFolder(a, c);
+            folder.* = try parseFolder(a, c, &coders_left);
             if (pack_stream >= offsets.len or folder.streams > offsets.len - pack_stream) return error.Bad;
             folder.first_stream = pack_stream;
             folder.packed_offset = offsets[@intCast(pack_stream)];
@@ -379,6 +399,8 @@ fn parseStreams(a: mem.Allocator, c: *Cursor, limits: Limits) ParseError!Streams
         for (out.folders) |*folder| {
             for (0..@intCast(folder.outputs)) |i| {
                 const size = try c.number();
+                // Sizes are made into `usize` all over; none may be wider.
+                if (size > std.math.maxInt(usize)) return error.TooBig;
                 if (i == folder.final) folder.size = size;
                 // For a graph, where each coder has one output.
                 if (folder.method == .graph) @constCast(folder.coders)[i].size = size;
@@ -585,6 +607,13 @@ const Graph = struct {
     }
 };
 
+/// What decoding a graph folder produces in all, every stage included.
+fn stageTotal(folder: Folder) u64 {
+    var total: u64 = 0;
+    for (folder.coders) |coder| total +|= coder.size;
+    return total;
+}
+
 /// Decompresses `size` bytes at `offset` of a folder's output into a new
 /// slice.
 fn unpack(gpa: mem.Allocator, bytes: []const u8, folder: Folder, offset: u64, size: u64, max_window: u64) UnpackError![]u8 {
@@ -596,9 +625,7 @@ fn unpack(gpa: mem.Allocator, bytes: []const u8, folder: Folder, offset: u64, si
     if (offset > folder.size or size > folder.size - offset) return error.Corrupt;
     if (folder.method == .graph) {
         // Every stage is held whole, so their sum is limited.
-        var total: u64 = 0;
-        for (folder.coders) |coder| total +|= coder.size;
-        if (total > max_window *| 2) return error.TooLarge;
+        if (stageTotal(folder) > max_window *| 2) return error.TooLarge;
         var graph: Graph = .{ .gpa = gpa, .bytes = bytes, .folder = folder, .max_window = max_window };
         const whole = try graph.output(@intCast(folder.final));
         if (offset == 0 and size == whole.len) return whole;
@@ -639,12 +666,13 @@ pub const Archive = struct {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         var out: Archive = .{ .arena = undefined, .bytes = bytes, .limits = limits, .entries = &.{}, .folders = &.{}, .cache = undefined };
-        parse(gpa, arena.allocator(), &out, diag) catch |err| switch (err) {
+        parse(gpa, arena.allocator(), &out) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Bad => return fail(diag, .sevenz_invalid, "", error.InvalidPublication),
             error.TooMany => return fail(diag, .limit_archive_entries, "", error.LimitExceeded),
+            error.TooBig => return fail(diag, .limit_entry_bytes, "", error.LimitExceeded),
             error.Encrypted => return fail(diag, .sevenz_encrypted, "", error.Unsupported),
-            error.Reported => return error.InvalidPublication,
+            error.NameTooLong => return fail(diag, .limit_name_bytes, "", error.LimitExceeded),
         };
         const cache = try arena.allocator().create(Cache);
         const blocks = try arena.allocator().alloc(std.atomic.Value(?[*]u8), out.folders.len);
@@ -656,7 +684,7 @@ pub const Archive = struct {
         return out;
     }
 
-    fn parse(gpa: mem.Allocator, a: mem.Allocator, out: *Archive, diag: ?*Diagnostic) (ParseError || error{ Encrypted, Reported })!void {
+    fn parse(gpa: mem.Allocator, a: mem.Allocator, out: *Archive) (ParseError || error{ Encrypted, NameTooLong })!void {
         const bytes = out.bytes;
         const limits = out.limits;
         if (bytes.len < 32 or !is7z(bytes) or bytes[6] != 0) return error.Bad;
@@ -709,14 +737,24 @@ pub const Archive = struct {
         const empty = try a.alloc(bool, count);
         @memset(empty, false);
         var names: []const u8 = &.{};
+        // Each of these costs memory for every file, whatever its size in the
+        // header, so a second one is refused: many of them are the way to ask
+        // for a great deal of memory with few bytes.
+        var had_empty = false;
+        var had_names = false;
         while (true) {
             const property = try c.byte();
             if (property == id.end) break;
             var body: Cursor = .{ .data = try c.take(try c.number()) };
             switch (property) {
-                id.empty_stream => @memcpy(empty, try body.bits(a, count)),
+                id.empty_stream => {
+                    if (had_empty) return error.Bad;
+                    had_empty = true;
+                    @memcpy(empty, try body.bits(a, count));
+                },
                 id.name => {
-                    if (try body.byte() != 0) return error.Bad;
+                    if (had_names or try body.byte() != 0) return error.Bad;
+                    had_names = true;
                     names = body.data;
                 },
                 else => {},
@@ -735,10 +773,7 @@ pub const Archive = struct {
                 const unit = mem.readInt(u16, names[at..][0..2], .little);
                 at += 2;
                 if (unit == 0) break;
-                if (units.items.len == limits.max_name_bytes) {
-                    Diagnostic.report(diag, .limit_name_bytes, "", null);
-                    return error.Reported;
-                }
+                if (units.items.len == limits.max_name_bytes) return error.NameTooLong;
                 try units.append(gpa, mem.nativeToLittle(u16, unit));
             }
             // Directories and empty files have no stream.
@@ -780,6 +815,9 @@ pub const Archive = struct {
         // What comes before it in a solid folder is decompressed too.
         if (entry.offset +| entry.size > a.limits.max_inflated_bytes) return fail(diag, .limit_inflated_bytes, name, error.LimitExceeded);
         const folder = a.folders[entry.folder];
+        // A graph folder is decoded whole, every stage of it, however little is wanted.
+        if (folder.method == .graph and stageTotal(folder) > a.limits.max_inflated_bytes)
+            return fail(diag, .limit_inflated_bytes, name, error.LimitExceeded);
         const data = if (a.keptBlock(entry)) |whole|
             try gpa.dupe(u8, whole[@intCast(entry.offset)..][0..@intCast(entry.size)])
         else
@@ -831,6 +869,12 @@ pub const Archive = struct {
 /// A 7z archive of stored files in one solid folder, for tests; the caller
 /// frees it. Names are ASCII.
 pub fn testArchive(gpa: mem.Allocator, files: []const [2][]const u8) ![]u8 {
+    return testArchiveProps(gpa, files, "");
+}
+
+/// Like `testArchive`, with the bytes `props` (file properties: an identifier,
+/// a size, the body) before the names.
+fn testArchiveProps(gpa: mem.Allocator, files: []const [2][]const u8, props: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     try out.appendNTimes(gpa, 0, 32);
@@ -857,6 +901,7 @@ pub fn testArchive(gpa: mem.Allocator, files: []const [2][]const u8) ![]u8 {
     try testNumber(gpa, &h, files.len);
     var length: usize = 1;
     for (files) |file| length += 2 * (file[0].len + 1);
+    try h.appendSlice(gpa, props);
     try h.append(gpa, id.name);
     try testNumber(gpa, &h, length);
     try h.append(gpa, 0);
@@ -931,6 +976,121 @@ test "a block read far in is decompressed once and kept, within its limit" {
     }
 }
 
+test "a file whose bytes do not match its CRC-32 is an error, and the others read" {
+    const gpa = testing.allocator;
+    const file = try testArchive(gpa, &.{ .{ "a.jpg", "first" }, .{ "b.jpg", "second" } });
+    defer gpa.free(file);
+    // The stored data follows the 32-byte header.
+    file[32] ^= 1;
+    var a = try Archive.open(gpa, file, .{}, null);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    try testing.expectError(error.CorruptEntry, a.read(gpa, &a.entries[0], &diag));
+    try testing.expectEqual(diagnostics.Code.sevenz_invalid, diag.code.?);
+    const second = try a.read(gpa, &a.entries[1], null);
+    defer gpa.free(second);
+    try testing.expectEqualStrings("second", second);
+}
+
+test "what a read decompresses is bounded by max_inflated_bytes, exactly" {
+    const gpa = testing.allocator;
+    const file = try testArchive(gpa, &.{ .{ "a.jpg", "first" }, .{ "b.jpg", "second" } });
+    defer gpa.free(file);
+    // The second file lies behind the first: reading it decompresses 11 bytes.
+    var diag: Diagnostic = .{};
+    {
+        var a = try Archive.open(gpa, file, .{ .max_inflated_bytes = 11 }, null);
+        defer a.deinit();
+        const got = try a.read(gpa, &a.entries[1], null);
+        gpa.free(got);
+    }
+    var a = try Archive.open(gpa, file, .{ .max_inflated_bytes = 10 }, null);
+    defer a.deinit();
+    try testing.expectError(error.LimitExceeded, a.read(gpa, &a.entries[1], &diag));
+    try testing.expectEqual(diagnostics.Code.limit_inflated_bytes, diag.code.?);
+    const got = try a.read(gpa, &a.entries[0], null);
+    gpa.free(got);
+
+    // A folder of stages (here BCJ2, with four inputs) is decoded whole, every
+    // stage of it, however little is wanted.
+    const graph = @embedFile("testdata/f_bcj2.cb7");
+    var g = try Archive.open(gpa, graph, .{}, null);
+    defer g.deinit();
+    try testing.expectEqual(Method.graph, g.folders[0].method);
+    const stages = stageTotal(g.folders[0]);
+    try testing.expect(stages > g.entries[0].offset + g.entries[0].size);
+    {
+        var inside = try Archive.open(gpa, graph, .{ .max_inflated_bytes = stages }, null);
+        defer inside.deinit();
+        const data = try inside.read(gpa, &inside.entries[0], null);
+        gpa.free(data);
+    }
+    var outside = try Archive.open(gpa, graph, .{ .max_inflated_bytes = stages - 1 }, null);
+    defer outside.deinit();
+    try testing.expectError(error.LimitExceeded, outside.read(gpa, &outside.entries[0], &diag));
+    try testing.expectEqual(diagnostics.Code.limit_inflated_bytes, diag.code.?);
+}
+
+test "names: the length limit, in characters of the archive" {
+    const gpa = testing.allocator;
+    const file = try testArchive(gpa, &.{.{ "abcd.jpg", "x" }});
+    defer gpa.free(file);
+    var diag: Diagnostic = .{};
+    try testing.expectError(error.LimitExceeded, Archive.open(gpa, file, .{ .max_name_bytes = 7 }, &diag));
+    try testing.expectEqual(diagnostics.Code.limit_name_bytes, diag.code.?);
+    var a = try Archive.open(gpa, file, .{ .max_name_bytes = 8 }, null);
+    defer a.deinit();
+    try testing.expectEqualStrings("abcd.jpg", a.entries[0].name);
+}
+
+test "file properties that cost memory for every file may come once" {
+    const gpa = testing.allocator;
+    // "Empty stream" for one file: not empty. Once is fine.
+    const once = [_]u8{ id.empty_stream, 1, 0x00 };
+    const good = try testArchiveProps(gpa, &.{.{ "a.jpg", "x" }}, &once);
+    defer gpa.free(good);
+    var a = try Archive.open(gpa, good, .{}, null);
+    a.deinit();
+    // A second one, and a third, are how a small header asks for a great
+    // deal of memory (one array of every file's size each).
+    var diag: Diagnostic = .{};
+    for ([_][]const u8{ &(once ++ once), &(once ++ once ++ once) }) |props| {
+        const bad = try testArchiveProps(gpa, &.{.{ "a.jpg", "x" }}, props);
+        defer gpa.free(bad);
+        try testing.expectError(error.InvalidPublication, Archive.open(gpa, bad, .{}, &diag));
+        try testing.expectEqual(diagnostics.Code.sevenz_invalid, diag.code.?);
+    }
+    // Names also come once.
+    const names = [_]u8{ id.name, 3, 0, 0x61, 0 };
+    const twice = try testArchiveProps(gpa, &.{.{ "a.jpg", "x" }}, &names);
+    defer gpa.free(twice);
+    try testing.expectError(error.InvalidPublication, Archive.open(gpa, twice, .{}, &diag));
+}
+
+test "a folder's coders are bounded by the format and by the limits" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 65 coders: more than the format allows, so a bad archive, not a limit.
+    var c: Cursor = .{ .data = &.{ 65, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } };
+    var left: u64 = 1000;
+    try testing.expectError(error.Bad, parseFolder(a, &c, &left));
+    // The limits allow fewer in all than the count asks for.
+    c = .{ .data = &.{ 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } };
+    left = 3;
+    try testing.expectError(error.TooMany, parseFolder(a, &c, &left));
+    // 64 inputs and one more are more streams than a folder has.
+    c = .{ .data = &.{ 2, 0x11, 0, 64, 1, 0x01, 0, 0, 0, 0, 0, 0, 0, 0 } };
+    left = 1000;
+    try testing.expectError(error.Bad, parseFolder(a, &c, &left));
+    // One Copy coder is a folder; the budget is spent as it is read.
+    c = .{ .data = &.{ 1, 0x01, 0, 0, 0, 0, 0, 0, 0, 0 } };
+    left = 5;
+    const folder = try parseFolder(a, &c, &left);
+    try testing.expectEqual(Method.copy, folder.method);
+    try testing.expectEqual(4, left);
+}
+
 // Written by 7-Zip 26.00 from text and from bytes full of the instructions the
 // branch converters change. Every file has its CRC-32 in the archive, which
 // `read` checks, so a read that succeeds gave the right bytes.
@@ -959,23 +1119,55 @@ test "BZip2, PPMd, the branch converters and BCJ2 from 7-Zip" {
     }
 }
 
-test "those archives, damaged" {
+test "those archives, damaged: a read gives the right bytes or fails" {
     const gpa = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x7a);
     const random = prng.random();
     var copy: [8192]u8 = undefined;
-    for (written_by_7zip) |file| for (0..300) |_| {
-        @memcpy(copy[0..file.len], file);
-        // The packed data, which the header's checksum does not cover.
-        const header = 32 + mem.readInt(u64, file[12..20], .little);
-        for (0..random.intRangeAtMost(usize, 1, 4)) |_| {
-            copy[random.intRangeLessThan(usize, 32, @intCast(header))] ^= random.int(u8);
+    var failed: usize = 0;
+    for (written_by_7zip) |file| {
+        var whole = try Archive.open(gpa, file, .{}, null);
+        defer whole.deinit();
+        var right: std.ArrayList([]u8) = .empty;
+        defer {
+            for (right.items) |d| gpa.free(d);
+            right.deinit(gpa);
         }
-        readAll(gpa, copy[0..file.len], .{ .max_entry_bytes = 1 << 20 }) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => {},
-        };
-    };
+        for (whole.entries) |*e| try right.append(gpa, try whole.read(gpa, e, null));
+
+        for (0..300) |_| {
+            @memcpy(copy[0..file.len], file);
+            // The packed data, which the header's checksum does not cover.
+            const header = 32 + mem.readInt(u64, file[12..20], .little);
+            for (0..random.intRangeAtMost(usize, 1, 4)) |_| {
+                copy[random.intRangeLessThan(usize, 32, @intCast(header))] ^= random.int(u8);
+            }
+            // The header may be packed too, in which case it is damaged as well.
+            var a = Archive.open(gpa, copy[0..file.len], .{ .max_entry_bytes = 1 << 20 }, null) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {
+                    failed += 1;
+                    continue;
+                },
+            };
+            defer a.deinit();
+            try testing.expectEqual(whole.entries.len, a.entries.len);
+            for (a.entries, right.items) |*e, want| {
+                const got = a.read(gpa, e, null) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => {
+                        failed += 1;
+                        continue;
+                    },
+                };
+                defer gpa.free(got);
+                // The archive's CRC-32 is what makes this so.
+                try testing.expectEqualSlices(u8, want, got);
+            }
+        }
+    }
+    // Most changes of the packed data are noticed; some fall on bytes that do not matter.
+    try testing.expect(failed > 500);
 }
 
 test "those archives under allocation failure" {

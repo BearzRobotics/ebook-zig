@@ -73,7 +73,7 @@ for (book.sections) |section| {
   target's blocks gives its range. Do not show a note's blocks in place when it
   is `hidden`.
 - A contents entry is a resource and a fragment: `doc.anchor(fragment)` is its
-  offset in `doc.text`.
+  offset in `doc.text`. (A fragment from `Publication.resolve` is as written in the link, percent escapes included.)
 - **Do not save offsets**: a new version of the library may change them. Save a
   position instead (`docs/decisions/0010-saved-positions.md`):
 

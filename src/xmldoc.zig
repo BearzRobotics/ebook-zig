@@ -33,7 +33,52 @@ pub const Extra = struct {
     xhtml_entities: bool = false,
 };
 
-pub fn parseWith(gpa: std.mem.Allocator, bytes: []const u8, resource: []const u8, limits: Limits, extra: Extra, diag: ?*Diagnostic) Error!Document {
+/// The encoding names that xml-zig does not know but that mean UTF-8 or
+/// US-ASCII, as generators write them ("UTF8", "utf_8", "ASCII"). Names are
+/// compared without case.
+const encoding_aliases = [_][2][]const u8{
+    .{ "utf8", "UTF-8" },
+    .{ "utf_8", "UTF-8" },
+    .{ "ascii", "US-ASCII" },
+    .{ "us_ascii", "US-ASCII" },
+};
+
+/// `bytes` with the encoding name in the XML declaration replaced by the
+/// standard one, if it is one of `encoding_aliases`; null if nothing changes.
+/// Only an ASCII-compatible declaration at the start (after a byte order mark)
+/// is looked at. The caller frees the copy.
+fn withStandardEncoding(gpa: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!?[]u8 {
+    const start: usize = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) 3 else 0;
+    if (!std.mem.startsWith(u8, bytes[start..], "<?xml")) return null;
+    const end = std.mem.indexOfPos(u8, bytes, start, "?>") orelse return null;
+    const decl = bytes[start..end];
+    const at = std.mem.indexOf(u8, decl, "encoding") orelse return null;
+    var i = at + "encoding".len;
+    while (i < decl.len and (decl[i] == ' ' or decl[i] == '\t' or decl[i] == '\r' or decl[i] == '\n')) i += 1;
+    if (i >= decl.len or decl[i] != '=') return null;
+    i += 1;
+    while (i < decl.len and (decl[i] == ' ' or decl[i] == '\t' or decl[i] == '\r' or decl[i] == '\n')) i += 1;
+    if (i >= decl.len or (decl[i] != '"' and decl[i] != '\'')) return null;
+    const quote = decl[i];
+    const name_start = i + 1;
+    const name_end = std.mem.indexOfScalarPos(u8, decl, name_start, quote) orelse return null;
+    const name = decl[name_start..name_end];
+    for (encoding_aliases) |alias| {
+        if (!std.ascii.eqlIgnoreCase(name, alias[0])) continue;
+        const out = try gpa.alloc(u8, bytes.len - name.len + alias[1].len);
+        const from = start + name_start;
+        @memcpy(out[0..from], bytes[0..from]);
+        @memcpy(out[from..][0..alias[1].len], alias[1]);
+        @memcpy(out[from + alias[1].len ..], bytes[from + name.len ..]);
+        return out;
+    }
+    return null;
+}
+
+pub fn parseWith(gpa: std.mem.Allocator, input: []const u8, resource: []const u8, limits: Limits, extra: Extra, diag: ?*Diagnostic) Error!Document {
+    const renamed = try withStandardEncoding(gpa, input);
+    defer if (renamed) |r| gpa.free(r);
+    const bytes = renamed orelse input;
     var xml_diag: xml.Diagnostic = .{};
     return xml.Document.parse(gpa, bytes, .{
         .trim_blank_text = false,
@@ -124,4 +169,25 @@ test "windows-1252 documents are read (xml-zig 0.3.0)" {
     defer std.testing.allocator.free(t);
     try std.testing.expectEqualStrings("caf\u{e9} \u{201c}q\u{201d}", t);
     try std.testing.expectError(error.MalformedDocument, parse(std.testing.allocator, "<?xml version=\"1.0\" encoding=\"klingon\"?><a/>", "w", .{}, null));
+}
+
+test "common spellings of UTF-8 and US-ASCII are accepted" {
+    for ([_][]const u8{ "UTF8", "utf8", "Utf_8", "ascii", "US_ASCII", "utf-8" }) |name| {
+        var buffer: [96]u8 = undefined;
+        const doc = try std.fmt.bufPrint(&buffer, "<?xml version=\"1.0\" encoding=\"{s}\"?><a>x</a>", .{name});
+        var d = try parse(std.testing.allocator, doc, "e", .{}, null);
+        d.deinit();
+    }
+    // Single quotes, spaces round the equals sign and a byte order mark.
+    var d = try parse(std.testing.allocator, "\xef\xbb\xbf<?xml version='1.0' encoding = 'UTF8' standalone='yes'?><a>\xc3\xa9</a>", "e", .{}, null);
+    defer d.deinit();
+    const t = try d.root.textContent(std.testing.allocator);
+    defer std.testing.allocator.free(t);
+    try std.testing.expectEqualStrings("\u{e9}", t);
+    // What xml-zig does not read stays an error, and text that only looks like a declaration is left alone.
+    try std.testing.expectError(error.MalformedDocument, parse(std.testing.allocator, "<?xml version=\"1.0\" encoding=\"iso-8859-15\"?><a/>", "e", .{}, null));
+    var ok = try parse(std.testing.allocator, "<?xml version=\"1.0\"?><a b='encoding=\"utf8\"'/>", "e", .{}, null);
+    ok.deinit();
+    var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, parse(fa.allocator(), "<?xml version=\"1.0\" encoding=\"UTF8\"?><a/>", "e", .{}, null));
 }

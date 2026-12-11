@@ -58,8 +58,11 @@ each finish within a second and 140 MB. It did not measure MOBI conversion at
 open, or run KF8 or DAISY through `blocks`.
 
 Ids and link fragments (`Anchor.id`, `Note.id`, `Target.fragment`) are given as
-the book wrote them, so that they match each other. They can hold control
-characters: do not show them to a user unfiltered.
+the book wrote them, so that they match each other. The `Target.fragment` of
+an EPUB's contents, landmarks and collections has its percent escapes decoded
+(so it equals the id it names); that of `Publication.resolve` is as written in
+the link. They can hold control characters: do not show them to a user
+unfiltered.
 
 ## Review of MOBI, AZW3 and DAISY, 2026-12-07
 

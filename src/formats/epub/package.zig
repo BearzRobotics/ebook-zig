@@ -456,8 +456,24 @@ pub const Package = struct {
         var dc: std.ArrayList(DcElement) = .empty;
         var metas: std.ArrayList(Meta) = .empty;
         var links: std.ArrayList(Link) = .empty;
+        try p.readMetadataChildren(a, el, true, &dc, &metas, &links);
+        p.dc = dc.items;
+        p.metas = metas.items;
+        p.links = links.items;
+    }
+
+    /// The children of `metadata`. The deprecated `dc-metadata` and
+    /// `x-metadata` wrappers (OPF 2.0.1 §2.2: "Reading Systems must allow the
+    /// specification of the deprecated dc-metadata and x-metadata elements")
+    /// are read as if their children were direct children of `metadata`; they
+    /// are looked into once, so the depth is bounded.
+    fn readMetadataChildren(p: *Package, a: mem.Allocator, el: *const xmldoc.Element, top: bool, dc: *std.ArrayList(DcElement), metas: *std.ArrayList(Meta), links: *std.ArrayList(Link)) mem.Allocator.Error!void {
         var it = el.elements();
         while (it.next()) |child| {
+            if (top and child.name.is(opf_ns, "dc-metadata") or top and child.name.is(opf_ns, "x-metadata")) {
+                try p.readMetadataChildren(a, child, false, dc, metas, links);
+                continue;
+            }
             if (mem.eql(u8, child.name.uri, dc_ns)) {
                 try dc.append(a, .{
                     .term = try a.dupe(u8, child.name.local),
@@ -490,9 +506,6 @@ pub const Package = struct {
                 p.ignored_metadata_elements += 1;
             }
         }
-        p.dc = dc.items;
-        p.metas = metas.items;
-        p.links = links.items;
     }
 
     fn buildIndexes(p: *Package, a: mem.Allocator) mem.Allocator.Error!void {
@@ -680,18 +693,38 @@ fn baseDir(path: []const u8) []const u8 {
     return path[0..i];
 }
 
+/// The index of the ":" that ends a URL scheme at the start of `href`, if it
+/// has one.
+fn schemeEnd(href: []const u8) ?usize {
+    for (href, 0..) |c, i| {
+        if (std.ascii.isAlphabetic(c)) continue;
+        if (i > 0 and (std.ascii.isDigit(c) or c == '+' or c == '-' or c == '.')) continue;
+        return if (c == ':') i else null;
+    }
+    return null;
+}
+
+/// Resolves a reference found in the document at archive path `own` (a
+/// navigation document, an NCX, the package document). Like `resolveHref`
+/// against its directory, but a reference that is only a fragment ("#toc")
+/// names `own` itself (RFC 3986 §4.2, §5.2.2).
+pub fn resolveRef(a: mem.Allocator, own: []const u8, href: []const u8) mem.Allocator.Error!Location {
+    if (mem.startsWith(u8, mem.trimStart(u8, href, " \t\r\n\x0c"), "#")) return .{ .archive = try a.dupe(u8, own) };
+    return resolveHref(a, baseDir(own), href);
+}
+
 /// Resolves a manifest `href` against the package document's directory
 /// (EPUB 3.3 §3.3; RFC 3986 §5.2 for the relative-reference rules). Query and
 /// fragment are dropped; percent escapes are decoded; `.` and `..` segments
 /// are removed. The result never leaves the archive root.
-pub fn resolveHref(a: mem.Allocator, base: []const u8, href: []const u8) mem.Allocator.Error!Location {
-    // A scheme is letters, digits, "+", "-", "." before the first ":" and
-    // before any "/", "?" or "#" (RFC 3986 §3.1).
-    for (href, 0..) |c, i| switch (c) {
-        '/', '?', '#' => break,
-        ':' => return if (i > 0) .remote else .invalid,
-        else => {},
-    };
+pub fn resolveHref(a: mem.Allocator, base: []const u8, href_raw: []const u8) mem.Allocator.Error!Location {
+    // Leading and trailing white space is not part of a URL (the WHATWG URL
+    // Standard strips it before parsing).
+    const href = mem.trim(u8, href_raw, " \t\r\n\x0c");
+    // A scheme is a letter, then letters, digits, "+", "-", "." up to the
+    // first ":" (RFC 3986 §3.1). Anything else before a ":" makes the first
+    // segment of a relative path, which is how browsers read it too.
+    if (schemeEnd(href)) |i| return if (i > 0) .remote else .invalid;
     const end = mem.indexOfAny(u8, href, "?#") orelse href.len;
     const rel = href[0..end];
     if (rel.len == 0 or rel[0] == '/') return .invalid;
@@ -873,6 +906,14 @@ test "href resolution" {
         .{ "OEBPS", "a%20b.xhtml?q=1#frag", "OEBPS/a b.xhtml" },
         .{ "OEBPS", "a//b", "OEBPS/a/b" },
         .{ "OEBPS", "caf%C3%A9.xhtml", "OEBPS/café.xhtml" },
+        // Surrounding white space is not part of the reference.
+        .{ "OEBPS", "c.xhtml ", "OEBPS/c.xhtml" },
+        .{ "OEBPS", " \t\nc.xhtml#x\r\n", "OEBPS/c.xhtml" },
+        // Not a scheme: the first segment of a path that has a colon.
+        .{ "OEBPS", "1:intro.xhtml", "OEBPS/1:intro.xhtml" },
+        .{ "OEBPS", "_a:b.xhtml", "OEBPS/_a:b.xhtml" },
+        .{ "OEBPS", "第1:x.xhtml", "OEBPS/第1:x.xhtml" },
+        .{ "OEBPS", "my%20chapter:1.xhtml", "OEBPS/my chapter:1.xhtml" },
     };
     for (ok) |c| try testing.expectEqualStrings(c[2], (try resolveHref(a, c[0], c[1])).archive);
 
@@ -885,11 +926,25 @@ test "href resolution" {
     try testing.expectEqualStrings("x", (try resolveHref(a, "OEBPS", "../x")).archive);
     try testing.expect((try resolveHref(a, "OEBPS", "../../x")) == .invalid);
 
-    for ([_][]const u8{ "http://a/b", "https://a", "data:text/plain,x", "mailto:a@b", "urn:x:y", "file:///etc/passwd" }) |h| {
+    for ([_][]const u8{ "http://a/b", "https://a", "data:text/plain,x", "mailto:a@b", "urn:x:y", "file:///etc/passwd", "a+b-c.d:x", "x1:y", "  http://a/b" }) |h| {
         try testing.expect((try resolveHref(a, "OEBPS", h)) == .remote);
     }
     // A colon after a slash is part of a path, not a scheme.
     try testing.expectEqualStrings("OEBPS/a/b:c", (try resolveHref(a, "OEBPS", "a/b:c")).archive);
+}
+
+test "a reference that is only a fragment names its own document" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "#toc", "#", " #x", "#%C3%A9" }) |h| {
+        try testing.expectEqualStrings("OEBPS/nav.xhtml", (try resolveRef(a, "OEBPS/nav.xhtml", h)).archive);
+    }
+    try testing.expectEqualStrings("nav.xhtml", (try resolveRef(a, "nav.xhtml", "#toc")).archive);
+    try testing.expectEqualStrings("OEBPS/a.xhtml", (try resolveRef(a, "OEBPS/nav.xhtml", "a.xhtml#x")).archive);
+    try testing.expectEqualStrings("a.xhtml", (try resolveRef(a, "nav.xhtml", "a.xhtml")).archive);
+    try testing.expect((try resolveRef(a, "OEBPS/nav.xhtml", "")) == .invalid);
+    try testing.expect((try resolveRef(a, "OEBPS/nav.xhtml", "http://x/#y")) == .remote);
 }
 
 test "bindings and collections" {
@@ -918,4 +973,22 @@ test "bindings and collections" {
     try testing.expectEqualStrings("dictionary", p.collections[1].role);
     // Too many collections is a limit, not a crash.
     try testing.expectError(error.LimitExceeded, Package.parse(testing.allocator, opf, "content.opf", .{ .max_package_entries = 3 }, null));
+}
+
+test "deprecated dc-metadata and x-metadata wrappers are read (OPF 2.0.1 section 2.2)" {
+    const doc =
+        \\<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="id">
+        \\<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+        \\ <dc-metadata><dc:title>Wrapped</dc:title><dc:identifier id="id">urn:x</dc:identifier></dc-metadata>
+        \\ <x-metadata><meta name="cover" content="c"/></x-metadata>
+        \\ <dc:language>en</dc:language>
+        \\</metadata><manifest/><spine/></package>
+    ;
+    var p = try Package.parse(testing.allocator, doc, "content.opf", .{}, null);
+    defer p.deinit();
+    try testing.expectEqualStrings("Wrapped", p.firstDc("title").?.value);
+    try testing.expectEqualStrings("urn:x", p.uniqueIdentifier().?.value);
+    try testing.expectEqualStrings("en", p.firstDc("language").?.value);
+    try testing.expectEqualStrings("cover", p.metas[0].name);
+    try testing.expectEqual(@as(u32, 0), p.ignored_metadata_elements);
 }

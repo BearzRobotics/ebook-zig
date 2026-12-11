@@ -137,3 +137,30 @@ test "Cyrillic encodings become UTF-8" {
     try testing.expect(try transcode(testing.allocator, "<a/>") == null);
     try testing.expect(try transcode(testing.allocator, "<?xml encoding=") == null);
 }
+
+test "every byte of every table, against Python's codecs" {
+    // SHA-256 of bytes 0x80 to 0xFF decoded by Python 3 (`bytes(range(128, 256)).decode(codec, errors="replace")`
+    // encoded as UTF-8), made independently of the tables above.
+    const cases = [_][3][]const u8{
+        .{ "windows-1250", "cp1250", "a89a33e480deaf78b3663274618b53084027be1e9042a52c5b88ee1986d7dd47" },
+        .{ "windows-1251", "cp1251", "7240d214d6ad8af73634c9c4ef96ae3fca4f675064b0600b3123e8c0abeb1618" },
+        .{ "koi8-r", "koi8-r", "25a9da95cf2db39e6391a15e1a2f8a117d3ca574c71da3e8ba76d55ebb8321f4" },
+        .{ "koi8-u", "koi8-u", "543936a11ff3c9efbbeb11f85ba47640d3127893ac645ab7ba76991bf15ea7a9" },
+    };
+    var high: [128]u8 = undefined;
+    for (&high, 0..) |*b, i| b.* = @intCast(0x80 + i);
+    for (cases) |case| {
+        var buffer: [256]u8 = undefined;
+        const doc = try std.fmt.bufPrint(&buffer, "<?xml version=\"1.0\" encoding=\"{s}\"?>{s}", .{ case[0], &high });
+        const out = (try transcode(testing.allocator, doc)).?;
+        defer testing.allocator.free(out);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(out, &digest, .{});
+        try testing.expectEqualStrings(case[2], &std.fmt.bytesToHex(digest, .lower));
+    }
+    // The label cp1250 and cp1251 are aliases of the same tables.
+    const doc = "<?xml version=\"1.0\" encoding=\"CP1251\"?>\xcf";
+    const out = (try transcode(testing.allocator, doc)).?;
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("\u{41f}", out);
+}

@@ -95,12 +95,11 @@ pub const Navigation = struct {
 
 /// Parses an EPUB 3 navigation document found at archive path `path`.
 pub fn parseNavDocument(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Navigation {
-    var doc = try xmldoc.parse(gpa, bytes, path, limits, diag);
+    var doc = try xmldoc.parseWith(gpa, bytes, path, limits, .{ .xhtml_entities = true }, diag);
     defer doc.deinit();
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
-    const base = baseDir(path);
 
     try checkEntries(doc.root, "li", path, limits, diag);
     var navs: std.ArrayList(*const xmldoc.Element) = .empty;
@@ -114,12 +113,12 @@ pub fn parseNavDocument(gpa: mem.Allocator, bytes: []const u8, path: []const u8,
     for (navs.items) |nav| {
         const types = nav.attrNs(ops_ns, "type") orelse "";
         if (hasToken(types, "toc") and toc == null) {
-            toc = try parseNavList(a, base, nav);
+            toc = try parseNavList(a, path, nav);
             title = try heading(a, nav);
         } else if (hasToken(types, "page-list") and page_list.len == 0) {
-            page_list = try parseNavList(a, base, nav);
+            page_list = try parseNavList(a, path, nav);
         } else if (hasToken(types, "landmarks") and landmarks.len == 0) {
-            landmarks = try parseNavList(a, base, nav);
+            landmarks = try parseNavList(a, path, nav);
         } else ignored += 1;
     }
     const toc_nodes = toc orelse {
@@ -150,13 +149,13 @@ fn heading(a: mem.Allocator, nav: *const xmldoc.Element) mem.Allocator.Error![]c
     return "";
 }
 
-fn parseNavList(a: mem.Allocator, base: []const u8, nav: *const xmldoc.Element) mem.Allocator.Error![]const Node {
+fn parseNavList(a: mem.Allocator, own: []const u8, nav: *const xmldoc.Element) mem.Allocator.Error![]const Node {
     var it = nav.elements();
-    while (it.next()) |child| if (child.name.is(xhtml_ns, "ol")) return parseOl(a, base, child);
+    while (it.next()) |child| if (child.name.is(xhtml_ns, "ol")) return parseOl(a, own, child);
     return &.{};
 }
 
-fn parseOl(a: mem.Allocator, base: []const u8, ol: *const xmldoc.Element) mem.Allocator.Error![]const Node {
+fn parseOl(a: mem.Allocator, own: []const u8, ol: *const xmldoc.Element) mem.Allocator.Error![]const Node {
     var nodes: std.ArrayList(Node) = .empty;
     var items = ol.elements();
     while (items.next()) |li| {
@@ -168,14 +167,14 @@ fn parseOl(a: mem.Allocator, base: []const u8, ol: *const xmldoc.Element) mem.Al
             if (head == null and (k.name.is(xhtml_ns, "a") or k.name.is(xhtml_ns, "span"))) {
                 head = k;
             } else if (k.name.is(xhtml_ns, "ol") and nested.len == 0) {
-                nested = try parseOl(a, base, k);
+                nested = try parseOl(a, own, k);
             }
         }
         var node: Node = .{ .label = "", .href = "", .path = null, .fragment = "", .id = "", .play_order = null, .kind = "", .children = nested };
         if (head) |h| {
             node.label = try label(a, h);
             node.kind = try a.dupe(u8, h.attrNs(ops_ns, "type") orelse "");
-            if (h.name.is(xhtml_ns, "a")) try setTarget(a, base, &node, h.attr("href") orelse "");
+            if (h.name.is(xhtml_ns, "a")) try setTarget(a, own, &node, h.attr("href") orelse "");
         }
         try nodes.append(a, node);
     }
@@ -202,12 +201,11 @@ fn countNamed(el: *const xmldoc.Element, name: []const u8) usize {
 
 /// Parses an NCX document found at archive path `path`.
 pub fn parseNcx(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Limits, diag: ?*Diagnostic) Error!Navigation {
-    var doc = try xmldoc.parse(gpa, bytes, path, limits, diag);
+    var doc = try xmldoc.parseWith(gpa, bytes, path, limits, .{ .xhtml_entities = true }, diag);
     defer doc.deinit();
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
-    const base = baseDir(path);
 
     const root = doc.root;
     if (!root.name.is(ncx_ns, "ncx")) return ncxInvalid(diag, path, "root element is not ncx in the NCX namespace");
@@ -215,7 +213,7 @@ pub fn parseNcx(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits:
     try checkEntries(root, "navPoint", path, limits, diag);
     try checkEntries(root, "pageTarget", path, limits, diag);
     try checkEntries(root, "navTarget", path, limits, diag);
-    const toc = try parseNavPoints(a, base, nav_map);
+    const toc = try parseNavPoints(a, path, nav_map);
     var page_list: []const Node = &.{};
     var lists: std.ArrayList(NavList) = .empty;
     var it = root.elements();
@@ -224,14 +222,14 @@ pub fn parseNcx(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits:
             var targets: std.ArrayList(Node) = .empty;
             var ts = el.elements();
             while (ts.next()) |t| {
-                if (t.name.is(ncx_ns, "pageTarget")) try targets.append(a, try ncxNode(a, base, t, &.{}));
+                if (t.name.is(ncx_ns, "pageTarget")) try targets.append(a, try ncxNode(a, path, t, &.{}));
             }
             page_list = targets.items;
         } else if (el.name.is(ncx_ns, "navList")) {
             var targets: std.ArrayList(Node) = .empty;
             var ts = el.elements();
             while (ts.next()) |t| {
-                if (t.name.is(ncx_ns, "navTarget")) try targets.append(a, try ncxNode(a, base, t, &.{}));
+                if (t.name.is(ncx_ns, "navTarget")) try targets.append(a, try ncxNode(a, path, t, &.{}));
             }
             try lists.append(a, .{
                 .kind = try a.dupe(u8, el.attr("class") orelse ""),
@@ -250,18 +248,18 @@ fn ncxInvalid(diag: ?*Diagnostic, path: []const u8, why: []const u8) Error {
     return error.InvalidPublication;
 }
 
-fn parseNavPoints(a: mem.Allocator, base: []const u8, parent: *const xmldoc.Element) mem.Allocator.Error![]const Node {
+fn parseNavPoints(a: mem.Allocator, own: []const u8, parent: *const xmldoc.Element) mem.Allocator.Error![]const Node {
     var nodes: std.ArrayList(Node) = .empty;
     var it = parent.elements();
     while (it.next()) |el| {
         if (!el.name.is(ncx_ns, "navPoint")) continue;
-        try nodes.append(a, try ncxNode(a, base, el, try parseNavPoints(a, base, el)));
+        try nodes.append(a, try ncxNode(a, own, el, try parseNavPoints(a, own, el)));
     }
     return nodes.items;
 }
 
 /// A `navPoint` or `pageTarget`.
-fn ncxNode(a: mem.Allocator, base: []const u8, el: *const xmldoc.Element, children: []const Node) mem.Allocator.Error!Node {
+fn ncxNode(a: mem.Allocator, own: []const u8, el: *const xmldoc.Element, children: []const Node) mem.Allocator.Error!Node {
     var node: Node = .{
         .label = "",
         .href = "",
@@ -273,7 +271,7 @@ fn ncxNode(a: mem.Allocator, base: []const u8, el: *const xmldoc.Element, childr
         .children = children,
     };
     if (el.childNs(ncx_ns, "navLabel")) |l| node.label = try ncxText(a, l);
-    if (el.childNs(ncx_ns, "content")) |c| try setTarget(a, base, &node, c.attr("src") orelse "");
+    if (el.childNs(ncx_ns, "content")) |c| try setTarget(a, own, &node, c.attr("src") orelse "");
     return node;
 }
 
@@ -284,10 +282,11 @@ fn ncxText(a: mem.Allocator, el: *const xmldoc.Element) mem.Allocator.Error![]co
 
 // --------------------------------------------------------------- shared
 
-fn setTarget(a: mem.Allocator, base: []const u8, node: *Node, href: []const u8) mem.Allocator.Error!void {
+fn setTarget(a: mem.Allocator, own: []const u8, node: *Node, written: []const u8) mem.Allocator.Error!void {
+    const href = mem.trim(u8, written, " \t\r\n\x0c");
     node.href = try a.dupe(u8, href);
     if (mem.indexOfScalar(u8, href, '#')) |i| node.fragment = node.href[i + 1 ..];
-    node.path = switch (try package.resolveHref(a, base, href)) {
+    node.path = switch (try package.resolveRef(a, own, href)) {
         .archive => |p| p,
         .remote, .invalid => null,
     };
@@ -326,11 +325,6 @@ fn hasToken(list: []const u8, token: []const u8) bool {
     var it = mem.tokenizeAny(u8, list, " \t\r\n");
     while (it.next()) |t| if (mem.eql(u8, t, token)) return true;
     return false;
-}
-
-fn baseDir(path: []const u8) []const u8 {
-    const i = mem.lastIndexOfScalar(u8, path, '/') orelse return "";
-    return path[0..i];
 }
 
 // ---------------------------------------------------------------- tests
@@ -471,4 +465,26 @@ test "a picture in an entry is named by its alt text or the link's title" {
     defer n.deinit();
     try testing.expectEqualStrings("First", n.toc[0].label);
     try testing.expectEqualStrings("Second", n.toc[1].label);
+}
+
+test "bare fragment hrefs name the navigation document; entities are read" {
+    const doc =
+        \\<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+        \\<nav epub:type="toc"><ol><li><a href="#toc">A&nbsp;B</a></li><li><a href="c.xhtml#x">Next &amp; more</a></li></ol></nav>
+        \\<nav epub:type="landmarks"><ol><li><a epub:type="toc" href="#toc">Contents</a></li></ol></nav>
+        \\</body></html>
+    ;
+    var n = try parseNavDocument(testing.allocator, doc, "OEBPS/nav.xhtml", .{}, null);
+    defer n.deinit();
+    try testing.expectEqualStrings("OEBPS/nav.xhtml", n.toc[0].path.?);
+    try testing.expectEqualStrings("toc", n.toc[0].fragment);
+    try testing.expectEqualStrings("A\u{a0}B", n.toc[0].label);
+    try testing.expectEqualStrings("OEBPS/c.xhtml", n.toc[1].path.?);
+    try testing.expectEqualStrings("OEBPS/nav.xhtml", n.landmarks[0].path.?);
+
+    const ncx = "<ncx xmlns='http://www.daisy.org/z3986/2005/ncx/'><navMap><navPoint><navLabel><text>A&nbsp;B</text></navLabel><content src='#top'/></navPoint></navMap></ncx>";
+    var c = try parseNcx(testing.allocator, ncx, "OEBPS/toc.ncx", .{}, null);
+    defer c.deinit();
+    try testing.expectEqualStrings("OEBPS/toc.ncx", c.toc[0].path.?);
+    try testing.expectEqualStrings("A\u{a0}B", c.toc[0].label);
 }

@@ -260,6 +260,7 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
             if (el.attr("srcset")) |srcset| {
                 var candidates: Srcset = .{ .rest = srcset };
                 while (candidates.next()) |url| {
+                    try room(&references, limits, diag, path);
                     try references.append(a, try reference(a, .image, base, own_path, url));
                     // A base64 `data:` URL broken over lines: the rest of the
                     // value is its data, not more candidates.
@@ -269,6 +270,7 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
         }
         for (found) |maybe| {
             const kind, const value = maybe orelse continue;
+            try room(&references, limits, diag, path);
             try references.append(a, try reference(a, kind, base, own_path, value));
         }
         if (el.attr("style")) |style| {
@@ -276,7 +278,7 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
             defer block.deinit();
             var urls: css_references.List = .empty;
             try css_references.fromItems(a, &urls, block.value);
-            try appendCss(a, &references, urls.items, base, own_path);
+            try appendCss(a, &references, urls.items, base, own_path, limits, diag, path);
         }
         if (mem.eql(u8, name, "style") and (mem.eql(u8, el.name.uri, xhtml_ns) or mem.eql(u8, el.name.uri, svg_ns))) {
             const text = try xmldoc.ownText(a, el);
@@ -284,7 +286,7 @@ pub fn parse(gpa: mem.Allocator, bytes: []const u8, path: []const u8, limits: Li
             defer sheet.deinit();
             var urls: css_references.List = .empty;
             try css_references.fromRules(a, &urls, sheet.value);
-            try appendCss(a, &references, urls.items, base, own_path);
+            try appendCss(a, &references, urls.items, base, own_path, limits, diag, path);
         }
         // Pushed last child first, so they are visited in document order.
         var i = el.children.len;
@@ -475,12 +477,24 @@ pub fn parseStylesheet(gpa: mem.Allocator, bytes: []const u8, path: []const u8, 
     try css_references.fromRules(a, &urls, sheet.value);
     var references: std.ArrayList(Reference) = .empty;
     const base = if (mem.lastIndexOfScalar(u8, path, '/')) |i| path[0..i] else "";
-    try appendCss(a, &references, urls.items, base, try a.dupe(u8, path));
+    try appendCss(a, &references, urls.items, base, try a.dupe(u8, path), limits, diag, path);
     return .{ .arena = arena, .references = references.items };
 }
 
-fn appendCss(a: mem.Allocator, list: *std.ArrayList(Reference), urls: []const css_references.Url, base: []const u8, own_path: []const u8) mem.Allocator.Error!void {
-    for (urls) |u| try list.append(a, try reference(a, if (u.kind == .import) .stylesheet else .css_url, base, own_path, u.text));
+/// Fails before one more reference is added once `Limits.max_references` are
+/// held, so a single element (a long `srcset`, a large `<style>`) cannot
+/// add an unbounded number.
+fn room(list: *const std.ArrayList(Reference), limits: Limits, diag: ?*Diagnostic, path: []const u8) Error!void {
+    if (list.items.len < limits.max_references) return;
+    Diagnostic.report(diag, .limit_references, path, null);
+    return error.LimitExceeded;
+}
+
+fn appendCss(a: mem.Allocator, list: *std.ArrayList(Reference), urls: []const css_references.Url, base: []const u8, own_path: []const u8, limits: Limits, diag: ?*Diagnostic, path: []const u8) Error!void {
+    for (urls) |u| {
+        try room(list, limits, diag, path);
+        try list.append(a, try reference(a, if (u.kind == .import) .stylesheet else .css_url, base, own_path, u.text));
+    }
 }
 
 /// `value` is copied. An empty value or a bare fragment is the source itself.
@@ -571,6 +585,23 @@ test "srcset candidates" {
     var s: Srcset = .{ .rest = " a.png 1x, b.png 2x,c.png,, d,e.png 100w, f.png calc(1,2) , g.png" };
     for ([_][]const u8{ "a.png", "b.png", "c.png", "d,e.png", "f.png", "g.png" }) |want| try testing.expectEqualStrings(want, s.next().?);
     try testing.expect(s.next() == null);
+}
+
+test "max_references holds inside one element" {
+    const head = "<html xmlns='http://www.w3.org/1999/xhtml'><body>";
+    const tail = "</body></html>";
+    const limits: Limits = .{ .max_references = 10 };
+    const many_srcset = head ++ "<img srcset='a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p'/>" ++ tail;
+    const many_style = head ++ "<style>a{background:url(a)} b{background:url(b)} c{background:url(c)} d{background:url(d)} e{background:url(e)} f{background:url(f)} g{background:url(g)} h{background:url(h)} i{background:url(i)} j{background:url(j)} k{background:url(k)} l{background:url(l)}</style>" ++ tail;
+    const many_attr = head ++ "<p style='background:url(a),url(b),url(c),url(d),url(e),url(f),url(g),url(h),url(i),url(j),url(k),url(l)'/>" ++ tail;
+    for ([_][]const u8{ many_srcset, many_style, many_attr }) |doc| {
+        var d: Diagnostic = .{};
+        try testing.expectError(error.LimitExceeded, parse(testing.allocator, doc, "a.xhtml", limits, &d));
+    }
+    // Exactly at the limit is fine.
+    var ok = try parse(testing.allocator, head ++ "<img srcset='a, b, c, d, e, f, g, h, i, j'/>" ++ tail, "a.xhtml", limits, null);
+    defer ok.deinit();
+    try testing.expectEqual(@as(usize, 10), ok.references.len);
 }
 
 test "viewport of a fixed-layout page" {

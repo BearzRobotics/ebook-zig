@@ -235,7 +235,7 @@ export fn ebz_position_resolve(h: *Handle, saved: ?[*:0]const u8, place: ?*Place
         .resource = found.resource,
         .section = if (found.section) |s| s else -1,
         .offset = found.offset,
-        .quality = @intFromEnum(found.quality),
+        .quality = @backingInt(found.quality),
     };
     return .ok;
 }

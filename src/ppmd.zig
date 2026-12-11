@@ -6,7 +6,9 @@
 //! The model lives in one block of memory whose size the archive names; links
 //! are offsets into it, as in the original on 64-bit machines. What the model
 //! holds follows from the symbols decoded, not directly from the input, so
-//! damaged data only decodes to other symbols or to an error.
+//! damaged data only decodes to other symbols or to an error. Bounds checks
+//! stay on in every build mode, so a fault in that reasoning stops the program
+//! instead of reaching other memory.
 
 const std = @import("std");
 const mem = std.mem;
@@ -112,72 +114,91 @@ const Model = struct {
     // context that follows (u32).
 
     fn get16(p: *const Model, at: u32) u16 {
+        @setRuntimeSafety(true);
         return mem.readInt(u16, p.m[at..][0..2], .little);
     }
     fn set16(p: *Model, at: u32, v: u32) void {
+        @setRuntimeSafety(true);
         mem.writeInt(u16, p.m[at..][0..2], @truncate(v), .little);
     }
     fn get32(p: *const Model, at: u32) u32 {
+        @setRuntimeSafety(true);
         return mem.readInt(u32, p.m[at..][0..4], .little);
     }
     fn set32(p: *Model, at: u32, v: u32) void {
+        @setRuntimeSafety(true);
         mem.writeInt(u32, p.m[at..][0..4], v, .little);
     }
 
     fn numStats(p: *const Model, c: u32) u32 {
+        @setRuntimeSafety(true);
         return p.get16(c);
     }
     fn summFreq(p: *const Model, c: u32) u32 {
+        @setRuntimeSafety(true);
         return p.get16(c + 2);
     }
     fn stats(p: *const Model, c: u32) u32 {
+        @setRuntimeSafety(true);
         return p.get32(c + 4);
     }
     fn suffix(p: *const Model, c: u32) u32 {
+        @setRuntimeSafety(true);
         return p.get32(c + 8);
     }
     fn symbol(p: *const Model, s: u32) u8 {
+        @setRuntimeSafety(true);
         return p.m[s];
     }
     fn freq(p: *const Model, s: u32) u32 {
+        @setRuntimeSafety(true);
         return p.m[s + 1];
     }
     fn setFreq(p: *Model, s: u32, v: u32) void {
+        @setRuntimeSafety(true);
         p.m[s + 1] = @truncate(v);
     }
     fn successor(p: *const Model, s: u32) u32 {
+        @setRuntimeSafety(true);
         return p.get32(s + 2);
     }
     fn setSuccessor(p: *Model, s: u32, v: u32) void {
+        @setRuntimeSafety(true);
         p.set32(s + 2, v);
     }
     fn copyState(p: *Model, to: u32, from: u32) void {
+        @setRuntimeSafety(true);
         const s = p.m[from..][0..state_size].*;
         p.m[to..][0..state_size].* = s;
     }
     fn swapStates(p: *Model, a: u32, b: u32) void {
+        @setRuntimeSafety(true);
         const s = p.m[a..][0..state_size].*;
         p.copyState(a, b);
         p.m[b..][0..state_size].* = s;
     }
     fn find(p: *const Model, first: u32, sym: u8) u32 {
+        @setRuntimeSafety(true);
         var s = first;
         while (p.symbol(s) != sym) s += state_size;
         return s;
     }
 
     fn insertNode(p: *Model, node: u32, index: usize) void {
+        @setRuntimeSafety(true);
         p.set32(node, p.free[index]);
         p.free[index] = node;
     }
 
     fn removeNode(p: *Model, index: usize) u32 {
+        @setRuntimeSafety(true);
         const node = p.free[index];
         p.free[index] = p.get32(node);
         return node;
     }
 
     fn splitBlock(p: *Model, ptr: u32, old: usize, new: usize) void {
+        @setRuntimeSafety(true);
         const nu: u32 = index_to_units[old] - index_to_units[new];
         const rest = ptr + @as(u32, index_to_units[new]) * unit;
         var i: usize = units_to_index[nu - 1];
@@ -192,6 +213,7 @@ const Model = struct {
     /// Joins neighbouring free blocks. A free block is marked by a stamp of 0
     /// where a context has its count and a state its symbol and frequency.
     fn glue(p: *Model) void {
+        @setRuntimeSafety(true);
         p.glue_count = 255;
         // A guard at the end of the free space.
         if (p.low != p.high) p.set16(p.low, 1);
@@ -254,6 +276,7 @@ const Model = struct {
     }
 
     fn allocUnitsRare(p: *Model, index: usize) ?u32 {
+        @setRuntimeSafety(true);
         if (p.glue_count == 0) {
             p.glue();
             if (p.free[index] != 0) return p.removeNode(index);
@@ -276,6 +299,7 @@ const Model = struct {
     }
 
     fn allocUnits(p: *Model, index: usize) ?u32 {
+        @setRuntimeSafety(true);
         if (p.free[index] != 0) return p.removeNode(index);
         const bytes: u32 = @as(u32, index_to_units[index]) * unit;
         if (p.high - p.low >= bytes) {
@@ -288,6 +312,7 @@ const Model = struct {
     // ------------------------------------------------------------- model
 
     fn restart(p: *Model) void {
+        @setRuntimeSafety(true);
         p.free = @splat(0);
         p.text = p.align_offset;
         p.high = p.text + p.size;
@@ -331,6 +356,7 @@ const Model = struct {
 
     /// Makes the contexts that were so far only places in the raw text.
     fn createSuccessors(p: *Model) ?u32 {
+        @setRuntimeSafety(true);
         var c = p.min_context;
         var up: u32 = p.successor(p.found);
         var ps: [max_order + 1]u32 = undefined;
@@ -389,6 +415,7 @@ const Model = struct {
     }
 
     fn updateModel(p: *Model) void {
+        @setRuntimeSafety(true);
         const found_symbol = p.symbol(p.found);
         if (p.freq(p.found) < max_frequency / 4 and p.suffix(p.min_context) != 0) {
             // The frequencies of the shorter context.
@@ -497,6 +524,7 @@ const Model = struct {
 
     /// Halves the frequencies of the context in use, keeping them sorted.
     fn rescale(p: *Model) void {
+        @setRuntimeSafety(true);
         const mc = p.min_context;
         const first = p.stats(mc);
         var s = p.found;
@@ -576,6 +604,7 @@ const Model = struct {
     }
 
     fn makeEscapeFreq(p: *Model, masked: u32, escape: *u32) *See {
+        @setRuntimeSafety(true);
         const mc = p.min_context;
         const count = p.numStats(mc);
         if (count == 256) {
@@ -595,6 +624,7 @@ const Model = struct {
     }
 
     fn nextContext(p: *Model) void {
+        @setRuntimeSafety(true);
         const c = p.successor(p.found);
         if (p.order_fall == 0 and c > p.text) {
             p.min_context = c;
@@ -603,6 +633,7 @@ const Model = struct {
     }
 
     fn update1(p: *Model) void {
+        @setRuntimeSafety(true);
         var s = p.found;
         const f = p.freq(s) + 4;
         p.set16(p.min_context + 2, p.summFreq(p.min_context) + 4);
@@ -617,6 +648,7 @@ const Model = struct {
     }
 
     fn update10(p: *Model) void {
+        @setRuntimeSafety(true);
         const s = p.found;
         const mc = p.min_context;
         var f = p.freq(s);
@@ -631,6 +663,7 @@ const Model = struct {
     }
 
     fn update2(p: *Model) void {
+        @setRuntimeSafety(true);
         const f = p.freq(p.found) + 4;
         p.run_length = p.init_run_length;
         p.set16(p.min_context + 2, p.summFreq(p.min_context) + 4);
@@ -642,12 +675,14 @@ const Model = struct {
     // ------------------------------------------------------------- coder
 
     fn nextByte(p: *Model) Error!u8 {
+        @setRuntimeSafety(true);
         if (p.at >= p.input.len) return error.Corrupt;
         p.at += 1;
         return p.input[p.at - 1];
     }
 
     fn normalize(p: *Model) Error!void {
+        @setRuntimeSafety(true);
         for (0..2) |_| {
             if (p.range >= 1 << 24) return;
             p.code = (p.code << 8) | try p.nextByte();
@@ -656,6 +691,7 @@ const Model = struct {
     }
 
     fn threshold(p: *Model, total: u32) Error!u32 {
+        @setRuntimeSafety(true);
         if (total == 0) return error.Corrupt;
         p.range /= total;
         if (p.range == 0) return error.Corrupt;
@@ -663,17 +699,20 @@ const Model = struct {
     }
 
     fn decode(p: *Model, start: u32, size: u32) void {
+        @setRuntimeSafety(true);
         p.code -%= start *% p.range;
         p.range *%= size;
     }
 
     fn highBits(sym: u8, bits: u5) u32 {
+        @setRuntimeSafety(true);
         return ((@as(u32, sym) + 0xc0) >> (8 - bits)) & (@as(u32, 1) << bits);
     }
 
     /// The next byte of the data. The end mark is an error: the length of a 7z
     /// file is known.
     fn decodeSymbol(p: *Model) Error!u8 {
+        @setRuntimeSafety(true);
         // 0xffffffff for a symbol still possible, 0 for one already refused.
         var mask: [256]u32 = undefined;
         const mc = p.min_context;
@@ -816,6 +855,7 @@ const Model = struct {
 /// the order and the size of the model's memory, which may not exceed
 /// `max_memory`. `sink` has `write(bytes)` and `full()`, as `lzma.Sink` does.
 pub fn decompress(gpa: mem.Allocator, props: []const u8, input: []const u8, total: u64, max_memory: u64, sink: anytype) Error!void {
+    @setRuntimeSafety(true);
     if (props.len < 5) return error.Corrupt;
     const order = props[0];
     const size = mem.readInt(u32, props[1..5], .little);

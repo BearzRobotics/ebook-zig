@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 # Downloads the public test corpus into tests/corpus/ (ignored by git). Sources
 # and licenses are listed in tests/corpus/README.md.
-#   tests/fetch-corpus.sh [gutenberg|idpf|w3c|epubcheck|daisy|libmobi|comics|
-#                          sevenz|daisy3|fb2books ...]   (default: all)
+#   tests/fetch-corpus.sh [gutenberg|idpf|w3c|epubcheck|daisy|libmobi|huffdic|
+#                          comics|
+#                          sevenz|daisy3|daisy3audio|fb2books ...]   (default: all)
 # Needs rsync, curl, jq, git and zip. Re-running skips what is already there.
 set -eu
 corpus=$(cd "$(dirname "$0")/corpus" && pwd)
@@ -95,6 +96,14 @@ libmobi() {
   done
 }
 
+# Two openly published dictionaries compressed with HUFF/CDIC.
+huffdic() {
+  d=$public/huffdic
+  mkdir -p "$d"
+  get "https://raw.githubusercontent.com/runehol/kindlearadict/b569430c57c7e984cb5210940ad71d724e0d541b/release/morphological_arabic_english_dict.mobi" "$d/morphological_arabic_english_dict.mobi"
+  get "https://github.com/itayperl/lsj-kindle/releases/download/v1.0/lsj.prc" "$d/lsj.prc"
+}
+
 # A file of an Internet Archive item, one at a time with a pause. The name is
 # percent-encoded by hand: these hold spaces, brackets and `&`.
 ia() { # ITEM NAME DIRECTORY
@@ -147,6 +156,38 @@ daisy3() {
   done
 }
 
+# One directory of a GitHub repository at one commit, zipped as a book.
+tree() { # REPOSITORY COMMIT DIRECTORY OUTPUT
+  [ -s "$4" ] && return 0
+  repo=$work/tree-${1##*/}
+  [ -d "$repo" ] || {
+    git init -q "$repo"
+    git -C "$repo" remote add origin "https://github.com/$1"
+    git -C "$repo" config core.sparseCheckout true
+    git -C "$repo" fetch -q --depth 1 --filter=blob:none origin "$2"
+  }
+  printf '/%s/\n' "$3" | sed 's/ /\\ /g' >"$repo/.git/info/sparse-checkout"
+  git -C "$repo" -c advice.detachedHead=false checkout -qf "$2"
+  git -C "$repo" read-tree -mu HEAD
+  pack "$repo/$3" "$4"
+}
+
+# DAISY 3 books with audio, from the test and sample folders of DAISY tools.
+daisy3audio() {
+  d=$public/daisy3audio
+  mkdir -p "$d"
+  c=654d9445b287267ca91549d3a9713b8f2f4f0bbc
+  for b in great_painters mental_health; do
+    tree daisy/pipeline1 $c "samples/input/dtb/z3986-2005/$b" "$d/$b.zip"
+  done
+  c=88d39392e9a3e10c1f55f1a82e5e7ea12b0b28b6
+  tree daisy/pipeline-modules $c daisy3-to-daisy202/src/test/resources/Chimpanzee "$d/chimpanzee.zip"
+  tree daisy/pipeline-modules $c daisy3-to-epub3/src/test/resources/input "$d/to-epub3-input.zip"
+  tree daisy/pipeline-modules $c daisy202-to-daisy3/src/test/resources/daisy3/dontworrybehappy "$d/dontworrybehappy.zip"
+  tree digital-preservation/PRONOM_Research a7122b99e8bb6eff914da0cb3e09eb084c689699 "Submissions/Complete/Daisy/Samples/DAISY3 Export" "$d/pronom-export.zip"
+  tree howlshot/tts-talking-book 0cc3d68bab7905cc3f8e5977c51b6b057ee562cf sample/dtb "$d/tts-talking-book.zip"
+}
+
 # Whole FictionBook books: a calibre conversion and a long Russian magazine.
 fb2books() {
   mkdir -p "$public/fb2books"
@@ -155,7 +196,7 @@ fb2books() {
   get "$gh/gr0grig/hacking_books_ru/d0821bed3c35d95d59b9e3906c5e891319d7e175/phrack/Phrack_RU_issue_004.fb2" "$public/fb2books/Phrack_RU_issue_004.fb2"
 }
 
-[ $# -gt 0 ] || set -- gutenberg idpf w3c epubcheck daisy libmobi comics sevenz daisy3 fb2books
+[ $# -gt 0 ] || set -- gutenberg idpf w3c epubcheck daisy libmobi huffdic comics sevenz daisy3 daisy3audio fb2books
 for source in "$@"; do
   echo "fetching $source"
   "$source"

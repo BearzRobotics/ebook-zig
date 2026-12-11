@@ -261,6 +261,21 @@ pub const Diagnostic = struct {
         return n;
     }
 
+    /// The length of `text` without a last UTF-8 sequence that is cut short:
+    /// for copying a message into a buffer that may be too small.
+    pub fn utf8Prefix(text: []const u8) usize {
+        var start = text.len;
+        // A sequence is a lead byte and up to three bytes after it.
+        while (start > 0 and text.len - start < 4) {
+            start -= 1;
+            if (text[start] & 0xC0 != 0x80) {
+                const need = std.unicode.utf8ByteSequenceLength(text[start]) catch return start;
+                return if (text.len - start < need) start else text.len;
+            }
+        }
+        return text.len;
+    }
+
     /// "EBZ-ZIP-009: entry name is not a safe relative path (../x)".
     pub fn format(d: Diagnostic, w: *std.Io.Writer) std.Io.Writer.Error!void {
         const code = d.code orelse return w.writeAll("no diagnostic");
@@ -297,4 +312,33 @@ test "format" {
     var w: std.Io.Writer = .fixed(&buf);
     try w.print("{f}", .{d});
     try std.testing.expectEqualStrings("EBZ-ZIP-009: entry name is not a safe relative path (../x) at byte 7", w.buffered());
+}
+
+test "shown text has no control characters or invalid UTF-8, and details are capped" {
+    var d: Diagnostic = .{};
+    Diagnostic.report(&d, .zip_corrupt, "a\x00b\n\xffc\xc3\xa9\xc3", null);
+    try std.testing.expectEqualStrings("a?b??c\xc3\xa9?", d.resource());
+    const long: [300]u8 = @splat('d');
+    Diagnostic.locate(&d, 1, 2, &long);
+    try std.testing.expectEqual(@as(usize, Diagnostic.detail_capacity), d.detail().len);
+    Diagnostic.locate(&d, 1, 2, "x\x07y");
+    try std.testing.expectEqualStrings("x?y", d.detail());
+    // Text that does not fit is cut between characters.
+    var tight: Diagnostic = .{};
+    var name: [300]u8 = undefined; // 100 times the euro sign
+    for (0..100) |i| @memcpy(name[i * 3 ..][0..3], "\xe2\x82\xac");
+    Diagnostic.report(&tight, .zip_corrupt, &name, null);
+    try std.testing.expectEqual(@as(usize, 255), tight.resource().len); // 85 whole characters
+    try std.testing.expect(std.unicode.utf8ValidateSlice(tight.resource()));
+}
+
+test "utf8Prefix drops only a sequence that is cut short" {
+    const euro = "\xe2\x82\xac";
+    try std.testing.expectEqual(@as(usize, 0), Diagnostic.utf8Prefix(""));
+    try std.testing.expectEqual(@as(usize, 2), Diagnostic.utf8Prefix("ab"));
+    try std.testing.expectEqual(@as(usize, 1), Diagnostic.utf8Prefix("a" ++ euro[0..1]));
+    try std.testing.expectEqual(@as(usize, 1), Diagnostic.utf8Prefix("a" ++ euro[0..2]));
+    try std.testing.expectEqual(@as(usize, 4), Diagnostic.utf8Prefix("a" ++ euro));
+    try std.testing.expectEqual(@as(usize, 0), Diagnostic.utf8Prefix("\xf0\x9f\x98"));
+    try std.testing.expectEqual(@as(usize, 4), Diagnostic.utf8Prefix("\xf0\x9f\x98\x80"));
 }

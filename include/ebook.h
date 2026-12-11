@@ -8,6 +8,18 @@
  *
  * A handle may be used by one thread at a time. Strings returned for a handle
  * are NUL terminated UTF-8, belong to it and last until ebz_close().
+ *
+ * Handles. A publication argument must be NULL or a handle from ebz_open() that
+ * has not been closed; anything else (a closed or invented pointer) is
+ * undefined behaviour, which cannot be detected. NULL is safe everywhere and
+ * means a book with nothing in it: ebz_close() does nothing; ebz_format(),
+ * ebz_title() and the other string functions return ""; counts are 0; the
+ * resource path and media type are NULL; ebz_section_document() and
+ * ebz_section_overlay() return -1; and every function that returns an
+ * ebz_status gives EBZ_BAD_ARGUMENT (with its outputs cleared where it has
+ * them). A NULL output pointer is EBZ_BAD_ARGUMENT as well, except where a
+ * parameter says it may be NULL. An index past the end gives NULL, -1 or
+ * EBZ_NOT_FOUND, as each function says.
  */
 #ifndef EBOOK_ZIG_H
 #define EBOOK_ZIG_H
@@ -37,8 +49,10 @@ typedef enum {
 uint32_t ebz_abi_version(void);
 
 /*
- * Opens the publication in data[0..size]. The bytes are copied. On failure
- * *out is NULL and, if message_size > 0, message says why.
+ * Opens the publication in data[0..size]; data and out must not be NULL. The
+ * bytes are copied (EBZ_LIMIT, before copying, if there are more than 2 GiB).
+ * On failure *out is NULL and, if message is not NULL and message_size > 0,
+ * message says why, as UTF-8 cut at a whole character.
  */
 ebz_status ebz_open(const uint8_t *data, size_t size, ebz_publication **out,
                     char *message, size_t message_size);

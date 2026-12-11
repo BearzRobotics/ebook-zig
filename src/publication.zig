@@ -1160,19 +1160,26 @@ const Builder = struct {
         const flat = try b.a.alloc(Flat, ncx.entries.len);
         var labels: std.AutoHashMapUnmanaged(usize, []const u8) = .empty;
         defer labels.deinit(b.gpa);
+        var budget: kf8.LabelBudget = .{};
         for (ncx.entries, flat) |e, *f| {
             var to: ?Target = null;
             if (e.get(1, 0)) |position| to = try b.filepos(cut, position);
             const label = ncx.string(e.get(3, 0) orelse std.math.maxInt(u32)) orelse "";
             var decoded: []const u8 = "";
-            if (label.len != 0) {
+            if (label.len != 0 and budget.allows(label.len)) {
                 const slot = try labels.getOrPut(b.gpa, @intFromPtr(label.ptr));
                 if (!slot.found_existing) slot.value_ptr.* = try b.decode(m, label);
                 decoded = slot.value_ptr.*;
+                budget.used += decoded.len;
             }
             f.* = .{ .node = .{ .label = decoded, .target = to }, .parent = e.get(21, 0) };
         }
         b.p.toc = try b.tree(flat);
+        if (budget.cut) {
+            var again: Diagnostic = .{};
+            Diagnostic.report(&again, .mobi_index_invalid, "", null);
+            b.note(again);
+        }
     }
 
     fn mobi(b: *Builder, m: *Mobi) Error!void {
@@ -1195,8 +1202,10 @@ const Builder = struct {
         // A book that cannot be converted keeps one document to ask about.
         const documents = @max(cut.parts.len, 1);
         for (0..documents) |i| try resources.append(b.a, .{ .path = try split.partName(b.a, i), .media_type = "application/xhtml+xml" });
-        if (m.first_image_record != 0 and m.first_image_record < m.db.recordCount()) {
-            const count: u32 = @intCast(m.db.recordCount() - m.first_image_record);
+        // Not the records of a KF8 half that this book failed to read.
+        const media_end = m.mediaEnd();
+        if (m.first_image_record != 0 and m.first_image_record < media_end) {
+            const count: u32 = media_end - m.first_image_record;
             for (1..count + 1) |number| {
                 // Other kinds of record follow the pictures.
                 const media_type = markup.imageType(m.image(@intCast(number)) orelse continue) orelse continue;

@@ -306,3 +306,41 @@ test "entries, tags and strings" {
         }
     }
 }
+
+test "damage to the strings changes the labels, not the entries; damage to the structure is an error" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const records = try TestIndex.records(arena.allocator(), &.{ 1, 6 }, &.{
+        .{ .name = "one", .values = &.{ &.{300}, &.{ 7, 100_000 } } },
+        .{ .name = "two", .values = &.{ &.{}, &.{ 1, 2 } } },
+    }, &.{ "Label", "Other" });
+    const file = try palmdb.testDatabase(testing.allocator, "BOOKMOBI", records);
+    defer testing.allocator.free(file);
+    const strings_at = mem.indexOf(u8, file, "Label").? - 1;
+    for (strings_at..file.len) |at| {
+        const old = file[at];
+        defer file[at] = old;
+        for ([_]u8{ 0, 0xff, 'z' }) |bad| {
+            file[at] = bad;
+            var db = try palmdb.Database.open(testing.allocator, file, .{}, null);
+            defer db.deinit();
+            var index = try read(testing.allocator, &db, 0);
+            defer index.deinit();
+            try testing.expectEqual(2, index.entries.len);
+            try testing.expectEqual(300, index.entries[0].get(1, 0).?);
+            try testing.expectEqual(100_000, index.entries[0].get(6, 1).?);
+            // Whatever a string reads as, it stays inside its record and is short.
+            for ([_]u32{ 0, 6, 1, 3 }) |offset| if (index.string(offset)) |label| try testing.expect(label.len <= max_string);
+        }
+    }
+    // The signature of a record, and a count that cannot be true, are refused.
+    const magic = mem.indexOf(u8, file, "INDX").?;
+    file[magic] = 'X';
+    var db = try palmdb.Database.open(testing.allocator, file, .{}, null);
+    defer db.deinit();
+    try testing.expectError(error.Corrupt, read(testing.allocator, &db, 0));
+    file[magic] = 'I';
+    const data = mem.indexOfPos(u8, file, magic + 4, "INDX").?;
+    mem.writeInt(u32, file[data + 24 ..][0..4], 0xffff, .big);
+    try testing.expectError(error.Corrupt, read(testing.allocator, &db, 0));
+}

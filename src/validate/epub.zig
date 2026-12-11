@@ -20,6 +20,7 @@ const nav = @import("../formats/epub/nav.zig");
 const rendering = @import("../formats/epub/rendering.zig");
 const encryption_xml = @import("../formats/epub/encryption.zig");
 const css = @import("../css/parser.zig");
+const extensions = @import("extensions.zig");
 const validate = @import("../validate.zig");
 const Collector = validate.Collector;
 
@@ -52,6 +53,7 @@ pub fn check(gpa: mem.Allocator, c: *Collector, bytes: []const u8, limits: Limit
     try k.dataNavigation();
     try k.reachability();
     try k.overlays();
+    if (k.epub3()) try extensions.check(&k);
 }
 
 const Document = struct {
@@ -85,20 +87,20 @@ const Checker = struct {
     /// Parsed content documents by item index.
     parsed: std.AutoHashMapUnmanaged(u32, Document) = .empty,
 
-    fn epub3(k: *Checker) bool {
+    pub fn epub3(k: *Checker) bool {
         return k.pkg.version == .epub3;
     }
 
-    fn add(k: *Checker, rule: validate.Rule, resource: []const u8, detail: []const u8) OOM!void {
+    pub fn add(k: *Checker, rule: validate.Rule, resource: []const u8, detail: []const u8) OOM!void {
         return k.c.add(rule, resource, detail);
     }
 
-    fn print(k: *Checker, rule: validate.Rule, resource: []const u8, comptime format: []const u8, args: anytype) OOM!void {
+    pub fn print(k: *Checker, rule: validate.Rule, resource: []const u8, comptime format: []const u8, args: anytype) OOM!void {
         return k.c.add(rule, resource, try std.fmt.allocPrint(k.a, format, args));
     }
 
     /// Paths are compared in one Unicode normalization form.
-    fn norm(k: *Checker, path: []const u8) OOM![]const u8 {
+    pub fn norm(k: *Checker, path: []const u8) OOM![]const u8 {
         for (path) |ch| {
             if (ch >= 0x80) break;
         } else return path;
@@ -281,7 +283,7 @@ const Checker = struct {
             var modified = pkg.statements("http://purl.org/dc/terms/", "modified");
             while (modified.next()) |value| {
                 n += 1;
-                if (!isDateTime(value)) try k.add(.modified_date, path, value);
+                if (!k.isDateTime(value)) try k.add(.modified_date, path, value);
             }
             if (n != 1) try k.print(.modified_date, path, "{d} dcterms:modified", .{n});
         }
@@ -311,7 +313,7 @@ const Checker = struct {
         if ((try ids.getOrPut(k.a, id)).found_existing) try k.add(.duplicate_id, path, id);
     }
 
-    fn isDateTime(value: []const u8) bool {
+    pub fn isDateTime(_: *const Checker, value: []const u8) bool {
         const shape = "0000-00-00T00:00:00Z";
         if (value.len != shape.len) return false;
         for (value, shape) |v, s| {
@@ -438,8 +440,10 @@ const Checker = struct {
 
     /// The manifest item a collection `link` names, if it names one in the
     /// publication.
-    fn linkItem(k: *Checker, href: []const u8) OOM!?u32 {
-        const where = try package.resolveHref(k.a, k.pkg.dir, href);
+    pub fn linkItem(k: *Checker, href: []const u8) OOM!?u32 {
+        // `Package.dir` is the text direction, not the folder.
+        const base = k.pkg.path[0 .. mem.lastIndexOfScalar(u8, k.pkg.path, '/') orelse 0];
+        const where = try package.resolveHref(k.a, base, href);
         return switch (where) {
             .archive => |t| k.items.get(try k.norm(t)),
             else => null,
@@ -627,12 +631,12 @@ const Checker = struct {
 
     /// Whether this is the item that stands for its file. A manifest may name
     /// one file any number of times; it is checked once.
-    fn isFirst(k: *Checker, item: *const package.Item, i: usize) OOM!bool {
+    pub fn isFirst(k: *Checker, item: *const package.Item, i: usize) OOM!bool {
         if (item.location != .archive) return false;
         return k.items.get(try k.norm(item.location.archive)) == @as(u32, @intCast(i));
     }
 
-    fn read(k: *Checker, item: *const package.Item) Error!?[]u8 {
+    pub fn read(k: *Checker, item: *const package.Item) Error!?[]u8 {
         if (item.location != .archive or try k.epub.archive.findNormalized(k.gpa, item.location.archive) == null) return null;
         var diag: Diagnostic = .{};
         return k.epub.readItem(k.gpa, item, &diag) catch |err| switch (err) {
@@ -704,6 +708,8 @@ const Checker = struct {
             var scratch = std.heap.ArenaAllocator.init(k.gpa);
             defer scratch.deinit();
             try k.scan(&d, &scratch, parsed.document.root, null, item.location.archive);
+            // The data navigation document's are checked with it.
+            if (k.epub3() and !item.hasProperty("data-nav")) try k.regionNavs(parsed.document.root, item.location.archive);
             d.references = try k.copy(parsed.references);
             k.kept += d.references.len + d.ids.count();
             try k.parsed.put(k.a, @intCast(i), d);
@@ -1130,6 +1136,22 @@ const Checker = struct {
         }
         var it = el.elements();
         while (it.next()) |child| try k.dataNavs(child, path, references);
+    }
+
+    fn regionNavs(k: *Checker, el: *const xmldoc.Element, path: []const u8) OOM!void {
+        if (el.name.is(content.xhtml_ns, "nav")) {
+            var tokens = mem.tokenizeAny(u8, el.attrNs(ops_ns, "type") orelse "", " \t\r\n");
+            while (tokens.next()) |token| {
+                if (!mem.eql(u8, token, "region-based")) continue;
+                var children = el.elements();
+                const list = children.next();
+                if (list == null or !list.?.name.is(content.xhtml_ns, "ol") or children.next() != null)
+                    try k.add(.navigation_document, path, "a region-based nav holds one ol");
+                break;
+            }
+        }
+        var it = el.elements();
+        while (it.next()) |child| try k.regionNavs(child, path);
     }
 
     fn regions(k: *Checker, list: *const xmldoc.Element, path: []const u8, references: []const content.Reference) OOM!void {

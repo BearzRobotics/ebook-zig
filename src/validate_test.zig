@@ -104,7 +104,10 @@ test "the collection roles of the extension specifications" {
         "<collection role='index'><collection role='index-group'><link href='nav.xhtml#a'/></collection><link href='nav.xhtml'/></collection>" ++
         "<collection role='preview'><collection role='manifest'><link href='nav.xhtml'/></collection><link href='nav.xhtml#h'/></collection></package>", .{good});
     defer testing.allocator.free(fine);
-    var ok = try report(fine, good_nav, &.{});
+    // An index collection leads to an index (Indexes 1.0 §3.1).
+    const indexed = try std.mem.replaceOwned(u8, testing.allocator, good_nav, "</body>", "<section epub:type=\"index\"><ul><li>a</li></ul></section></body>");
+    defer testing.allocator.free(indexed);
+    var ok = try report(fine, indexed, &.{});
     defer ok.deinit();
     for (ok.findings) |f| std.debug.print("{f}\n", .{f});
     try testing.expectEqual(0, ok.findings.len);
@@ -302,4 +305,205 @@ test "region-based navigation" {
             return err;
         };
     }
+}
+
+const xhtml_open = "<html xmlns='http://www.w3.org/1999/xhtml' xmlns:epub='http://www.idpf.org/2007/ops'><head><title>T</title></head>";
+
+/// A package with `metadata` added, `items` in the manifest and `collections`.
+fn extensionOpf(gpa: std.mem.Allocator, metadata: []const u8, items: []const u8, collections: []const u8) ![]u8 {
+    return std.fmt.allocPrint(gpa,
+        \\<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="u">
+        \\<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="u">i</dc:identifier><dc:title>T</dc:title><dc:language>en</dc:language>
+        \\<meta property="dcterms:modified">2026-01-01T00:00:00Z</meta>{s}</metadata>
+        \\<manifest><item id="n" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>{s}</manifest>
+        \\<spine><itemref idref="n"/></spine>{s}</package>
+    , .{ metadata, items, collections });
+}
+
+/// How many findings of the extension rules the publication has.
+fn extensionFindings(metadata: []const u8, items: []const u8, collections: []const u8, files: []const zip.TestZip.Spec) !usize {
+    const opf = try extensionOpf(testing.allocator, metadata, items, collections);
+    defer testing.allocator.free(opf);
+    var r = try report(opf, good_nav, files);
+    defer r.deinit();
+    var n: usize = 0;
+    for (r.findings) |f| {
+        if (f.rule == .extension) n += 1;
+    }
+    return n;
+}
+
+test "indexes: only a publication that says it is one is held to the rules" {
+    const item = "<item id='x' href='x.xhtml' media-type='application/xhtml+xml' properties='index'/>";
+    const plain = "<item id='x' href='x.xhtml' media-type='application/xhtml+xml'/>";
+    const good = xhtml_open ++ "<body epub:type='index'><section epub:type='index-headnotes'><ul><li>a</li></ul></section><section epub:type='index-group'><h2>A</h2><ul><li>a</li></ul></section></body></html>";
+    const empty = xhtml_open ++ "<body epub:type='index'><h2>Index</h2></body></html>";
+    const mixed = xhtml_open ++ "<body><section epub:type='index'><section epub:type='index-group'><ul/><ul/></section><ul/></section></body></html>";
+    try testing.expectEqual(0, try extensionFindings("", item, "", &.{.{ .name = "x.xhtml", .data = good }}));
+    try testing.expectEqual(1, try extensionFindings("", item, "", &.{.{ .name = "x.xhtml", .data = empty }}));
+    try testing.expectEqual(2, try extensionFindings("", item, "", &.{.{ .name = "x.xhtml", .data = mixed }}));
+    // Every document of an index collection is part of the index.
+    const both = "<collection role='index'><link href='x.xhtml'/><link href='y.xhtml'/></collection>";
+    try testing.expectEqual(1, try extensionFindings("", plain ++ "<item id='y' href='y.xhtml' media-type='application/xhtml+xml'/>", both, &.{ .{ .name = "x.xhtml", .data = good }, .{ .name = "y.xhtml", .data = xhtml_open ++ "<body/></html>" } }));
+    // A marked index in an ordinary book is not looked at.
+    try testing.expectEqual(0, try extensionFindings("", plain, "", &.{.{ .name = "x.xhtml", .data = empty }}));
+    // A whole publication, or a collection, that holds no index.
+    const none = xhtml_open ++ "<body><p/></body></html>";
+    try testing.expectEqual(1, try extensionFindings("<dc:type>index</dc:type>", plain, "", &.{.{ .name = "x.xhtml", .data = none }}));
+    try testing.expectEqual(1, try extensionFindings("", plain, "<collection role='index'><link href='x.xhtml'/></collection>", &.{.{ .name = "x.xhtml", .data = none }}));
+}
+
+const dictionary_metadata = "<dc:type>dictionary</dc:type><meta property='source-language'>en</meta><meta property='target-language'>fr</meta>";
+const dictionary_items = "<item id='x' href='x.xhtml' media-type='application/xhtml+xml'/><item id='k' href='k.xml' media-type='application/vnd.epub.search-key-map+xml' properties='dictionary search-key-map'/>";
+const dictionary_page = xhtml_open ++ "<body epub:type='dictionary'><article id='cat'><dfn>cat</dfn></article></body></html>";
+const good_map = "<search-key-map xmlns='http://www.idpf.org/2007/ops' xml:lang='en'><search-key-group href='x.xhtml#cat'><match><value value='cat'/></match><match value='cats' href='x.xhtml#cat'/></search-key-group></search-key-map>";
+
+fn dictionaryFindings(metadata: []const u8, chapter: []const u8, map: []const u8) !usize {
+    return extensionFindings(metadata, dictionary_items, "", &.{ .{ .name = "x.xhtml", .data = chapter }, .{ .name = "k.xml", .data = map } });
+}
+
+test "dictionaries and their search key maps" {
+    try testing.expectEqual(0, try dictionaryFindings(dictionary_metadata, dictionary_page, good_map));
+    // No dc:type is only a warning; no languages.
+    try testing.expectEqual(0, try dictionaryFindings("", dictionary_page, good_map));
+    try testing.expectEqual(2, try dictionaryFindings("<dc:type>dictionary</dc:type>", dictionary_page, good_map));
+    // No article; no dictionary at all.
+    try testing.expectEqual(1, try dictionaryFindings(dictionary_metadata, xhtml_open ++ "<body epub:type='dictionary'><p id='cat'/></body></html>", good_map));
+    try testing.expectEqual(1, try dictionaryFindings(dictionary_metadata, xhtml_open ++ "<body><p id='cat'/></body></html>", good_map));
+    const open = "<search-key-map xmlns='http://www.idpf.org/2007/ops' xml:lang='en'>";
+    for ([_][]const u8{
+        "<other/>",
+        open ++ "</search-key-map>",
+        "<search-key-map xmlns='http://www.idpf.org/2007/ops'><search-key-group href='x.xhtml'><match value='a'/></search-key-group></search-key-map>",
+        open ++ "<search-key-group><match value='a'/></search-key-group></search-key-map>",
+        open ++ "<search-key-group href='x.xhtml'/></search-key-map>",
+        open ++ "<search-key-group href='x.xhtml'><match/></search-key-group></search-key-map>",
+        open ++ "<search-key-group href='x.xhtml'><match><value/></match></search-key-group></search-key-map>",
+        open ++ "<search-key-group href='k.xml'><match value='a'/></search-key-group></search-key-map>",
+        open ++ "<search-key-group href='http://example.org/'><match value='a'/></search-key-group></search-key-map>",
+    }) |map| {
+        testing.expect(try dictionaryFindings(dictionary_metadata, dictionary_page, map) != 0) catch |err| {
+            std.debug.print("accepted: {s}\n", .{map});
+            return err;
+        };
+    }
+    // Not XML: reported, not as a fault of this kind.
+    try testing.expectEqual(0, try dictionaryFindings(dictionary_metadata, dictionary_page, "<search-key-map"));
+}
+
+test "a preview does not take its source's identifier" {
+    try testing.expectEqual(1, try extensionFindings("<dc:type>preview</dc:type><dc:source>i</dc:source>", "", "", &.{}));
+    try testing.expectEqual(0, try extensionFindings("<dc:type>preview</dc:type><dc:source>j</dc:source>", "", "", &.{}));
+}
+
+test "a region-based nav outside the data navigation document holds one list" {
+    const unlisted = xhtml_open ++ "<body><nav epub:type='region-based'/></body></html>";
+    const opf = try extensionOpf(testing.allocator, "", "<item id='x' href='x.xhtml' media-type='application/xhtml+xml'/>", "");
+    defer testing.allocator.free(opf);
+    var r = try report(opf, good_nav, &.{.{ .name = "x.xhtml", .data = unlisted }});
+    defer r.deinit();
+    try testing.expect(r.has(.navigation_document));
+}
+
+const two_packages = "<container version='1.0' xmlns='urn:oasis:names:tc:opendocument:xmlns:container' xmlns:rendition='http://www.idpf.org/2013/rendition'><rootfiles><rootfile full-path='p.opf' media-type='application/oebps-package+xml'/><rootfile full-path='q.opf' media-type='application/oebps-package+xml' {s}/></rootfiles>{s}</container>";
+const mapping_link = "<links><link href='m.xhtml' rel='mapping' media-type='application/xhtml+xml'/></links>";
+const mapping_head = "<html xmlns='http://www.w3.org/1999/xhtml' xmlns:epub='http://www.idpf.org/2007/ops'><head><meta name='epub.multiple.renditions.version' content='1.0'/></head><body>";
+const mapping = mapping_head ++ "<nav epub:type='resource-map'><ul><li><a href='p.opf'/></li><li><a href='q.opf'/></li></ul></nav></body></html>";
+const shared_metadata = "<metadata xmlns='http://www.idpf.org/2013/metadata' xmlns:dc='http://purl.org/dc/elements/1.1/' unique-identifier='u'><dc:identifier id='u'>i</dc:identifier><meta property='dcterms:modified'>2026-01-01T00:00:00Z</meta></metadata>";
+
+fn renditionArchive(attributes: []const u8, links: []const u8, map: []const u8, metadata: []const u8) ![]u8 {
+    var buffer: [2048]u8 = undefined;
+    const containers = try std.fmt.bufPrint(&buffer, two_packages, .{ attributes, links });
+    return zip.testArchive(&.{
+        .{ .name = "mimetype", .data = "application/epub+zip" },
+        .{ .name = "META-INF/container.xml", .data = containers },
+        .{ .name = "META-INF/metadata.xml", .data = metadata },
+        .{ .name = "p.opf", .data = good_opf },
+        .{ .name = "q.opf", .data = good_opf },
+        .{ .name = "nav.xhtml", .data = good_nav },
+        .{ .name = "m.xhtml", .data = map },
+    });
+}
+
+fn renditionRules(attributes: []const u8, links: []const u8, map: []const u8, metadata: []const u8) !bool {
+    const file = try renditionArchive(attributes, links, map, metadata);
+    defer testing.allocator.free(file);
+    var r = try validate.validate(testing.allocator, file, .{});
+    defer r.deinit();
+    return r.has(.multiple_renditions) or r.has(.modified_date) or r.has(.missing_resource) or r.has(.document_malformed);
+}
+
+test "multiple renditions: selection attributes, mapping document and metadata.xml" {
+    const media = "rendition:media='(min-width: 1920px)' rendition:layout='reflowable' rendition:language='fr' rendition:accessMode='textual'";
+    try testing.expect(!try renditionRules(media, mapping_link, mapping, shared_metadata));
+    // Two rootfiles that claim nothing are held to nothing.
+    try testing.expect(!try renditionRules("", "", mapping, "<metadata/>"));
+    for ([_][]const u8{ "rendition:media='screen'", "rendition:layout='x'", "rendition:language=''", "rendition:accessMode='smell'" }) |attributes| {
+        try testing.expect(try renditionRules(attributes, "", mapping, shared_metadata));
+    }
+    for ([_][]const u8{
+        "<links><link href='gone.xhtml' rel='mapping' media-type='application/xhtml+xml'/></links>",
+        "<links><link href='m.xhtml' rel='mapping' media-type='text/html'/></links>",
+        "<links><link href='m.xhtml' rel='mapping' media-type='application/xhtml+xml'/><link href='m.xhtml' rel='mapping' media-type='application/xhtml+xml'/></links>",
+    }) |links| {
+        try testing.expect(try renditionRules("", links, mapping, shared_metadata));
+    }
+    for ([_][]const u8{
+        "<html",
+        "<html xmlns='http://www.w3.org/1999/xhtml'><head/><body/></html>",
+        mapping_head ++ "<nav/></body></html>",
+        mapping_head ++ "<nav epub:type='resource-map'><ol/></nav></body></html>",
+        mapping_head ++ "<nav epub:type='resource-map'><ul><li><a href='p.opf'/></li></ul></nav></body></html>",
+        mapping_head ++ "<nav epub:type='resource-map'><ul><li><a href='p.opf'>t</a></li><li/></ul></nav></body></html>",
+    }) |map| {
+        testing.expect(try renditionRules("", mapping_link, map, shared_metadata)) catch |err| {
+            std.debug.print("accepted: {s}\n", .{map});
+            return err;
+        };
+    }
+    for ([_][]const u8{ "<other/>", "<metadata xmlns='http://www.idpf.org/2013/metadata'/>" }) |metadata| {
+        try testing.expect(try renditionRules("", mapping_link, mapping, metadata));
+    }
+}
+
+fn validateOnly(gpa: std.mem.Allocator, file: []const u8) !void {
+    var r = try validate.validate(gpa, file, .{});
+    defer r.deinit();
+}
+
+test "extension rules survive allocation failure" {
+    const gpa = testing.allocator;
+    const renditions = try renditionArchive("rendition:layout='reflowable'", mapping_link, mapping, shared_metadata);
+    defer gpa.free(renditions);
+    try testing.checkAllAllocationFailures(gpa, validateOnly, .{renditions});
+
+    const opf = try extensionOpf(gpa, dictionary_metadata, dictionary_items ++ "<item id='y' href='y.xhtml' media-type='application/xhtml+xml' properties='index'/>", "<collection role='index'><link href='y.xhtml'/></collection>");
+    defer gpa.free(opf);
+    const file = try zip.testArchive(&.{
+        .{ .name = "mimetype", .data = "application/epub+zip" },
+        .{ .name = "META-INF/container.xml", .data = container },
+        .{ .name = "p.opf", .data = opf },
+        .{ .name = "nav.xhtml", .data = good_nav },
+        .{ .name = "x.xhtml", .data = dictionary_page },
+        .{ .name = "y.xhtml", .data = xhtml_open ++ "<body epub:type='index'><ul/></body></html>" },
+        .{ .name = "k.xml", .data = good_map },
+    });
+    defer gpa.free(file);
+    try testing.checkAllAllocationFailures(gpa, validateOnly, .{file});
+}
+
+test "collection links are relative to the package document's folder" {
+    const opf = try extensionOpf(testing.allocator, "", "", "<collection role='preview'><collection role='manifest'><link href='nav.xhtml'/></collection><link href='nav.xhtml'/></collection>");
+    defer testing.allocator.free(opf);
+    const file = try zip.testArchive(&.{
+        .{ .name = "mimetype", .data = "application/epub+zip" },
+        .{ .name = "META-INF/container.xml", .data = "<container version='1.0' xmlns='urn:oasis:names:tc:opendocument:xmlns:container'><rootfiles><rootfile full-path='EPUB/p.opf' media-type='application/oebps-package+xml'/></rootfiles></container>" },
+        .{ .name = "EPUB/p.opf", .data = opf },
+        .{ .name = "EPUB/nav.xhtml", .data = good_nav },
+    });
+    defer testing.allocator.free(file);
+    var r = try validate.validate(testing.allocator, file, .{});
+    defer r.deinit();
+    for (r.findings) |f| std.debug.print("{f}\n", .{f});
+    try testing.expectEqual(0, r.findings.len);
 }

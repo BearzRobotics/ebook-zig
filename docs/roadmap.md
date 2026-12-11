@@ -80,6 +80,8 @@ Proposed order; nothing is scheduled.
    Dictionaries 1.0 §2.5.1.3, Manifest Role §2.2, Previews 1.0 §3.4). Region-Based
    Navigation does not use package collections; its data navigation document and `nav`
    are checked (§2 and §3, `EBZ-VAL` navigation document findings), 2026-12-10.
+   The content rules of Indexes, Dictionaries, Previews and Multiple-Rendition
+   Publications were added 2026-12-11 (`EBZ-VAL-036` to `038`).
 7. **Samples.** Done 2026-12-11: three HUFF/CDIC books; 12 text-only and 8
    audio DAISY 3 books; RAR 5 comics (`tests/fetch-corpus.sh`).
 8. A review of the code by a person, and longer coverage-guided fuzzing.

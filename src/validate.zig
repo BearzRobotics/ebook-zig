@@ -59,6 +59,9 @@ pub const Rule = enum {
     doctype,
     container_file,
     collection,
+    extension,
+    multiple_renditions,
+    dictionary_type,
 
     pub const Info = struct {
         id: []const u8,
@@ -106,6 +109,9 @@ pub const Rule = enum {
             .doctype => .{ .id = "EBZ-VAL-033", .severity = e, .category = .invalid_publication, .message = "document type declaration is not allowed", .remedy = "remove the external identifier or entity declaration" },
             .container_file => .{ .id = "EBZ-VAL-034", .severity = e, .category = .invalid_publication, .message = "a file in META-INF breaks a rule", .remedy = "see the detail" },
             .collection => .{ .id = "EBZ-VAL-035", .severity = e, .category = .invalid_publication, .message = "a collection breaks a rule", .remedy = "see the detail" },
+            .extension => .{ .id = "EBZ-VAL-036", .severity = e, .category = .invalid_publication, .message = "breaks a rule of the index, dictionary or preview specification", .remedy = "see the detail" },
+            .multiple_renditions => .{ .id = "EBZ-VAL-037", .severity = e, .category = .invalid_publication, .message = "breaks a rule for multiple renditions", .remedy = "see the detail" },
+            .dictionary_type => .{ .id = "EBZ-VAL-038", .severity = .warning, .category = .warning, .message = "holds dictionary parts but does not say it is a dictionary", .remedy = "add dc:type dictionary" },
         };
     }
 };

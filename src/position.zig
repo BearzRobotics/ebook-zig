@@ -35,6 +35,14 @@ pub const max_encoded = 16 * 1024;
 const max_documents = 4096;
 const max_searched = 256 << 20;
 
+/// How far `resolveWithin` may search.
+pub const SearchLimits = struct {
+    /// Documents read.
+    documents: usize = max_documents,
+    /// Bytes of text, after which no further document is read.
+    searched: u64 = max_searched,
+};
+
 /// Which side the point holds to if the two come apart.
 pub const Lean = enum {
     /// The text after it: a reading position, or where a highlight begins.
@@ -421,7 +429,9 @@ pub const Passage = struct { start: Resolved, end: Resolved };
 /// as `Publication.resources` names it, or "" if unknown. The comparison is
 /// that of `resolve`: white space and soft hyphens do not count. Null if the
 /// words are not found; nothing approximate is given, since a quote holds no
-/// offset. Where the words occur twice, the first is taken. Comics have none.
+/// offset. The quoted words must be there: the text before and after only
+/// chooses between places, and with neither found the passage is null. Where
+/// the words occur twice, the first is taken. Comics have none.
 pub fn fromQuote(gpa: mem.Allocator, p: *Publication, path: []const u8, q: Quote) (Error || error{InvalidPosition})!?Passage {
     if (q.prefix.len > max_quote or q.exact.len > max_quote or q.suffix.len > max_quote or
         q.prefix.len + q.exact.len + q.suffix.len > max_quote) return error.InvalidPosition;
@@ -446,20 +456,29 @@ pub fn fromQuote(gpa: mem.Allocator, p: *Publication, path: []const u8, q: Quote
     const start = try resolve(gpa, p, at) orelse return null;
     if (start.quality == .approximate) return null;
 
-    // The end is looked for in the document that has the start.
+    // The words themselves must be there: the context only chooses between
+    // places, so a start found by one side of it is no start unless the quoted
+    // words follow. The end is where those words end, in the document that has
+    // the start.
     var doc = p.blocks(gpa, start.resource, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return err,
     };
     defer doc.deinit();
-    const left = try mem.concat(gpa, u8, &.{ before, exact });
-    defer gpa.free(left);
-    const found = try find(gpa, &doc, .{ .path = path, .resource = resource, .offset = start.offset, .length = @intCast(doc.text.len), .lean = .backward, .before = left, .after = after }) orelse return null;
-    if (found.offset <= start.offset) return null;
+    var squeezed: Squeezed = try .init(gpa, &doc);
+    defer squeezed.deinit(gpa);
+    const first = squeezed.index(start.offset);
+    const last = first + exact.len;
+    if (last > squeezed.text.len or !mem.eql(u8, squeezed.text[first..last], exact)) return null;
+    // From the first of the words, not from where a search by the text before
+    // left the place.
+    var from_start = start;
+    from_start.offset = squeezed.from[first];
     var end = start;
-    end.offset = found.offset;
-    end.quality = found.quality;
-    return .{ .start = start, .end = end };
+    end.offset = squeezed.from[last - 1] + 1;
+    // Both sides of the context were found only if the words after are there too.
+    if (!mem.startsWith(u8, squeezed.text[last..], after)) end.quality = .partial;
+    return .{ .start = from_start, .end = end };
 }
 
 /// `bytes` without white space and soft hyphens.
@@ -498,6 +517,12 @@ fn comicPage(p: *const Publication, point: Point) ?Resolved {
 /// first, then the others, nearest first. Null only for a publication without
 /// text documents. Several threads may call it at once, as `p.blocks`.
 pub fn resolve(gpa: mem.Allocator, p: *Publication, point: Point) Error!?Resolved {
+    return resolveWithin(gpa, p, point, .{});
+}
+
+/// `resolve`, reading no more than `limits` allows: a place not found within
+/// them is given as `approximate`.
+pub fn resolveWithin(gpa: mem.Allocator, p: *Publication, point: Point, limits: SearchLimits) Error!?Resolved {
     const count = p.resources.len;
     if (isComic(p.format)) return comicPage(p, point);
     // The document that had the point: by path, else by index.
@@ -525,7 +550,7 @@ pub fn resolve(gpa: mem.Allocator, p: *Publication, point: Point) Error!?Resolve
         }) |candidate| {
             const i = candidate orelse continue;
             if (!isDocument(p, i)) continue;
-            if (documents == max_documents or searched > max_searched) break :search;
+            if (documents == limits.documents or searched > limits.searched) break :search;
             documents += 1;
             var doc = p.blocks(gpa, @intCast(i), null) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,

@@ -67,6 +67,9 @@ Selectors, cascade and inheritance for a subset; no layout.
 - Lengths are in ems of the reader's base size, percentages, or (from
   `calc()`) both.
 - `display: none` and `visibility: hidden` content is left out of `text`.
+- A fragment (`Blocks.anchor`, `Blocks.note`) may be written with `%XX`
+  escapes, as in a URL. A list item's marker is on its first block, unless that
+  is a rule.
 - Matching has a work limit, so a hostile sheet cannot make it quadratic
   without bound. Sheet sizes and parser memory are bounded too
   (`docs/security.md`).
@@ -80,7 +83,9 @@ Requested by util-terminal and accepted by the maintainer (2026-12-07).
   `noteref` and `annoref`. Books often hide notes so that a reader can pop them
   up, so a hidden note is **not** left out like other hidden content: its blocks
   are there and `hidden` says not to show them in place. Notes marked only by
-  class names or plain links, as in MOBI, are not recognized.
+  class names or plain links, as in MOBI, are not recognized. A note in a table
+  cell stays in the row's text if the book shows it, and is also given as hidden
+  blocks after the row (up to 256 a document), where a reader finds it.
 - **`text-transform`** is reported on runs, not applied, so `text` and its
   offsets stay as the book wrote them.
 - **Table cells.** A row lists its cells: range, header or not, column and row

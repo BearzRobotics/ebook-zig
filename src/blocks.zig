@@ -103,12 +103,6 @@ pub const Font = struct {
     }
 };
 
-fn dupeStrings(a: mem.Allocator, list: []const []const u8) mem.Allocator.Error![]const []const u8 {
-    const out = try a.alloc([]const u8, list.len);
-    for (list, out) |from, *to| to.* = try a.dupe(u8, from);
-    return out;
-}
-
 /// A margin box of one of `Blocks.pages` (`@top-center { ... }` in an `@page`
 /// rule): its style as the book's rules make it, and its `content` as text,
 /// where `counter(page)` and the like are for the one who lays out pages.
@@ -246,9 +240,13 @@ pub const Blocks = struct {
         return null;
     }
 
-    /// The note a `noteref` link's fragment names.
+    /// The note a `noteref` link's fragment names. A fragment may be written
+    /// with `%XX` escapes, as in a URL, for an id that holds other characters.
     pub fn note(b: *const Blocks, id: []const u8) ?Note {
         for (b.notes) |n| if (mem.eql(u8, n.id, id)) return n;
+        var buffer: [max_fragment]u8 = undefined;
+        const decoded = unescaped(&buffer, id) orelse return null;
+        for (b.notes) |n| if (mem.eql(u8, n.id, decoded)) return n;
         return null;
     }
 
@@ -258,8 +256,13 @@ pub const Blocks = struct {
     }
 
     /// Where a link's or contents entry's fragment is.
+    /// The fragment may be written with `%XX` escapes, as in a URL; an id that
+    /// holds a `%` itself is found first, as it is written.
     pub fn anchor(b: *const Blocks, id: []const u8) ?u32 {
         for (b.anchors) |a| if (mem.eql(u8, a.id, id)) return a.offset;
+        var buffer: [max_fragment]u8 = undefined;
+        const decoded = unescaped(&buffer, id) orelse return null;
+        for (b.anchors) |a| if (mem.eql(u8, a.id, decoded)) return a.offset;
         return null;
     }
 
@@ -274,6 +277,34 @@ pub const Blocks = struct {
         return if (low == 0) null else low - 1;
     }
 };
+
+/// The longest fragment `Blocks.anchor` and `note` decode; a longer one is
+/// only compared as it is written.
+const max_fragment = 512;
+
+/// `id` with its `%XX` escapes decoded into `buffer`; null if it has none that
+/// are valid or the result does not fit. A `%` that is not an escape is kept.
+fn unescaped(buffer: []u8, id: []const u8) ?[]const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    var changed = false;
+    while (i < id.len) : (n += 1) {
+        if (n == buffer.len) return null;
+        if (id[i] == '%' and i + 2 < id.len) {
+            const high = std.fmt.charToDigit(id[i + 1], 16) catch null;
+            const low = std.fmt.charToDigit(id[i + 2], 16) catch null;
+            if (high != null and low != null) {
+                buffer[n] = high.? * 16 + low.?;
+                i += 3;
+                changed = true;
+                continue;
+            }
+        }
+        buffer[n] = id[i];
+        i += 1;
+    }
+    return if (changed) buffer[0..n] else null;
+}
 
 const xlink_ns = "http://www.w3.org/1999/xlink";
 const mathml_ns = "http://www.w3.org/1998/Math/MathML";
@@ -290,6 +321,11 @@ const max_sheet_failures = 4;
 /// Text the style sheets of one document may add.
 const max_generated = 1 << 18;
 const max_counters = 256;
+/// Notes inside table rows that a document may have made again after their
+/// rows; each holds a copy of its chain of elements.
+const max_row_notes = 256;
+/// Bytes of a list marker; what `::marker` says is cut to this.
+const max_marker = 256;
 const OOM = mem.Allocator.Error;
 
 pub fn build(gpa: mem.Allocator, p: *Publication, resource: u32, diag: ?*Diagnostic) Error!Blocks {
@@ -327,13 +363,13 @@ pub fn build(gpa: mem.Allocator, p: *Publication, resource: u32, diag: ?*Diagnos
     try b.collectFonts();
     for (b.sheets.pages.items) |page| {
         var own = page;
-        own.name = try b.a.dupe(u8, page.name);
+        own.name = try b.owned(page.name);
         // These live in the sheets; `page_boxes` has them.
         own.margin_boxes = &.{};
         try b.pages.append(b.a, own);
         for (page.margin_boxes) |box| {
             const made = try b.sheets.marginBox(b.gpa, box, 1);
-            try b.page_boxes.append(b.a, .{ .page = @intCast(b.pages.items.len - 1), .kind = box.kind, .style = try b.publish(&made.style), .content = try b.a.dupe(u8, made.content) });
+            try b.page_boxes.append(b.a, .{ .page = @intCast(b.pages.items.len - 1), .kind = box.kind, .style = try b.publish(&made.style), .content = try b.owned(made.content) });
         }
     }
     const root: style.selector.Node = .{ .element = parsed.document.root, .parent = null };
@@ -394,6 +430,16 @@ const Context = struct {
     concealed: bool = false,
     /// DTBook's heading level.
     section: u8 = 0,
+    /// Inside a note of a table row that is to be made again after the row.
+    pending_note: bool = false,
+};
+
+/// A note found in a table row, whose blocks cannot be made until the row is
+/// closed: where it was, so that it can be walked again.
+const RowNote = struct {
+    node: *const style.selector.Node,
+    context: *const Context,
+    depth: u32,
 };
 
 const Builder = struct {
@@ -426,6 +472,8 @@ const Builder = struct {
     containers: std.ArrayList(Container) = .empty,
     counters: std.ArrayList(Instance) = .empty,
     quote_level: u32 = 0,
+    row_notes: std.ArrayList(RowNote) = .empty,
+    row_notes_made: usize = 0,
     generated_bytes: usize = 0,
     generating: bool = false,
     /// `::first-letter` and `::first-line` waiting for text.
@@ -444,6 +492,18 @@ const Builder = struct {
     /// What a run asks of a font; the family is an interned string.
     const Wanted = struct { family: usize, weight: u16, italic: bool };
 
+    /// A copy in what is returned, without control characters: a front end
+    /// that writes it to a terminal would obey them.
+    fn owned(b: *Builder, text: []const u8) OOM![]const u8 {
+        return b.a.dupe(u8, try shown.clean(b.temp, text, .one));
+    }
+
+    fn ownedList(b: *Builder, list: []const []const u8) OOM![]const []const u8 {
+        const out = try b.a.alloc([]const u8, list.len);
+        for (list, out) |from, *to| to.* = try b.owned(from);
+        return out;
+    }
+
     // -------------------------------------------------------- fonts
 
     fn collectFonts(b: *Builder) OOM!void {
@@ -452,7 +512,7 @@ const Builder = struct {
                 const target = b.p.resolve(face.base, url) orelse continue;
                 try b.font_keys.append(b.temp, try fold.key(b.temp, face.family));
                 try b.fonts.append(b.a, .{
-                    .family = try b.a.dupe(u8, face.family),
+                    .family = try b.owned(face.family),
                     .resource = target.resource,
                     .weight_min = face.weight_min,
                     .weight_max = face.weight_max,
@@ -460,7 +520,7 @@ const Builder = struct {
                     .stretch_min = face.stretch_min,
                     .stretch_max = face.stretch_max,
                     .unicode_ranges = try b.a.dupe([2]u32, face.unicode_ranges),
-                    .locals = try dupeStrings(b.a, face.locals),
+                    .locals = try b.ownedList(face.locals),
                     .face = @intCast(number),
                 });
             }
@@ -689,12 +749,15 @@ const Builder = struct {
 
         const note = noteKind(el, dtbook);
         const id = el.attr("id") orelse el.attrNs(xmldoc.xml_namespace, "id");
-        if (id) |v| try b.addAnchor(v);
-        if (mem.eql(u8, name, "a")) if (el.attr("name")) |v| try b.addAnchor(v);
+        try b.addIds(el);
 
         const in = try b.gpa.create(Context);
         defer b.gpa.destroy(in);
         in.* = outer.*;
+        // A note in a table row is also made after the row, as blocks of its
+        // own, which is where its text is when it is asked for.
+        if (note != null and outer.in_row and !outer.pending_note and depth <= max_depth) try b.deferNote(node, outer, depth);
+        if (note != null and outer.in_row) in.pending_note = true;
         if (el.attrNs(xmldoc.xml_namespace, "lang") orelse el.attr("lang")) |v| in.lang = try b.intern(v);
         var concealed = false;
         if (note != null and !outer.in_row and depth <= max_depth) {
@@ -709,6 +772,10 @@ const Builder = struct {
             return b.hidden(node, in, depth);
         }
         in.computed = computed.*;
+        // Kept where the element ends early (rule, picture, formula) too.
+        defer {
+            if (computed.display != .@"inline" and !outer.in_row and computed.break_after == .page) b.page_break = true;
+        }
         if (depth == 0) in.root_size = computed.font_size;
         // What the children make is gone when this element ends.
         defer b.leaveCounters(depth);
@@ -728,10 +795,19 @@ const Builder = struct {
 
         if (el.name.is(content.svg_ns, "svg")) return b.svg(el, in, 0);
         if (el.name.is(mathml_ns, "math")) {
+            try b.idsBelow(el, 0);
             const alt = el.attr("alttext") orelse try el.textContent(b.temp);
-            return b.add(alt, in);
+            // A formula that is a block is not part of the words around it.
+            const apart = computed.display != .@"inline" and !outer.in_row;
+            if (apart) {
+                try b.close();
+                if (computed.break_before == .page) b.page_break = true;
+            }
+            try b.add(alt, in);
+            if (apart) try b.close();
+            return;
         }
-        if (mem.eql(u8, name, "br")) return b.lineBreak();
+        if (mem.eql(u8, name, "br")) return b.lineBreak(in);
         if (mem.eql(u8, name, "img")) {
             const alt = el.attr("alt") orelse "";
             if (in.in_row) return b.add(alt, in);
@@ -750,15 +826,21 @@ const Builder = struct {
         if (mem.eql(u8, name, "code") or mem.eql(u8, name, "kbd") or mem.eql(u8, name, "samp") or mem.eql(u8, name, "tt")) in.code = true;
         // The index of the cell this element is.
         var cell: ?usize = null;
+        // Words around a block in a cell are apart from it.
+        var apart = false;
         if ((mem.eql(u8, name, "td") or mem.eql(u8, name, "th")) and in.in_row) {
             if (in.in_cell) {
                 // A table inside a cell is only words in it.
                 b.space = true;
+                apart = true;
             } else {
                 cell = try b.openCell(el, in);
                 in.in_cell = true;
             }
-        } else if (in.in_row and computed.display != .@"inline") b.space = true;
+        } else if (in.in_row and computed.display != .@"inline") {
+            b.space = true;
+            apart = true;
+        }
 
         var number: Counter = .{};
         if (mem.eql(u8, name, "ul") or mem.eql(u8, name, "ol") or (dtbook and mem.eql(u8, name, "list"))) {
@@ -777,6 +859,9 @@ const Builder = struct {
                 if (el.attr("start")) |v| number.next = std.fmt.parseInt(u32, v, 10) catch number.next;
             }
             in.number = if (ordered) &number else null;
+            // Items of a list within an item are counted from 1 again, and
+            // `counters(list-item)` has one number for each level.
+            try b.resetCounter("list-item", 0, depth);
         }
         if (dtbook and mem.startsWith(u8, name, "level")) in.section +|= 1;
 
@@ -814,7 +899,9 @@ const Builder = struct {
                     shape.ordinal = n.next;
                     n.next = if (n.down) n.next -| 1 else n.next +| 1;
                 }
-                if (shape.ordinal) |n| try b.setCounter("list-item", n, depth);
+                if (shape.ordinal) |n| {
+                    try b.setCounter("list-item", n, depth);
+                } else if (b.counterNamed("list-item")) |found| found.value +|= 1;
                 try b.listMarker(node, shape, computed, in.root_size, depth);
             } else if (outer.shape.kind == .list_item) {
                 // The item's first block is the item.
@@ -827,6 +914,13 @@ const Builder = struct {
             if (mem.eql(u8, name, "tr")) {
                 shape.kind = .table_row;
                 in.in_row = true;
+            }
+            if (outer.shape.kind == .list_item and shape.kind != .list_item) {
+                // The item's first block is the item, whatever kind it is.
+                shape.ordinal = outer.shape.ordinal;
+                shape.made = outer.shape.made;
+                shape.marker = outer.shape.marker;
+                shape.marker_style = outer.shape.marker_style;
             }
             if (mem.eql(u8, name, "blockquote")) in.quote_depth +|= 1;
         }
@@ -886,6 +980,7 @@ const Builder = struct {
             else => {},
         };
         try b.generate(node, .after, in, depth);
+        if (apart) b.space = true;
         if (cell) |i| b.cells.items[i].end = @intCast(b.text.items.len);
         if (block) {
             try b.close();
@@ -893,10 +988,42 @@ const Builder = struct {
             // taken this one, that was the outer one's first too.
             if (letter != null) b.pending_letter = if (b.pending_letter == letter) letter_before else null;
             if (line != null) b.pending_line = if (b.pending_line == line) line_before else null;
-            if (computed.break_after == .page) b.page_break = true;
+            if (in.in_row and !outer.in_row) try b.flushNotes();
         }
         if (noted) |i| b.notes.items[i].end = @intCast(b.blocks.items.len);
         if (boxed) |i| b.containers.items[i].end = @intCast(b.blocks.items.len);
+    }
+
+    /// Keeps a note of a table row to be walked again once the row is closed.
+    fn deferNote(b: *Builder, node: *const style.selector.Node, outer: *const Context, depth: u32) OOM!void {
+        if (b.row_notes_made >= max_row_notes) return;
+        b.row_notes_made += 1;
+        const context = try b.temp.create(Context);
+        context.* = outer.*;
+        context.in_row = false;
+        context.in_cell = false;
+        // These point into frames that are gone by then.
+        context.shape = .{};
+        context.number = null;
+        // Already in the row, in the cell: here it is for when it is asked for.
+        context.concealed = true;
+        try b.row_notes.append(b.temp, .{ .node = try b.copyChain(node), .context = context, .depth = depth });
+    }
+
+    /// `node` and what it hangs from, in the scratch space.
+    fn copyChain(b: *Builder, node: *const style.selector.Node) OOM!*const style.selector.Node {
+        const copy_ = try b.temp.create(style.selector.Node);
+        copy_.* = node.*;
+        if (node.parent) |parent| copy_.parent = try b.copyChain(parent);
+        return copy_;
+    }
+
+    /// The notes of a table row, now that the row is closed.
+    fn flushNotes(b: *Builder) OOM!void {
+        // Notes in what these make are for the row they are in.
+        const pending = b.row_notes;
+        b.row_notes = .empty;
+        for (pending.items) |item| try b.element(item.node, item.context, item.depth);
     }
 
     /// The published style of a pseudo-element; its own function to keep the
@@ -906,9 +1033,13 @@ const Builder = struct {
         return try b.publish(&computed);
     }
 
-    /// A computed style as it may be handed out.
+    /// A computed style as it may be handed out: its strings and lists are
+    /// copies in what is returned, not in the scratch space, whatever the
+    /// style came from. Everything that hands a style out goes through here
+    /// (`publish` does), so that none can forget.
     fn plainStyle(b: *Builder, computed: *const style.Computed) OOM!style.Computed {
         var out = computed.*;
+        try b.lasting(&out);
         out.font_family = try b.intern(out.font_family);
         out.page = try b.intern(out.page);
         out.typography.list_style_string = try b.intern(out.typography.list_style_string);
@@ -1016,19 +1147,28 @@ const Builder = struct {
         return "";
     }
 
-    /// The text `content` asks for; null for `none`, `normal` or nothing
-    /// that can be read.
-    fn contentText(b: *Builder, el: *const xmldoc.Element, computed: *const style.Computed) OOM!?[]const u8 {
+    /// `text` cut to at most `room` bytes, not inside a character.
+    fn fit(text: []const u8, room: usize) []const u8 {
+        var n = @min(text.len, room);
+        while (n > 0 and n < text.len and text[n] & 0xc0 == 0x80) n -= 1;
+        return text[0..n];
+    }
+
+    /// The text `content` asks for, from `tmp`, which the caller frees as a
+    /// whole when it has used the text; null for `none`, `normal` or nothing
+    /// that can be read. It stops at `limit` bytes, so the budget is charged
+    /// before the memory is.
+    fn contentText(b: *Builder, tmp: mem.Allocator, el: *const xmldoc.Element, computed: *const style.Computed, limit: usize) OOM!?[]const u8 {
         const list = computed.content orelse return null;
         var out: std.ArrayList(u8) = .empty;
         var any = false;
         for (list) |v| {
-            if (out.items.len >= max_generated) break;
+            if (out.items.len >= limit) break;
             switch (v) {
                 .token => |t| switch (t.type) {
                     .string => {
                         any = true;
-                        try out.appendSlice(b.temp, t.value[0..@min(t.value.len, max_generated)]);
+                        try out.appendSlice(tmp, fit(t.value, limit - out.items.len));
                     },
                     .ident => {
                         const open = std.ascii.eqlIgnoreCase(t.value, "open-quote");
@@ -1036,8 +1176,8 @@ const Builder = struct {
                         const silent_open = std.ascii.eqlIgnoreCase(t.value, "no-open-quote");
                         const silent_close = std.ascii.eqlIgnoreCase(t.value, "no-close-quote");
                         if (close_ or silent_close) b.quote_level -|= 1;
-                        if (open) try out.appendSlice(b.temp, quote(computed, b.quote_level, false));
-                        if (close_) try out.appendSlice(b.temp, quote(computed, b.quote_level, true));
+                        if (open) try out.appendSlice(tmp, quote(computed, b.quote_level, false));
+                        if (close_) try out.appendSlice(tmp, quote(computed, b.quote_level, true));
                         if (open or silent_open) b.quote_level +|= 1;
                         if (open or close_ or silent_open or silent_close) any = true;
                     },
@@ -1060,7 +1200,7 @@ const Builder = struct {
                     if (std.ascii.eqlIgnoreCase(g.name, "attr")) {
                         const value = el.attr(name) orelse "";
                         any = true;
-                        try out.appendSlice(b.temp, value[0..@min(value.len, max_generated)]);
+                        try out.appendSlice(tmp, fit(value, limit - out.items.len));
                         continue;
                     }
                     const all = std.ascii.eqlIgnoreCase(g.name, "counters");
@@ -1072,14 +1212,14 @@ const Builder = struct {
                     var written = false;
                     if (all) {
                         for (b.counters.items) |c| {
-                            if (!mem.eql(u8, c.name, name) or out.items.len >= max_generated) continue;
-                            if (written) try out.appendSlice(b.temp, between_[0..@min(between_.len, 64)]);
-                            try b.counterText(&out, kind_value, c.value);
+                            if (!mem.eql(u8, c.name, name) or out.items.len >= limit) continue;
+                            if (written) try out.appendSlice(tmp, between_[0..@min(between_.len, 64)]);
+                            try b.counterText(tmp, &out, kind_value, c.value);
                             written = true;
                         }
                     }
                     // A counter that was never made counts from zero.
-                    if (!written) try b.counterText(&out, kind_value, if (b.counterNamed(name)) |c| c.value else 0);
+                    if (!written) try b.counterText(tmp, &out, kind_value, if (b.counterNamed(name)) |c| c.value else 0);
                 },
             }
         }
@@ -1094,8 +1234,13 @@ const Builder = struct {
         // It counts as a child of the element.
         defer b.leaveCounters(depth + 1);
         try b.count(&computed, depth + 1);
-        const whole = try b.contentText(node.element, &computed) orelse return;
-        const text = whole[0..@min(whole.len, max_generated - b.generated_bytes)];
+        // What the budget leaves is charged before the text is made, and the
+        // memory for it is given back when it is in the text.
+        const limit = max_generated - b.generated_bytes;
+        var scratch = std.heap.ArenaAllocator.init(b.gpa);
+        defer scratch.deinit();
+        const whole = try b.contentText(scratch.allocator(), node.element, &computed, limit) orelse return;
+        const text = fit(whole, limit);
         b.generated_bytes += text.len;
         if (text.len == 0) return;
 
@@ -1138,19 +1283,19 @@ const Builder = struct {
     }
 
     /// `n` as a counter written in the style that `value` names.
-    fn counterText(b: *Builder, out: *std.ArrayList(u8), value: ?css.Value, n: i64) OOM!void {
+    fn counterText(b: *Builder, tmp: mem.Allocator, out: *std.ArrayList(u8), value: ?css.Value, n: i64) OOM!void {
         if (value) |v| {
             if (v == .group and v.group.open == .function and std.ascii.eqlIgnoreCase(v.group.name, "symbols")) {
-                if (try style.counters.fromSymbols(b.temp, v.group)) |anonymous| {
-                    return style.counters.write(b.temp, out, b.sheets.counter_styles.items, anonymous, n, 0);
+                if (try style.counters.fromSymbols(tmp, v.group)) |anonymous| {
+                    return style.counters.write(tmp, out, b.sheets.counter_styles.items, anonymous, n, 0);
                 }
             } else if (v == .token and v.token.type == .ident) {
-                if (b.counterStyle(v.token.value)) |found| return style.counters.write(b.temp, out, b.sheets.counter_styles.items, found, n, 0);
+                if (b.counterStyle(v.token.value)) |found| return style.counters.write(tmp, out, b.sheets.counter_styles.items, found, n, 0);
             }
         }
         var buffer: [32]u8 = undefined;
         const kind: style.layout.ListType = if (value) |v| style.layout.enumValue(style.layout.ListType, v) orelse .decimal else .decimal;
-        try out.appendSlice(b.temp, style.layout.counter(&buffer, if (kind == .named) .decimal else kind, n));
+        try out.appendSlice(tmp, style.layout.counter(&buffer, if (kind == .named) .decimal else kind, n));
     }
 
     /// The marker of a list item whose style is one that `ListType` names, a
@@ -1181,6 +1326,8 @@ const Builder = struct {
     fn listMarker(b: *Builder, node: *const style.selector.Node, shape: *Shape, computed: *const style.Computed, root_size: f32, depth: u32) OOM!void {
         var own = try b.sheets.computePseudo(b.gpa, node, .marker, computed, root_size);
         if (own) |*c| try b.lasting(c);
+        var scratch = std.heap.ArenaAllocator.init(b.gpa);
+        defer scratch.deinit();
         var buffer: [32]u8 = undefined;
         const typography = if (own) |c| c.typography else computed.typography;
         var text: []const u8 = try b.markerText(typography, shape.ordinal) orelse style.marker(&buffer, typography.list_style_type, typography.list_style_string, shape.ordinal);
@@ -1188,9 +1335,9 @@ const Builder = struct {
             shape.marker_style = try b.publish(&c);
             defer b.leaveCounters(depth + 1);
             try b.count(&c, depth + 1);
-            if (c.content != null) text = try b.contentText(node.element, &c) orelse "";
+            if (c.content != null) text = try b.contentText(scratch.allocator(), node.element, &c, max_marker) orelse "";
         }
-        shape.marker = try b.intern(text[0..@min(text.len, 256)]);
+        shape.marker = try b.intern(fit(text, max_marker));
     }
 
     /// Styles the first letter of the block about to be closed, with the
@@ -1259,7 +1406,7 @@ const Builder = struct {
             if (noteKind(child, mem.eql(u8, child.name.uri, content.dtbook_ns)) != null) {
                 try b.element(&next, in, depth + 1);
             } else {
-                if (child.attr("id")) |id| try b.addAnchor(id);
+                try b.addIds(child);
                 try b.hidden(&next, in, depth + 1);
             }
         }
@@ -1298,19 +1445,71 @@ const Builder = struct {
     fn svg(b: *Builder, el: *const xmldoc.Element, in: *const Context, depth: u32) OOM!void {
         if (depth > max_depth) return;
         var it = el.elements();
-        while (it.next()) |child| {
-            if (child.attr("id")) |id| try b.addAnchor(id);
-            if (child.name.is(content.svg_ns, "image") and !in.in_row) {
-                try b.image(child.attr("href") orelse child.attrNs(xlink_ns, "href"), "", child, in);
-            } else if (child.name.is(content.svg_ns, "text")) {
-                var words = in.*;
-                words.computed.preformatted = false;
-                // In a table row they are words of the cell.
-                if (in.in_row) b.space = true else try b.close();
-                try b.add(try child.textContent(b.temp), &words);
-                if (in.in_row) b.space = true else try b.close();
-            } else try b.svg(child, in, depth + 1);
+        while (it.next()) |child| try b.svgChild(child, in, depth);
+    }
+
+    fn svgChild(b: *Builder, child: *const xmldoc.Element, in: *const Context, depth: u32) OOM!void {
+        if (depth > max_depth) return;
+        try b.addIds(child);
+        if (svgOff(child)) return b.idsBelow(child, depth + 1);
+        if (child.name.is(content.svg_ns, "switch")) {
+            // Only the first branch whose conditions hold is drawn.
+            const chosen = svgBranch(child, in.lang);
+            var branches = child.elements();
+            while (branches.next()) |branch| {
+                if (chosen == branch) {
+                    try b.svgChild(branch, in, depth + 1);
+                } else {
+                    try b.addIds(branch);
+                    try b.idsBelow(branch, depth + 2);
+                }
+            }
+        } else if (child.name.is(content.svg_ns, "image") and !in.in_row) {
+            try b.image(child.attr("href") orelse child.attrNs(xlink_ns, "href"), "", child, in);
+        } else if (child.name.is(content.svg_ns, "text")) {
+            try b.idsBelow(child, depth + 1);
+            var words = in.*;
+            words.computed.preformatted = false;
+            // In a table row they are words of the cell.
+            if (in.in_row) b.space = true else try b.close();
+            try b.add(try child.textContent(b.temp), &words);
+            if (in.in_row) b.space = true else try b.close();
+        } else try b.svg(child, in, depth + 1);
+    }
+
+    /// `display="none"` or a style that says so.
+    fn svgOff(el: *const xmldoc.Element) bool {
+        if (el.attr("display")) |v| if (std.ascii.eqlIgnoreCase(mem.trim(u8, v, " \t\r\n"), "none")) return true;
+        const written = el.attr("style") orelse return false;
+        var declarations = mem.tokenizeScalar(u8, written, ';');
+        while (declarations.next()) |d| {
+            const colon = mem.indexOfScalar(u8, d, ':') orelse continue;
+            if (!std.ascii.eqlIgnoreCase(mem.trim(u8, d[0..colon], " \t\r\n"), "display")) continue;
+            if (std.ascii.eqlIgnoreCase(mem.trim(u8, d[colon + 1 ..], " \t\r\n"), "none")) return true;
         }
+        return false;
+    }
+
+    /// The branch of a `switch` that is drawn: the first whose `systemLanguage`
+    /// has the document's language and that asks for no extension.
+    fn svgBranch(switch_: *const xmldoc.Element, lang: []const u8) ?*const xmldoc.Element {
+        var it = switch_.elements();
+        while (it.next()) |branch| {
+            if (branch.attr("requiredExtensions") != null) continue;
+            if (branch.attr("systemLanguage")) |wanted| {
+                var any = false;
+                var tags = mem.tokenizeScalar(u8, wanted, ',');
+                while (tags.next()) |raw| {
+                    const tag = mem.trim(u8, raw, " \t\r\n");
+                    const primary = tag[0 .. mem.indexOfScalar(u8, tag, '-') orelse tag.len];
+                    const mine = lang[0 .. mem.indexOfScalar(u8, lang, '-') orelse lang.len];
+                    if (mine.len != 0 and std.ascii.eqlIgnoreCase(primary, mine)) any = true;
+                }
+                if (!any) continue;
+            }
+            return branch;
+        }
+        return null;
     }
 
     fn headingLevel(name: []const u8, dtbook: bool, section: u8) ?u8 {
@@ -1343,6 +1542,23 @@ const Builder = struct {
 
     // -------------------------------------------------------- output
 
+    /// The anchors of one element: `id`, `xml:id` and the `name` of an `a`.
+    fn addIds(b: *Builder, el: *const xmldoc.Element) OOM!void {
+        if (el.attr("id") orelse el.attrNs(xmldoc.xml_namespace, "id")) |v| try b.addAnchor(v);
+        if (mem.eql(u8, el.name.local, "a")) if (el.attr("name")) |v| try b.addAnchor(v);
+    }
+
+    /// The anchors of everything inside an element that is not walked, such as
+    /// the parts of a formula.
+    fn idsBelow(b: *Builder, el: *const xmldoc.Element, depth: u32) OOM!void {
+        if (depth > max_depth) return;
+        var it = el.elements();
+        while (it.next()) |child| {
+            try b.addIds(child);
+            try b.idsBelow(child, depth + 1);
+        }
+    }
+
     fn addAnchor(b: *Builder, id: []const u8) OOM!void {
         try b.anchors.append(b.a, .{ .id = try b.a.dupe(u8, mem.trim(u8, id, " \t\r\n")), .offset = 0 });
         b.waiting += 1;
@@ -1373,15 +1589,16 @@ const Builder = struct {
             .marker = shape.marker,
             .marker_style = shape.marker_style,
         };
-        if (kind == .list_item) if (shape.made) |made| {
-            if (made.*) {
-                out.kind = .paragraph;
+        // The first block of an item has its marker, unless it is a rule.
+        if (shape.made) |made| {
+            if (kind == .rule or made.*) {
+                if (out.kind == .list_item) out.kind = .paragraph;
                 out.ordinal = null;
                 out.marker = "";
                 out.marker_style = null;
             }
-            made.* = true;
-        };
+            if (kind != .rule) made.* = true;
+        }
         out.style.break_before = if (b.page_break) .page else if (shape.style.break_before == .page) .auto else shape.style.break_before;
         if (shape.style.break_after == .page) out.style.break_after = .auto;
         out.style = try b.plainStyle(&out.style);
@@ -1489,9 +1706,13 @@ const Builder = struct {
     }
 
     fn add(b: *Builder, raw: []const u8, in: *const Context) OOM!void {
-        // What is inside may be made visible again.
-        if (in.computed.invisible) return;
         const keep = in.computed.preformatted;
+        // What is inside may be made visible again; white space in it still
+        // separates the words around it.
+        if (in.computed.invisible) {
+            if (!keep and mem.indexOfAny(u8, raw, " \t\r\n") != null) b.space = true;
+            return;
+        }
         // One call has one style, so it is looked up once.
         var styled = false;
         var i: usize = 0;
@@ -1499,7 +1720,7 @@ const Builder = struct {
             const cp = shown.decode(raw, &i);
             const white = cp == ' ' or cp == '\t' or cp == '\n' or cp == '\r';
             if (cp == '\n' and !keep and in.computed.keep_lines) {
-                try b.lineBreak();
+                try b.lineBreak(in);
                 // The next line starts a run of its own if the look differs.
                 styled = false;
                 continue;
@@ -1523,7 +1744,14 @@ const Builder = struct {
                     // The space belongs to the run before it, unless that
                     // would stretch a link.
                     const previous = b.runs.items[b.runs.items.len - 1];
-                    if (previous.link != null or previous.generated != b.generating) try b.style_(in);
+                    // The space before generated text is the book's, not the
+                    // style sheet's.
+                    if (previous.link != null or (previous.generated and !b.generating)) {
+                        const generating = b.generating;
+                        b.generating = generating and previous.generated;
+                        defer b.generating = generating;
+                        try b.style_(in);
+                    }
                     try b.text.append(b.a, ' ');
                     b.runs.items[b.runs.items.len - 1].end = @intCast(b.text.items.len);
                 }
@@ -1603,9 +1831,11 @@ const Builder = struct {
         };
     }
 
-    fn lineBreak(b: *Builder) OOM!void {
+    fn lineBreak(b: *Builder, in: *const Context) OOM!void {
         const block = b.open orelse return;
         if (b.text.items.len == block.start) return;
+        // The line break is not part of a link that ended before it.
+        if (b.runs.items[b.runs.items.len - 1].link != null) try b.style_(in);
         try b.text.append(b.a, '\n');
         b.runs.items[b.runs.items.len - 1].end = @intCast(b.text.items.len);
         b.space = false;

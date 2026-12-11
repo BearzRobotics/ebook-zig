@@ -159,6 +159,32 @@ test "nested style rules go no deeper than max_rule_nesting" {
     try testing.expectEqual(8, found);
 }
 
+test "rules beyond max_rules are not kept" {
+    var sheet: std.ArrayList(u8) = .empty;
+    defer sheet.deinit(testing.allocator);
+    try repeat(&sheet, "a{color:red}", 21000);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var s = try style.Sheets.init(arena.allocator(), .{});
+    try s.addAuthor(sheet.items);
+    try testing.expectEqual(20_000, s.rules.items.len);
+}
+
+test "family names are limited to max_family bytes" {
+    var sheet: std.ArrayList(u8) = .empty;
+    defer sheet.deinit(testing.allocator);
+    try sheet.appendSlice(testing.allocator, "p{font-family:\"");
+    try repeat(&sheet, "a", 256);
+    try sheet.appendSlice(testing.allocator, "\"} .b{font-family:\"");
+    try repeat(&sheet, "a", 257);
+    try sheet.appendSlice(testing.allocator, "\"}");
+    var b = try blocksOf("<p>x</p><p class='b'>y</p>", sheet.items);
+    defer b.deinit();
+    try testing.expectEqual(256, b.blocks[0].runs[0].font_family.len);
+    // The longer one is not used: the reader's own family is.
+    try testing.expectEqual(0, b.blocks[1].runs[0].font_family.len);
+}
+
 test "layers beyond max_layers are not made" {
     var sheet: std.ArrayList(u8) = .empty;
     defer sheet.deinit(testing.allocator);

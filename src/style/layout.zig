@@ -752,12 +752,10 @@ test "list markers" {
         .{ .lower_greek, 25, "αα." },
         .{ .lower_roman, 1999, "mcmxcix." }, .{ .upper_roman, 3888, "MMMDCCCLXXXVIII." }, .{ .upper_roman, 4000, "4000." },
         .{ .lower_alpha, 0, "0." },          .{ .decimal, null, "" },                     .{ .disc, null, "\u{2022}" },
-        .{ .none, 3, "" },                   .{ .lower_greek, std.math.maxInt(u32), "" },
+        .{ .none, 3, "" },
+        .{ .lower_greek, std.math.maxInt(u32), "χλιιδκο." },
     };
     for (cases) |case| {
-        const got = marker(&buffer, case[0], "", case[1]);
-        if (case[1] == std.math.maxInt(u32)) {
-            try testing.expect(got.len != 0);
-        } else try testing.expectEqualStrings(case[2], got);
+        try testing.expectEqualStrings(case[2], marker(&buffer, case[0], "", case[1]));
     }
 }

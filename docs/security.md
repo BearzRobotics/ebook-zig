@@ -128,8 +128,8 @@ After blocks and styling were added (not part of the review above), 40,000
 inputs from 37 small public books, none of them DAISY, ran without a crash or
 leak.
 
-HUFF/CDIC and KF8 font records are only covered by constructed data: no real
-sample was available.
+KF8 font records are covered only by constructed data. HUFF/CDIC has three real
+books, none of them hostile.
 
 ## Reporting
 

@@ -7,8 +7,8 @@ accepts it. Sizes are rough: S is one sitting, M a few, L a project of its own.
 ## 1. Finish measuring (mostly done)
 
 The public corpus is downloaded and checksummed (`tests/corpus/SHA256SUMS`).
-Left: more HUFF/CDIC books; the decoder is checked on libmobi's sample only, and
-no Gutenberg file surveyed uses it.
+HUFF/CDIC books are rare: libmobi's sample and two openly published
+dictionaries (2026-12-11).
 
 ## 2. Close the small EPUB gaps (done 2026-12-06)
 
@@ -25,14 +25,13 @@ it as they are added.
 DAISY 3, EPUB media overlays, unzipped books and playback synchronization
 (decision 0005). DAISY 4: the DAISY Consortium's pages name DAISY 3 as the
 current version and have no DAISY 4 specification, so it is not a target.
-The DAISY 3 resource file and bookmark files were added 2026-12-07. Left: more
-DAISY 3 samples (we have one).
+The DAISY 3 resource file and bookmark files were added 2026-12-07. DAISY 3 samples
+were added 2026-12-11.
 
 ## 5. MOBI and AZW3 (done 2026-12-07)
 
-INDX tables of contents, KF8 reassembly, styles and fonts. Left: the KF8 half
-of combined MOBI+KF8 files (added later on 2026-12-07), and real samples with
-HUFF/CDIC compression, which is unverified.
+INDX tables of contents, KF8 reassembly, styles and fonts. The KF8 half
+of combined MOBI+KF8 files was added later the same day.
 
 ## 6. Validation and diagnostics (done 2026-12-07, partial coverage)
 
@@ -81,15 +80,13 @@ Proposed order; nothing is scheduled.
    Dictionaries 1.0 §2.5.1.3, Manifest Role §2.2, Previews 1.0 §3.4). Region-Based
    Navigation does not use package collections; its data navigation document and `nav`
    are checked (§2 and §3, `EBZ-VAL` navigation document findings), 2026-12-10.
-7. **Samples.** One HUFF/CDIC book (libmobi's). 12 DAISY 3 text books added
-   2026-12-11: they open with no findings from the reader, and their text matches
-   the DTBook in the three compared.
+7. **Samples.** Done 2026-12-11: three HUFF/CDIC books; 12 text-only and 8
+   audio DAISY 3 books; RAR 5 comics (`tests/fetch-corpus.sh`).
 8. A review of the code by a person, and longer coverage-guided fuzzing.
 
 FictionBook, CBZ and CBR were added 2026-12-08 (SPEC 3.5, 3.6). Left for them: full
 FictionBook books and real comics of all four kinds were downloaded and read
-2026-12-11 (CB7 and CBT were added 2026-12-10, decision 0011). Left: more RAR 5
-comics; keeping the vendored libarchive current.
+2026-12-11 (CB7 and CBT were added 2026-12-10, decision 0011). Left: keeping the vendored libarchive current.
 
 ## Not planned until decided
 

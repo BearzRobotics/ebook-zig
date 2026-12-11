@@ -53,8 +53,9 @@ No format is complete in the sense of SPEC §13.
 
 ## Unverified
 
-Plain-text PalmDOC has only constructed test data; HUFF/CDIC has one real book
-(libmobi's). DAISY 3 with audio has one sample. Only Linux x86-64 has been tried. The security review was done
+Plain-text PalmDOC has only constructed test data; HUFF/CDIC has three real
+books (libmobi's and two dictionaries; the dictionaries were not compared with
+another decoder). DAISY 3 with audio has eight. Only Linux x86-64 has been tried. The security review was done
 by a model, not a person.
 
 ## Elsewhere

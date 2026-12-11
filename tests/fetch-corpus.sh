@@ -125,6 +125,12 @@ comics() {
   ia spot-v-01n-02-1940-10.-country-press-darwination-mc-coy-ia 'Spot v01n02 1940-10.Country Press (Darwination-McCoy-IA).cbr' "$d"
   ia Top-notchMagazineFebruay1st1912 tn1912021.cbz "$d"
   for n in 01 02 03; do ia peppercarrot-en "peppercarrot_episode$n.cbz" "$d"; done
+  # RAR 5.
+  ia 14-poster-pinups '14 Poster_Pinups.cbr' "$d"
+  ia art-deco-technicolor-poster-pinups-all-15-generations-david-mc-bride-web-p 'Art_Deco_Technicolor_Poster_Pinups_All_15_Generations_David_McBride_WebP.cbr' "$d"
+  ia cagdas-sinema-1974 'Cagdas Sinema 1974 01 (Subat-Mart 1974).cbr' "$d"
+  ia jef-morgan-burhan-yayinlari-1962 'Jef Morgan 001 - Burhan Yayinlari (22.10.1962).cbr' "$d"
+  ia cocuk-alemi-resimli-masallar-1958 'Cocuk Alemi Haftalik Mecmua Resimli Masallar Serisi 001 - Aslan Basli Kral (15.02.1958).cbr' "$d"
   # These two keep their files in Git LFS.
   lfs=https://media.githubusercontent.com/media
   for f in bobby_make_believe_sample.cb7 bobby_make_believe_sample_dir.cb7; do

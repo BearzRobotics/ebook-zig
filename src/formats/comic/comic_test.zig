@@ -148,6 +148,68 @@ test "a damaged or truncated CBR gives what it can" {
     try testing.expectError(error.LimitExceeded, small.read(gpa, 0, null));
 }
 
+test "a RAR 5 comic: stored pictures are checked against their CRC-32" {
+    const gpa = testing.allocator;
+    if (!ebook.rar.enabled) return error.SkipZigTest;
+    const file = try ebook.rar.testArchive5(gpa, &.{ .{ "ch/", "" }, .{ "ch/2.jpg", jpeg }, .{ "1.jpg", jpeg }, .{ "ComicInfo.xml", info } });
+    defer gpa.free(file);
+    try testing.expectEqual(.cbr, try ebook.detect.detect(gpa, file, .{}));
+    {
+        var p = try Publication.open(gpa, file, .{}, null);
+        defer p.deinit();
+        try testing.expectEqual(2, p.sections.len);
+        try testing.expectEqualStrings("1.jpg", p.resources[0].path);
+        try testing.expectEqualStrings("ch/2.jpg", p.resources[1].path);
+        for (0..2) |i| {
+            const picture = try p.read(gpa, p.pageImage(@intCast(i)).?, null);
+            defer gpa.free(picture);
+            try testing.expectEqualStrings(jpeg, picture);
+        }
+    }
+    // libarchive hands a stored RAR 5 file over without looking at its CRC.
+    // A changed byte of the first picture fails here; the other one reads.
+    const damaged = try gpa.dupe(u8, file);
+    defer gpa.free(damaged);
+    damaged[mem.indexOf(u8, damaged, "picture").?] = 'P';
+    var p = try Publication.open(gpa, damaged, .{}, null);
+    defer p.deinit();
+    var diag: ebook.Diagnostic = .{};
+    var failed: usize = 0;
+    var kept: usize = 0;
+    for (0..p.sections.len) |i| {
+        const picture = p.read(gpa, p.pageImage(@intCast(i)).?, &diag) catch |err| {
+            try testing.expectEqual(error.CorruptEntry, err);
+            try testing.expectEqual(.rar_invalid, diag.code);
+            failed += 1;
+            continue;
+        };
+        defer gpa.free(picture);
+        try testing.expectEqualStrings(jpeg, picture);
+        kept += 1;
+    }
+    try testing.expectEqual(1, failed);
+    try testing.expectEqual(1, kept);
+}
+
+test "a RAR 4 comic with names beyond ASCII, whatever the locale" {
+    const gpa = testing.allocator;
+    if (!ebook.rar.enabled) return error.SkipZigTest;
+    // The name in WinRAR's Unicode form; libarchive needs a locale with these
+    // letters to give it, and the process here has the "C" locale.
+    const file = try ebook.rar.testArchiveUnicode(gpa, &.{ .{ "página2.jpg", "two" }, .{ "p\u{e1}gina1.jpg", "one" }, .{ "日本/3.jpg", "three" }, .{ "plain.txt", "x" } });
+    defer gpa.free(file);
+    var p = try Publication.open(gpa, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(3, p.sections.len);
+    try testing.expect(p.problem == null);
+    for ([_][]const u8{ "página1.jpg", "página2.jpg", "日本/3.jpg" }, [_][]const u8{ "one", "two", "three" }, 0..) |path, data, i| {
+        try testing.expectEqualStrings(path, p.resources[i].path);
+        const picture = try p.read(gpa, @intCast(i), null);
+        defer gpa.free(picture);
+        try testing.expectEqualStrings(data, picture);
+    }
+}
+
 test "a CBR under allocation failure" {
     if (!ebook.rar.enabled) return error.SkipZigTest;
     const file = try ebook.rar.testArchive(testing.allocator, &.{ .{ "1.jpg", jpeg }, .{ "ComicInfo.xml", info } });

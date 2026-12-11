@@ -62,12 +62,16 @@ fn field(bytes: []const u8) []const u8 {
     return bytes[0 .. mem.indexOfScalar(u8, bytes, 0) orelse bytes.len];
 }
 
-/// Whether `bytes` are a compressed file that begins like a tar archive.
-pub fn isCompressedTar(gpa: mem.Allocator, bytes: []const u8) error{OutOfMemory}!bool {
+/// Whether `bytes` are a compressed file that begins like a tar archive. A
+/// file that claims more than `Limits.max_unpacked_tar` bytes (an XZ stream,
+/// which says so up front) is not looked into: it counts as one, and `open`
+/// refuses it with the limit, as it does for the other compressions.
+pub fn isCompressedTar(gpa: mem.Allocator, bytes: []const u8, limits: Limits) error{OutOfMemory}!bool {
     const how = compressed.kind(bytes) orelse return false;
     var first: [block]u8 = undefined;
-    compressed.head(gpa, how, bytes, &first) catch |err| switch (err) {
+    compressed.head(gpa, how, bytes, &first, limits.max_unpacked_tar) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.TooLarge => return true,
         else => return false,
     };
     return isTar(&first);

@@ -26,11 +26,26 @@ pub fn kind(bytes: []const u8) ?Kind {
     if (bytes.len > 3 and mem.startsWith(u8, bytes, "BZh") and bytes[3] >= '1' and bytes[3] <= '9') return .bzip2;
     if (mem.startsWith(u8, bytes, "\xfd7zXZ\x00")) return .xz;
     if (mem.startsWith(u8, bytes, "\x28\xb5\x2f\xfd")) return .zstd;
+    // A skippable frame (RFC 8878 section 3.1.2) may come first, as `pzstd`
+    // writes it; the decoder skips it.
+    if (bytes.len >= 4 and mem.readInt(u32, bytes[0..4], .little) & 0xffff_fff0 == 0x184d_2a50) return .zstd;
     return null;
 }
 
-/// The first `out.len` bytes of the content; fails if there are fewer.
-pub fn head(gpa: mem.Allocator, how: Kind, bytes: []const u8, out: []u8) Error!void {
+/// What a stopped Zstandard frame means: a frame that wants more than the
+/// window given, or a dictionary, is valid but beyond what is read here.
+fn zstdError(frame: *const std.compress.zstd.Decompress) Error {
+    const err = frame.err orelse return error.Corrupt;
+    return switch (err) {
+        error.WindowOversize, error.DictionaryIdFlagUnsupported => error.Unsupported,
+        else => error.Corrupt,
+    };
+}
+
+/// The first `out.len` bytes of the content; fails if there are fewer. An XZ
+/// stream that claims more than `max` bytes of content fails with `TooLarge`,
+/// so that nothing in the file, which may lie, sets the memory it asks for.
+pub fn head(gpa: mem.Allocator, how: Kind, bytes: []const u8, out: []u8, max: u64) Error!void {
     switch (how) {
         .gzip => {
             const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
@@ -44,7 +59,7 @@ pub fn head(gpa: mem.Allocator, how: Kind, bytes: []const u8, out: []u8) Error!v
             defer gpa.free(window);
             var input: std.Io.Reader = .fixed(bytes);
             var frame: std.compress.zstd.Decompress = .init(&input, window, .{ .window_len = zstd_window });
-            frame.reader.readSliceAll(out) catch return error.Corrupt;
+            frame.reader.readSliceAll(out) catch return zstdError(&frame);
         },
         .bzip2 => {
             const First = struct {
@@ -62,7 +77,7 @@ pub fn head(gpa: mem.Allocator, how: Kind, bytes: []const u8, out: []u8) Error!v
         },
         .xz => {
             var sink: lzma.Sink = .{ .out = out, .skip = 0 };
-            try xz(gpa, bytes, std.math.maxInt(u64), &sink, null);
+            try xz(gpa, bytes, max, &sink, null);
             if (!sink.full()) return error.Corrupt;
         },
     }
@@ -76,17 +91,27 @@ pub fn all(gpa: mem.Allocator, how: Kind, bytes: []const u8, max: u64) Error![]u
             const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
             defer gpa.free(window);
             var input: std.Io.Reader = .fixed(bytes);
-            var inflate: std.compress.flate.Decompress = .init(&input, .gzip, window);
-            const out = inflate.reader.allocRemaining(gpa, limit) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.StreamTooLong => return error.TooLarge,
-                error.ReadFailed => return error.Corrupt,
-            };
-            errdefer gpa.free(out);
-            // The library keeps the trailer and leaves checking it to us.
-            const trailer = inflate.container_metadata.gzip;
-            if (std.hash.Crc32.hash(out) != trailer.crc or @as(u32, @truncate(out.len)) != trailer.count) return error.Corrupt;
-            return out;
+            var list: std.ArrayList(u8) = .empty;
+            errdefer list.deinit(gpa);
+            // `gzip` writes a file of several members as one; so does `cat`.
+            while (true) {
+                var inflate: std.compress.flate.Decompress = .init(&input, .gzip, window);
+                const rest = limit.subtract(list.items.len) orelse return error.TooLarge;
+                const part = inflate.reader.allocRemaining(gpa, rest) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.StreamTooLong => return error.TooLarge,
+                    error.ReadFailed => return error.Corrupt,
+                };
+                defer gpa.free(part);
+                // The library keeps the trailer and leaves checking it to us.
+                const trailer = inflate.container_metadata.gzip;
+                if (std.hash.Crc32.hash(part) != trailer.crc or @as(u32, @truncate(part.len)) != trailer.count) return error.Corrupt;
+                try list.appendSlice(gpa, part);
+                // Another member follows, or the end; bytes that are not a
+                // member (tape padding, say) are left, as `gzip` leaves them.
+                if (!mem.startsWith(u8, bytes[input.seek..], "\x1f\x8b\x08")) break;
+            }
+            return list.toOwnedSlice(gpa);
         },
         .zstd => {
             const window = try gpa.alloc(u8, zstd_window + std.compress.zstd.block_size_max);
@@ -96,7 +121,7 @@ pub fn all(gpa: mem.Allocator, how: Kind, bytes: []const u8, max: u64) Error![]u
             return frame.reader.allocRemaining(gpa, limit) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.StreamTooLong => return error.TooLarge,
-                error.ReadFailed => return error.Corrupt,
+                error.ReadFailed => return zstdError(&frame),
             };
         },
         .bzip2 => {
@@ -207,7 +232,9 @@ fn xz(gpa: mem.Allocator, bytes: []const u8, max: u64, sink: *lzma.Sink, total_o
         // `sink` counts on from block to block.
         var part: lzma.Sink = .{ .out = sink.out[@intCast(@min(before, sink.out.len))..], .skip = 0 };
         part.out = part.out[0..@intCast(@min(size, part.out.len))];
-        try lzma.decompress2(gpa, fields[f..][0..1], data, size, size, &part);
+        // The window is at most `size`, which is at most `max`; the limit is given
+        // here too, so that it does not depend on that arithmetic.
+        try lzma.decompress2(gpa, fields[f..][0..1], data, size, max, &part);
         sink.pos = before + size;
         // A check can be made only of a block that was kept whole.
         if (part.out.len == size) {
@@ -254,7 +281,7 @@ test "each compression, whole and in part" {
         defer gpa.free(out);
         try testing.expectEqualStrings(&expected, out);
         var first: [512]u8 = undefined;
-        try head(gpa, how, file, &first);
+        try head(gpa, how, file, &first, 1 << 20);
         try testing.expectEqualStrings(expected[0..512], &first);
         try testing.expectError(error.TooLarge, all(gpa, how, file, 2999));
     }
@@ -280,4 +307,180 @@ test "compressed data, damaged and cut" {
 
 test "decompression under allocation failure" {
     for (samples) |file| try testing.checkAllAllocationFailures(testing.allocator, unpackAll, .{file});
+}
+
+/// A damaged file with a check either fails or gives the right bytes, never
+/// other bytes.
+fn expectRightOrError(gpa: mem.Allocator, file: []const u8, expected: []const u8) !void {
+    const out = all(gpa, kind(file) orelse return, file, 1 << 20) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
+    defer gpa.free(out);
+    try testing.expectEqualSlices(u8, expected, out);
+}
+
+test "damage never gives wrong bytes where the format has a check" {
+    const gpa = testing.allocator;
+    var expected: [3000]u8 = undefined;
+    for (&expected, 0..) |*b, i| b.* = "the quick brown fox "[(i * 7) % 20];
+    // gzip, bzip2 and XZ; Zstandard's checksum is not checked here.
+    for (samples[0..3]) |file| {
+        var copy: [200]u8 = undefined;
+        for (0..file.len) |at| for ([_]u8{ 0x01, 0x80, 0xff }) |flip| {
+            @memcpy(copy[0..file.len], file);
+            copy[at] ^= flip;
+            try expectRightOrError(gpa, copy[0..file.len], &expected);
+        };
+    }
+}
+
+test "gzip: the trailer is checked, and every member is read" {
+    const gpa = testing.allocator;
+    const file = samples[0];
+    var copy: [200]u8 = undefined;
+    // The last eight bytes are the CRC-32 and the length.
+    for (file.len - 8..file.len) |at| {
+        @memcpy(copy[0..file.len], file);
+        copy[at] ^= 1;
+        try testing.expectError(error.Corrupt, all(gpa, .gzip, copy[0..file.len], 1 << 20));
+    }
+    var expected: [3000]u8 = undefined;
+    for (&expected, 0..) |*b, i| b.* = "the quick brown fox "[(i * 7) % 20];
+    // `cat a.gz b.gz` is a gzip file of both.
+    const two = try std.mem.concat(gpa, u8, &.{ file, file });
+    defer gpa.free(two);
+    const out = try all(gpa, .gzip, two, 6000);
+    defer gpa.free(out);
+    try testing.expectEqual(6000, out.len);
+    try testing.expectEqualSlices(u8, &expected, out[3000..]);
+    try testing.expectError(error.TooLarge, all(gpa, .gzip, two, 5999));
+    // Padding that is no member is left, as `gzip` leaves it.
+    const padded = try std.mem.concat(gpa, u8, &.{ file, "\x00\x00\x00\x00" });
+    defer gpa.free(padded);
+    const one = try all(gpa, .gzip, padded, 3000);
+    gpa.free(one);
+    // A second member that is damaged is not dropped silently.
+    const bad = try std.mem.concat(gpa, u8, &.{ file, file[0 .. file.len - 1] });
+    defer gpa.free(bad);
+    try testing.expectError(error.Corrupt, all(gpa, .gzip, bad, 6000));
+}
+
+test "XZ: the block check of each kind is verified" {
+    const gpa = testing.allocator;
+    // 64 bytes that do not compress, so that the block is a stored LZMA2
+    // chunk and changing a byte of it leaves the LZMA2 stream valid. Made
+    // with `xz -C crc32` and `xz -C sha256`; the words sample has CRC-64.
+    const files = [_][]const u8{ @embedFile("testdata/crc32.xz"), @embedFile("testdata/sha256.xz") };
+    for (files) |file| {
+        const chunk = mem.indexOf(u8, file, "\x01\x00\x3f").?;
+        const copy = try gpa.dupe(u8, file);
+        defer gpa.free(copy);
+        const clean = try all(gpa, .xz, copy, 1 << 20);
+        defer gpa.free(clean);
+        try testing.expectEqual(64, clean.len);
+        copy[chunk + 3 + 10] ^= 0x10;
+        try testing.expectError(error.Corrupt, all(gpa, .xz, copy, 1 << 20));
+        var first: [64]u8 = undefined;
+        try testing.expectError(error.Corrupt, head(gpa, .xz, copy, &first, 1 << 20));
+    }
+    // CRC-64: the stored check itself, the last bytes before the index.
+    const file = samples[2];
+    const copy = try gpa.dupe(u8, file);
+    defer gpa.free(copy);
+    const index_size = (@as(usize, mem.readInt(u32, file[file.len - 8 ..][0..4], .little)) + 1) * 4;
+    const check = file.len - 12 - index_size - 8;
+    copy[check] ^= 1;
+    try testing.expectError(error.Corrupt, all(gpa, .xz, copy, 1 << 20));
+}
+
+/// An XZ stream (CRC-32 check) of one block that holds `content` (at most 64
+/// KiB) as a stored LZMA2 chunk. `dictionary` is the LZMA2 dictionary byte and
+/// `claimed` the uncompressed size that the index states, which may lie.
+pub fn testXz(gpa: mem.Allocator, content: []const u8, dictionary: u8, claimed: u64) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const flags = "\x00\x01";
+    try out.appendSlice(gpa, "\xfd7zXZ\x00");
+    try out.appendSlice(gpa, flags);
+    try xzInt(gpa, &out, std.hash.Crc32.hash(flags));
+    // The block header: size, flags, LZMA2 with one property byte, padding.
+    const header = [_]u8{ 2, 0, 0x21, 1, dictionary, 0, 0, 0 };
+    try out.appendSlice(gpa, &header);
+    try xzInt(gpa, &out, std.hash.Crc32.hash(&header));
+    const body = out.items.len;
+    try out.append(gpa, 1);
+    try out.appendSlice(gpa, &.{ @intCast((content.len - 1) >> 8), @intCast((content.len - 1) & 0xff) });
+    try out.appendSlice(gpa, content);
+    try out.append(gpa, 0);
+    const unpadded = out.items.len - body + 12 + 4;
+    while ((out.items.len - body) % 4 != 0) try out.append(gpa, 0);
+    try xzInt(gpa, &out, std.hash.Crc32.hash(content));
+    // The index.
+    const index = out.items.len;
+    try out.appendSlice(gpa, &.{ 0, 1 });
+    try xzNumber(gpa, &out, unpadded);
+    try xzNumber(gpa, &out, claimed);
+    while ((out.items.len - index) % 4 != 0) try out.append(gpa, 0);
+    try xzInt(gpa, &out, std.hash.Crc32.hash(out.items[index..]));
+    var footer: [6]u8 = undefined;
+    mem.writeInt(u32, footer[0..4], @intCast((out.items.len - index) / 4 - 1), .little);
+    footer[4..6].* = flags.*;
+    try xzInt(gpa, &out, std.hash.Crc32.hash(&footer));
+    try out.appendSlice(gpa, &footer);
+    try out.appendSlice(gpa, "YZ");
+    return out.toOwnedSlice(gpa);
+}
+
+fn xzInt(gpa: mem.Allocator, out: *std.ArrayList(u8), value: u32) !void {
+    var bytes: [4]u8 = undefined;
+    mem.writeInt(u32, &bytes, value, .little);
+    try out.appendSlice(gpa, &bytes);
+}
+
+fn xzNumber(gpa: mem.Allocator, out: *std.ArrayList(u8), value: u64) !void {
+    var rest = value;
+    while (rest >= 0x80) : (rest >>= 7) try out.append(gpa, @as(u8, @intCast(rest & 0x7f)) | 0x80);
+    try out.append(gpa, @intCast(rest));
+}
+
+test "XZ: what the file claims does not set the memory used" {
+    const gpa = testing.allocator;
+    const content: []const u8 = &@as([600]u8, @splat('x'));
+    // An honest stream with the largest dictionary reads: its window is as
+    // long as its content.
+    const honest = try testXz(gpa, content, 40, content.len);
+    defer gpa.free(honest);
+    var first: [512]u8 = undefined;
+    try head(gpa, .xz, honest, &first, 1 << 20);
+    try testing.expectEqualStrings(content[0..512], &first);
+    const out = try all(gpa, .xz, honest, 1 << 20);
+    defer gpa.free(out);
+    try testing.expectEqualStrings(content, out);
+
+    // One that says 2^40 bytes, with a 4 GiB dictionary, is refused before
+    // anything is allocated.
+    const lying = try testXz(gpa, content, 40, 1 << 40);
+    defer gpa.free(lying);
+    try testing.expectError(error.TooLarge, head(gpa, .xz, lying, &first, 1 << 20));
+    try testing.expectError(error.TooLarge, all(gpa, .xz, lying, 1 << 20));
+    // Within the limit it is the content that the limit bounds.
+    try testing.expectError(error.TooLarge, head(gpa, .xz, honest, &first, 500));
+}
+
+test "Zstandard: skippable frames, and windows beyond what is read" {
+    const gpa = testing.allocator;
+    const words = samples[3];
+    // A skippable frame of 3 bytes before the real one.
+    const skipped = try std.mem.concat(gpa, u8, &.{ "\x50\x2a\x4d\x18\x03\x00\x00\x00abc", words });
+    defer gpa.free(skipped);
+    try testing.expectEqual(Kind.zstd, kind(skipped).?);
+    const out = try all(gpa, .zstd, skipped, 3000);
+    defer gpa.free(out);
+    try testing.expectEqual(3000, out.len);
+    // A frame with a 128 MiB window (descriptor 0x88) and one raw block.
+    const wide = "\x28\xb5\x2f\xfd\x00\x88\x29\x00\x00hello";
+    try testing.expectError(error.Unsupported, all(gpa, .zstd, wide, 100));
+    var first: [5]u8 = undefined;
+    try testing.expectError(error.Unsupported, head(gpa, .zstd, wide, &first, 100));
 }

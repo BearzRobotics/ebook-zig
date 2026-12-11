@@ -87,7 +87,9 @@ for (book.sections) |section| {
   const place = try ebook.position.resolve(gpa, &book, saved); // resource, offset, quality
   ```
 
-  A highlight is two points, its end captured with `.backward`.
+  A highlight is two points, its end captured with `.backward`. To exchange
+  passages with other readers, `position.quote` and `position.fromQuote` give and
+  take the Web Annotation text quote (prefix, exact, suffix).
 - After `open`, `read`, `blocks` and `resolve` may be called from several
   threads at once.
 - On failure the error says what kind it is. `diag.code` is **optional**: it is

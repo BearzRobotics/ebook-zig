@@ -40,6 +40,13 @@ Consumers with exhaustive switches must handle `Format.cb7` and `.cbt`;
 real CBZ files have) were listed but unreadable before this; rc.8 and earlier
 have that fault.
 
+Also unreleased: positions in the C interface and `position.quote`/`fromQuote`;
+CB7 methods BZip2, PPMd, BCJ and BCJ2, and compressed CBT
+(`Limits.max_unpacked_tar`); EPUB extension-specification rules, so
+`validate.Rule` has new cases (`EBZ-VAL-036` to `038`). rc.7 and rc.8 report
+valid `dictionary` and `preview` collections as broken when the package is in a
+folder (links were resolved against the text direction); fixed.
+
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.
 

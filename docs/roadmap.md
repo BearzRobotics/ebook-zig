@@ -59,7 +59,7 @@ Proposed order; nothing is scheduled.
 
 1. Combined MOBI+KF8 files: done 2026-12-07.
 2. Durable reading positions: done 2026-12-08 (`ebook.position`, decision
-   0010). Left: the C interface, and exchange with other readers.
+   0010). C interface and Web Annotation quotes added 2026-12-11.
 3. **CSS (S left).** Done 2026-12-09, from the specifications rather than from
    what any one collection uses: `@font-face`, media queries, selectors
    (`:has()`, states), values (`calc()`, `var()`, every colour function),

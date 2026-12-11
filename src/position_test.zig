@@ -188,3 +188,44 @@ test "positions under allocation failure" {
         }
     }.run, .{&o.p});
 }
+
+test "a quote goes to another copy and comes back to the same words" {
+    const gpa = testing.allocator;
+    var a: Opened = try .init(&.{ "<p>Nothing here.</p>", "<p>It was the best of times, it was the worst of times, it was the age of wisdom.</p>" });
+    defer a.deinit();
+    const resource = a.p.sections[1].document.?;
+    var doc = try a.p.blocks(gpa, resource, null);
+    defer doc.deinit();
+    const start: u32 = @intCast(mem.indexOf(u8, doc.text, "the worst").?);
+    const length: u32 = "the worst of times".len;
+    var q = try position.quote(gpa, &doc, start, start + length);
+    defer q.deinit(gpa);
+    try testing.expectEqualStrings("the worst of times", q.exact);
+    try testing.expect(mem.endsWith(u8, q.prefix, "it was "));
+
+    const found = (try position.fromQuote(gpa, &a.p, "", q)).?;
+    try testing.expectEqual(resource, found.start.resource);
+    try testing.expectEqualStrings("the worst of times", doc.text[found.start.offset..found.end.offset]);
+
+    // Another reader's spacing, and no context at all.
+    const loose = (try position.fromQuote(gpa, &a.p, "no such path", .{ .prefix = "", .exact = "age  of\nwisdom", .suffix = "" })).?;
+    try testing.expectEqualStrings("age of wisdom", doc.text[loose.start.offset..loose.end.offset]);
+
+    try testing.expect(try position.fromQuote(gpa, &a.p, "", .{ .prefix = "", .exact = "the age of reason", .suffix = "" }) == null);
+    try testing.expect(try position.fromQuote(gpa, &a.p, "", .{ .prefix = "", .exact = " ", .suffix = "" }) == null);
+    try testing.expectError(error.InvalidPosition, position.fromQuote(gpa, &a.p, "", .{ .prefix = "", .exact = "\xff", .suffix = "" }));
+}
+
+fn quoted(gpa: mem.Allocator, p: *Publication) !void {
+    var doc = try p.blocks(gpa, p.sections[0].document.?, null);
+    defer doc.deinit();
+    var q = try position.quote(gpa, &doc, 2, 9);
+    defer q.deinit(gpa);
+    _ = try position.fromQuote(gpa, p, "", q) orelse return error.TestExpectedResult;
+}
+
+test "quotes survive allocation failure" {
+    var a: Opened = try .init(&.{"<p>Some words to quote from, and some more after them.</p>"});
+    defer a.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, quoted, .{&a.p});
+}

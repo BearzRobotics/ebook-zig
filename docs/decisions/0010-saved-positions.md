@@ -35,7 +35,13 @@ Annotation Data Model; the saved form is not that model.
 - Finding a point that has gone parses every document: on 268 real books a
   median of 64 ms and at most 1.3 s. Do it away from the user interface.
 - A passage repeated word for word is told apart only by its place.
-- Not in the C interface yet.
+- In the C interface since 2026-12-11 (`ebz_text`, `ebz_position_save`,
+  `ebz_position_resolve`).
+- Exchange with other readers (2026-12-11): `quote` and `fromQuote` give and
+  take the `TextQuoteSelector` of the Web Annotation Data Model (§4.2.4) as
+  three strings; the library does not read or write the JSON. A quote has no
+  offset, so nothing approximate is returned and of two identical passages the
+  first is taken.
 
 ## Checked
 Points made from the text rc.5 gives, resolved with the code of this

@@ -45,6 +45,18 @@ int main(void)
         ebz_toc_entry e;
         CHECK(ebz_toc_get(p, i, &e) == EBZ_OK && e.label != NULL);
     }
+    CHECK(ebz_text(p, (size_t)first, &data, &length) == EBZ_OK && length > 0);
+    ebz_free(data, length);
+    char saved[1024];
+    size_t needed = 0;
+    CHECK(ebz_position_save(p, (size_t)first, 1, 0, NULL, 0, &needed) == EBZ_LIMIT);
+    CHECK(needed > 1 && needed <= sizeof saved);
+    CHECK(ebz_position_save(p, (size_t)first, 1, 0, saved, needed - 1, NULL) == EBZ_LIMIT);
+    CHECK(ebz_position_save(p, (size_t)first, 1, 0, saved, needed, NULL) == EBZ_OK);
+    ebz_place place;
+    CHECK(ebz_position_resolve(p, saved, &place) == EBZ_OK);
+    CHECK(place.resource == (uint32_t)first && place.offset == 1 && place.quality == EBZ_EXACT);
+    CHECK(ebz_position_resolve(p, "nonsense", &place) == EBZ_INVALID);
     ebz_close(p);
     return 0;
 }

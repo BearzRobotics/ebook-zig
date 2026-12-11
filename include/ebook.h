@@ -44,7 +44,8 @@ ebz_status ebz_open(const uint8_t *data, size_t size, ebz_publication **out,
                     char *message, size_t message_size);
 void ebz_close(ebz_publication *publication);
 
-/* "epub", "daisy_2_02", "daisy_3", "mobi" or "azw3". */
+/* "epub", "daisy_2_02", "daisy_3", "mobi", "azw3", "fb2", "cbz", "cbr",
+ * "cb7" or "cbt". */
 const char *ebz_format(const ebz_publication *publication);
 
 /* "" when the book does not say. */
@@ -78,6 +79,41 @@ typedef struct {
 size_t ebz_toc_count(const ebz_publication *publication);
 ebz_status ebz_toc_get(const ebz_publication *publication, size_t index,
                        ebz_toc_entry *out);
+
+/*
+ * The text of a document resource as the library lays it out in blocks (UTF-8,
+ * not NUL terminated). Positions are byte offsets into it. Release it with
+ * ebz_free().
+ */
+ebz_status ebz_text(ebz_publication *publication, size_t index,
+                    uint8_t **data, size_t *size);
+
+/*
+ * A place that can be saved and found again, also after the library changes how
+ * it makes text. Writes one NUL terminated line to saved. backward is 0 for a
+ * reading position or the start of a highlight, 1 for the end of a highlight.
+ * *needed (may be NULL) gets the bytes required, NUL included; if saved is too
+ * small or NULL the result is EBZ_LIMIT.
+ */
+ebz_status ebz_position_save(ebz_publication *publication, size_t index,
+                             uint32_t offset, int backward, char *saved,
+                             size_t saved_size, size_t *needed);
+
+typedef enum {
+    EBZ_EXACT = 0,        /* the words on both sides were found */
+    EBZ_PARTIAL = 1,      /* the words on one side were found */
+    EBZ_APPROXIMATE = 2   /* the same fraction of the way through */
+} ebz_quality;
+
+typedef struct {
+    uint32_t resource;
+    int64_t section;      /* -1 if not in the reading order */
+    uint32_t offset;      /* into ebz_text of resource */
+    int quality;          /* an ebz_quality */
+} ebz_place;
+
+ebz_status ebz_position_resolve(ebz_publication *publication, const char *saved,
+                                ebz_place *out);
 
 /*
  * Calls report once for each finding; the strings last only for that call.

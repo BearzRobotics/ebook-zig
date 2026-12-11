@@ -349,6 +349,135 @@ fn find(gpa: mem.Allocator, doc: *const block_list.Blocks, point: Point) OOM!?Fo
     return null;
 }
 
+/// A passage as other readers save one: the `TextQuoteSelector` of the W3C Web
+/// Annotation Data Model (§4.2.4). The strings are the book's text, without
+/// what style sheets add; writing them as JSON is the caller's.
+pub const Quote = struct {
+    prefix: []const u8,
+    exact: []const u8,
+    suffix: []const u8,
+
+    pub fn deinit(q: *Quote, gpa: mem.Allocator) void {
+        gpa.free(q.prefix);
+        gpa.free(q.exact);
+        gpa.free(q.suffix);
+        q.* = undefined;
+    }
+};
+
+/// Longest `prefix`, `exact` and `suffix` together that `fromQuote` takes.
+pub const max_quote = 64 * 1024;
+
+/// The bytes of `doc.text` from `start` to `end` without generated runs.
+fn own(gpa: mem.Allocator, doc: *const block_list.Blocks, start: usize, end: usize) OOM![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var done = start;
+    for (doc.blocks) |block| for (block.runs) |run| {
+        if (!run.generated or run.end <= done or run.start >= end) continue;
+        try out.appendSlice(gpa, doc.text[done..@max(done, run.start)]);
+        done = @min(run.end, end);
+    };
+    try out.appendSlice(gpa, doc.text[done..end]);
+    return out.toOwnedSlice(gpa);
+}
+
+/// The quote of `doc.text[start..end]` with up to 32 characters on each side.
+/// Offsets inside a character move back to its first byte. The caller frees it
+/// with `Quote.deinit`.
+pub fn quote(gpa: mem.Allocator, doc: *const block_list.Blocks, start: u32, end: u32) OOM!Quote {
+    const text = doc.text;
+    var from: usize = @min(start, text.len);
+    var to: usize = @min(@max(end, start), text.len);
+    while (from > 0 and from < text.len and text[from] & 0xc0 == 0x80) from -= 1;
+    while (to > from and to < text.len and text[to] & 0xc0 == 0x80) to -= 1;
+
+    var first = from;
+    var characters: usize = 0;
+    while (first > 0 and characters < context_characters) {
+        first -= 1;
+        if (text[first] & 0xc0 != 0x80) characters += 1;
+    }
+    var last = to;
+    characters = 0;
+    while (last < text.len) : (last += 1) {
+        if (text[last] & 0xc0 != 0x80) {
+            if (characters == context_characters) break;
+            characters += 1;
+        }
+    }
+
+    const prefix = try own(gpa, doc, first, from);
+    errdefer gpa.free(prefix);
+    const exact = try own(gpa, doc, from, to);
+    errdefer gpa.free(exact);
+    const suffix = try own(gpa, doc, to, last);
+    return .{ .prefix = prefix, .exact = exact, .suffix = suffix };
+}
+
+pub const Passage = struct { start: Resolved, end: Resolved };
+
+/// Where another reader's quote is in `p`. `path` is the document it was in,
+/// as `Publication.resources` names it, or "" if unknown. The comparison is
+/// that of `resolve`: white space and soft hyphens do not count. Null if the
+/// words are not found; nothing approximate is given, since a quote holds no
+/// offset. Where the words occur twice, the first is taken. Comics have none.
+pub fn fromQuote(gpa: mem.Allocator, p: *Publication, path: []const u8, q: Quote) (Error || error{InvalidPosition})!?Passage {
+    if (q.prefix.len > max_quote or q.exact.len > max_quote or q.suffix.len > max_quote or
+        q.prefix.len + q.exact.len + q.suffix.len > max_quote) return error.InvalidPosition;
+    if (isComic(p.format)) return null;
+    const all = try mem.concat(gpa, u8, &.{ q.prefix, q.exact, q.suffix });
+    defer gpa.free(all);
+    if (!std.unicode.utf8ValidateSlice(all)) return error.InvalidPosition;
+    const before = try squeeze(gpa, q.prefix);
+    defer gpa.free(before);
+    const exact = try squeeze(gpa, q.exact);
+    defer gpa.free(exact);
+    const after = try squeeze(gpa, q.suffix);
+    defer gpa.free(after);
+    if (exact.len == 0) return null;
+    const rest = try mem.concat(gpa, u8, &.{ exact, after });
+    defer gpa.free(rest);
+
+    const resource: u32 = for (p.resources, 0..) |_, i| {
+        if (mem.eql(u8, savedPath(p, @intCast(i)), path)) break @intCast(i);
+    } else 0;
+    const at: Point = .{ .path = path, .resource = resource, .offset = 0, .length = 0, .lean = .forward, .before = before, .after = rest };
+    const start = try resolve(gpa, p, at) orelse return null;
+    if (start.quality == .approximate) return null;
+
+    // The end is looked for in the document that has the start.
+    var doc = p.blocks(gpa, start.resource, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return err,
+    };
+    defer doc.deinit();
+    const left = try mem.concat(gpa, u8, &.{ before, exact });
+    defer gpa.free(left);
+    const found = try find(gpa, &doc, .{ .path = path, .resource = resource, .offset = start.offset, .length = @intCast(doc.text.len), .lean = .backward, .before = left, .after = after }) orelse return null;
+    if (found.offset <= start.offset) return null;
+    var end = start;
+    end.offset = found.offset;
+    end.quality = found.quality;
+    return .{ .start = start, .end = end };
+}
+
+/// `bytes` without white space and soft hyphens.
+fn squeeze(gpa: mem.Allocator, bytes: []const u8) OOM![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 1) {
+        if (std.ascii.isWhitespace(bytes[i])) continue;
+        if (bytes[i] == 0xc2 and i + 1 < bytes.len and bytes[i + 1] == 0xad) {
+            i += 1;
+            continue;
+        }
+        try out.append(gpa, bytes[i]);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
 /// The page with the same picture, else the one at the same place.
 fn comicPage(p: *const Publication, point: Point) ?Resolved {
     if (p.sections.len == 0) return null;

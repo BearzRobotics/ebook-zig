@@ -189,6 +189,57 @@ export fn ebz_toc_get(h: *const Handle, index: usize, out: ?*Entry) Status {
     return .ok;
 }
 
+const Place = extern struct { resource: u32, section: i64, offset: u32, quality: c_int };
+
+export fn ebz_text(h: *Handle, index: usize, data: ?*?[*]u8, size: ?*usize) Status {
+    const out = data orelse return .bad_argument;
+    const length = size orelse return .bad_argument;
+    out.* = null;
+    length.* = 0;
+    if (index >= h.paths.len) return .not_found;
+    var doc = h.publication.blocks(gpa, @intCast(index), null) catch |err| return statusOf(err);
+    defer doc.deinit();
+    const bytes = gpa.dupe(u8, doc.text) catch return .out_of_memory;
+    out.* = bytes.ptr;
+    length.* = bytes.len;
+    return .ok;
+}
+
+export fn ebz_position_save(h: *Handle, index: usize, offset: u32, backward: c_int, saved: ?[*]u8, saved_size: usize, needed: ?*usize) Status {
+    if (needed) |n| n.* = 0;
+    if (index >= h.paths.len) return .not_found;
+    var doc = h.publication.blocks(gpa, @intCast(index), null) catch |err| return statusOf(err);
+    defer doc.deinit();
+    var point = ebook.position.capture(gpa, &h.publication, @intCast(index), &doc, offset, if (backward != 0) .backward else .forward) catch return .out_of_memory;
+    defer point.deinit(gpa);
+    const line = point.encode(gpa) catch return .out_of_memory;
+    defer gpa.free(line);
+    if (needed) |n| n.* = line.len + 1;
+    const buffer = saved orelse return .limit;
+    if (saved_size <= line.len) return .limit;
+    @memcpy(buffer[0..line.len], line);
+    buffer[line.len] = 0;
+    return .ok;
+}
+
+export fn ebz_position_resolve(h: *Handle, saved: ?[*:0]const u8, place: ?*Place) Status {
+    const out = place orelse return .bad_argument;
+    const line = saved orelse return .bad_argument;
+    var point = ebook.position.Point.parse(gpa, mem.span(line)) catch |err| return switch (err) {
+        error.OutOfMemory => .out_of_memory,
+        error.InvalidPosition => .invalid,
+    };
+    defer point.deinit(gpa);
+    const found = (ebook.position.resolve(gpa, &h.publication, point) catch |err| return statusOf(err)) orelse return .not_found;
+    out.* = .{
+        .resource = found.resource,
+        .section = if (found.section) |s| s else -1,
+        .offset = found.offset,
+        .quality = @intFromEnum(found.quality),
+    };
+    return .ok;
+}
+
 const FindingFn = *const fn (?*anyopaque, [*:0]const u8, c_int, [*:0]const u8) callconv(.c) void;
 
 export fn ebz_validate(data: ?[*]const u8, size: usize, report: ?FindingFn, context: ?*anyopaque, errors: ?*usize, warnings: ?*usize) Status {

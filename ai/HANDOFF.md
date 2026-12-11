@@ -1,4 +1,4 @@
-# ebook-zig handoff (2026-12-10)
+# ebook-zig handoff (2026-12-11)
 
 Read `ai/AGENT.md`, `ai/AGENTS.md`, `ai/SPEC.md`, then this file.
 `docs/standards.md` is the coverage matrix; `docs/architecture.md` the module
@@ -6,7 +6,7 @@ map; `docs/roadmap.md` what is next.
 
 ## State
 
-0.1.0-rc.8 is a GitHub pre-release on `main`, made for dkde's PDF reader and
+0.1.0-rc.9 is a GitHub pre-release on `main`, made for dkde's PDF reader and
 util-terminal's document viewer. rc.2 added `Publication.cover`, `resolve` and
 `blocks` with basic styling (decision 0007); rc.3 added notes, table cells,
 direction and language; rc.4 the fixes from a second security review (its
@@ -34,18 +34,25 @@ Chrome 158. The most important: `white-space: pre-wrap` followed by
 Consumers must note: default margins are logical, and `style.Box` has `mask_*`
 fields.
 
-On `main`, after rc.8 (unreleased): CB7 and CBT comics (decision 0011).
-Consumers with exhaustive switches must handle `Format.cb7` and `.cbt`;
-`Limits.max_solid_cache` is new. Comic pages with unsafe names (`/001.jpg`, as
-real CBZ files have) were listed but unreadable before this; rc.8 and earlier
-have that fault.
+rc.9 adds CB7 and CBT comics (decision 0011; `Format.cb7`, `.cbt`, `Limits.max_solid_cache`,
+`Limits.max_unpacked_tar`, `Limits.max_timeline_segments`), positions in the C interface and
+`position.quote`/`fromQuote`, CB7 methods BZip2, PPMd, BCJ and BCJ2, compressed CBT, HUFF/CDIC
+tests on real books, EPUB extension-specification rules (`validate.Rule` has new cases), and
+the fixes of a model-made bug audit of the whole library (about 120 findings; the reports are
+not in the repository). rc.8 and earlier have these faults: comic pages with unsafe names
+(`/001.jpg`) were listed but unreadable; valid `dictionary` and `preview` collections in a
+package folder were reported broken; RAR 5 files were never checksum-checked; an unclosed
+`<head>` made a MOBI book lose its text; some small files could make the library allocate
+gigabytes; one style (`::marker`, `::first-letter`, margin boxes) could keep pointers to freed memory.
 
-Also unreleased: positions in the C interface and `position.quote`/`fromQuote`;
-CB7 methods BZip2, PPMd, BCJ and BCJ2, and compressed CBT
-(`Limits.max_unpacked_tar`); EPUB extension-specification rules, so
-`validate.Rule` has new cases (`EBZ-VAL-036` to `038`). rc.7 and rc.8 report
-valid `dictionary` and `preview` collections as broken when the package is in a
-folder (links were resolved against the text direction); fixed.
+Consumers must note: footnotes inside table cells are also given as hidden note blocks after the
+row (at most 256 per document); a rule between list items no longer carries the marker (the
+text after it does); fragments in `toc`, `landmarks` and `collections` are percent-decoded
+(`Publication.resolve` still returns them as written; `Blocks.anchor` and `Blocks.note` decode
+`%XX`); colliding comic page names get a `~<index>` suffix; the ZIP central directory must
+match its count exactly; `validate.Report.count` returns true totals; `ebookcheck` exits 1 when
+an error was cut from the list; the static C library is `libebook_static.a` (the shared one is
+still `libebook`).
 
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.

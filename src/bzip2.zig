@@ -302,9 +302,14 @@ test "two streams, and damage anywhere" {
         const n = if (i % 7 == 0) random.uintAtMost(usize, bytes.len) else bytes.len;
         c.list.clearRetainingCapacity();
         decompress(gpa, bytes[0..n], &c) catch |err| switch (err) {
-            error.Corrupt, error.TooLarge => {},
+            error.Corrupt, error.TooLarge => continue,
             error.OutOfMemory => return err,
         };
+        // Damage that is not noticed was in bytes that do not matter, or in
+        // the second stream's first bytes: what does not look like a stream
+        // after the first is left, as `bzip2` leaves it. Never other bytes.
+        const expected = "hello hello hello\naaaaaaaaaaaa";
+        try testing.expect(mem.startsWith(u8, expected, c.list.items));
     }
 }
 
@@ -316,4 +321,42 @@ fn once(gpa: mem.Allocator) !void {
 
 test "bzip2 survives allocation failure" {
     try testing.checkAllAllocationFailures(testing.allocator, once, .{});
+}
+
+/// `bzip2 -1` of 206,687 bytes of text, runs of one byte of every length that
+/// matters to the first run-length stage (3, 4, 5, 255 to 260, 1000) and a
+/// block of all byte values: three blocks of at most 100,000 bytes.
+const blocks = @embedFile("testdata/blocks.bz2");
+
+test "several blocks, runs and tables: the bytes that bzip2 packed" {
+    const gpa = testing.allocator;
+    var c: Collect = .{};
+    defer c.list.deinit(gpa);
+    try decompress(gpa, blocks, &c);
+    try testing.expectEqual(206687, c.list.items.len);
+    try testing.expectEqual(0x756ace59, std.hash.Crc32.hash(c.list.items));
+    // The same through the block and stream checksums: no change goes
+    // unnoticed that changes the output.
+    var copy: [blocks.len]u8 = blocks.*;
+    var prng = std.Random.DefaultPrng.init(0xb2);
+    const random = prng.random();
+    for (0..200) |_| {
+        const at = random.uintLessThan(usize, copy.len);
+        const bit = @as(u8, 1) << @intCast(random.uintLessThan(u4, 8));
+        copy[at] ^= bit;
+        defer copy[at] ^= bit;
+        c.list.clearRetainingCapacity();
+        decompress(gpa, &copy, &c) catch |err| switch (err) {
+            error.Corrupt, error.TooLarge => continue,
+            error.OutOfMemory => return err,
+        };
+        try testing.expectEqual(0x756ace59, std.hash.Crc32.hash(c.list.items));
+    }
+    // A cut file, and the randomised mode that no current bzip2 writes.
+    c.list.clearRetainingCapacity();
+    try testing.expectError(error.Corrupt, decompress(gpa, blocks[0 .. blocks.len - 1], &c));
+    copy = blocks.*;
+    // After "BZh1", the 48-bit block magic and the 32-bit CRC, the next bit.
+    copy[4 + 10] |= 0x80;
+    try testing.expectError(error.Corrupt, decompress(gpa, &copy, &c));
 }

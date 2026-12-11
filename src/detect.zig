@@ -41,6 +41,7 @@ const comic = @import("formats/comic/comic.zig");
 const rar = @import("rar.zig");
 const sevenz = @import("sevenz.zig");
 const tar = @import("tar.zig");
+const compressed = @import("compressed.zig");
 
 pub const Format = enum {
     epub,
@@ -66,11 +67,16 @@ pub const Format = enum {
 const epub_mimetype = "application/epub+zip";
 
 pub fn detect(gpa: mem.Allocator, bytes: []const u8, limits: Limits) error{OutOfMemory}!Format {
-    if (mem.startsWith(u8, bytes, "PK")) return detectZip(gpa, bytes, limits);
+    if (mem.startsWith(u8, bytes, "PK")) {
+        const found = try detectZip(gpa, bytes, limits);
+        // A tar archive whose first file is named `PK...` is no ZIP, but its
+        // first block is a header with a right checksum.
+        return if (found == .unknown and tar.isTar(bytes)) .cbt else found;
+    }
     if (rar.isRar(bytes)) return .cbr;
     if (sevenz.is7z(bytes)) return .cb7;
     if (detectPalm(bytes)) |found| return found;
-    if (tar.isTar(bytes) or try tar.isCompressedTar(gpa, bytes)) return .cbt;
+    if (tar.isTar(bytes) or try tar.isCompressedTar(gpa, bytes, limits)) return .cbt;
     return if (isFictionBook(bytes)) .fb2 else .unknown;
 }
 
@@ -248,4 +254,49 @@ test "zip containers" {
     const other = try zip.testArchive(&.{.{ .name = "a.txt", .data = "x" }});
     defer gpa.free(other);
     try testing.expectEqual(Format.zip, try detect(gpa, other, .{}));
+}
+
+test "a tar archive whose first name starts with PK" {
+    const gpa = testing.allocator;
+    const file = try tar.testArchive(gpa, &.{.{ .name = "PKMN-001.jpg", .data = "x" }});
+    defer gpa.free(file);
+    try testing.expectEqual(Format.cbt, try detect(gpa, file, .{}));
+    // A ZIP is still one first.
+    const zipped = try zip.testArchive(&.{.{ .name = "a.png", .data = "x" }});
+    defer gpa.free(zipped);
+    try testing.expectEqual(Format.cbz, try detect(gpa, zipped, .{}));
+}
+
+test "an XZ file that claims a huge size costs nothing, and its open is refused by the limit" {
+    const gpa = testing.allocator;
+    var header: [512]u8 = @splat(0);
+    const tarred = try tar.testArchive(gpa, &.{.{ .name = "1.jpg", .data = "x" }});
+    defer gpa.free(tarred);
+    @memcpy(&header, tarred[0..512]);
+    // Honest: the tar header is found. A lie of 2^40 bytes, with the largest
+    // dictionary, is not looked into: `max_unpacked_tar` stops it before any
+    // allocation, and opening it reports the limit.
+    const honest = try compressed.testXz(gpa, &header, 40, header.len);
+    defer gpa.free(honest);
+    try testing.expectEqual(Format.cbt, try detect(gpa, honest, .{}));
+    const lying = try compressed.testXz(gpa, &header, 40, 1 << 40);
+    defer gpa.free(lying);
+    try testing.expectEqual(Format.cbt, try detect(gpa, lying, .{}));
+    try testing.expectError(error.LimitExceeded, tar.Archive.open(gpa, lying, .{}, null));
+    try testing.expectEqual(Format.cbt, try detect(gpa, honest, .{ .max_unpacked_tar = 100 }));
+}
+
+test "a DAISY package file beyond 1 MiB is not looked into" {
+    const gpa = testing.allocator;
+    const marker = "<dc:Format>Z39.86-2005</dc:Format>";
+    const big = try gpa.alloc(u8, 1024 * 1024 + 1);
+    defer gpa.free(big);
+    @memset(big, ' ');
+    @memcpy(big[0..marker.len], marker);
+    const over = try zip.testArchive(&.{.{ .name = "book/x.opf", .data = big }});
+    defer gpa.free(over);
+    try testing.expectEqual(Format.zip, try detect(gpa, over, .{}));
+    const exactly = try zip.testArchive(&.{.{ .name = "book/x.opf", .data = big[0 .. 1024 * 1024] }});
+    defer gpa.free(exactly);
+    try testing.expectEqual(Format.daisy_3, try detect(gpa, exactly, .{}));
 }

@@ -148,6 +148,68 @@ test "a damaged or truncated CBR gives what it can" {
     try testing.expectError(error.LimitExceeded, small.read(gpa, 0, null));
 }
 
+test "a RAR 5 comic: stored pictures are checked against their CRC-32" {
+    const gpa = testing.allocator;
+    if (!ebook.rar.enabled) return error.SkipZigTest;
+    const file = try ebook.rar.testArchive5(gpa, &.{ .{ "ch/", "" }, .{ "ch/2.jpg", jpeg }, .{ "1.jpg", jpeg }, .{ "ComicInfo.xml", info } });
+    defer gpa.free(file);
+    try testing.expectEqual(.cbr, try ebook.detect.detect(gpa, file, .{}));
+    {
+        var p = try Publication.open(gpa, file, .{}, null);
+        defer p.deinit();
+        try testing.expectEqual(2, p.sections.len);
+        try testing.expectEqualStrings("1.jpg", p.resources[0].path);
+        try testing.expectEqualStrings("ch/2.jpg", p.resources[1].path);
+        for (0..2) |i| {
+            const picture = try p.read(gpa, p.pageImage(@intCast(i)).?, null);
+            defer gpa.free(picture);
+            try testing.expectEqualStrings(jpeg, picture);
+        }
+    }
+    // libarchive hands a stored RAR 5 file over without looking at its CRC.
+    // A changed byte of the first picture fails here; the other one reads.
+    const damaged = try gpa.dupe(u8, file);
+    defer gpa.free(damaged);
+    damaged[mem.indexOf(u8, damaged, "picture").?] = 'P';
+    var p = try Publication.open(gpa, damaged, .{}, null);
+    defer p.deinit();
+    var diag: ebook.Diagnostic = .{};
+    var failed: usize = 0;
+    var kept: usize = 0;
+    for (0..p.sections.len) |i| {
+        const picture = p.read(gpa, p.pageImage(@intCast(i)).?, &diag) catch |err| {
+            try testing.expectEqual(error.CorruptEntry, err);
+            try testing.expectEqual(.rar_invalid, diag.code);
+            failed += 1;
+            continue;
+        };
+        defer gpa.free(picture);
+        try testing.expectEqualStrings(jpeg, picture);
+        kept += 1;
+    }
+    try testing.expectEqual(1, failed);
+    try testing.expectEqual(1, kept);
+}
+
+test "a RAR 4 comic with names beyond ASCII, whatever the locale" {
+    const gpa = testing.allocator;
+    if (!ebook.rar.enabled) return error.SkipZigTest;
+    // The name in WinRAR's Unicode form; libarchive needs a locale with these
+    // letters to give it, and the process here has the "C" locale.
+    const file = try ebook.rar.testArchiveUnicode(gpa, &.{ .{ "página2.jpg", "two" }, .{ "p\u{e1}gina1.jpg", "one" }, .{ "日本/3.jpg", "three" }, .{ "plain.txt", "x" } });
+    defer gpa.free(file);
+    var p = try Publication.open(gpa, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(3, p.sections.len);
+    try testing.expect(p.problem == null);
+    for ([_][]const u8{ "página1.jpg", "página2.jpg", "日本/3.jpg" }, [_][]const u8{ "one", "two", "three" }, 0..) |path, data, i| {
+        try testing.expectEqualStrings(path, p.resources[i].path);
+        const picture = try p.read(gpa, @intCast(i), null);
+        defer gpa.free(picture);
+        try testing.expectEqualStrings(data, picture);
+    }
+}
+
 test "a CBR under allocation failure" {
     if (!ebook.rar.enabled) return error.SkipZigTest;
     const file = try ebook.rar.testArchive(testing.allocator, &.{ .{ "1.jpg", jpeg }, .{ "ComicInfo.xml", info } });
@@ -214,10 +276,23 @@ test "CB7 entries that are not read" {
 }
 
 /// Opens every cut and many changed bytes of `file`, and reads what lists.
-fn damage(file: []const u8) !void {
+/// With `checked`, the file has a checksum over everything that matters (a
+/// 7z, or a compressed tar but for Zstandard): what a changed file gives is
+/// then the pictures of the whole one or an error, and how often it is an
+/// error is counted.
+fn damage(file: []const u8, checked: bool) !void {
     const gpa = testing.allocator;
     const copy = try gpa.dupe(u8, file);
     defer gpa.free(copy);
+    var whole = try Publication.open(gpa, file, .{}, null);
+    defer whole.deinit();
+    var pictures: std.ArrayList([]u8) = .empty;
+    defer {
+        for (pictures.items) |d| gpa.free(d);
+        pictures.deinit(gpa);
+    }
+    for (0..whole.sections.len) |i| try pictures.append(gpa, try whole.read(gpa, @intCast(i), null));
+    var failures: usize = 0;
     var prng = std.Random.DefaultPrng.init(0xc0);
     const random = prng.random();
     for (0..600) |round| {
@@ -226,13 +301,23 @@ fn damage(file: []const u8) !void {
         if (round < 200) cut = copy[0 .. copy.len * round / 200] else for (0..random.intRangeAtMost(usize, 1, 4)) |_| {
             copy[random.uintLessThan(usize, copy.len)] ^= random.int(u8);
         }
-        var p = Publication.open(gpa, cut, .{ .max_entry_bytes = 1 << 20 }, null) catch continue;
+        var p = Publication.open(gpa, cut, .{ .max_entry_bytes = 1 << 20 }, null) catch {
+            failures += 1;
+            continue;
+        };
         defer p.deinit();
+        if (checked) try testing.expectEqual(whole.sections.len, p.sections.len);
         for (0..p.sections.len) |i| {
-            const picture = p.read(gpa, @intCast(i), null) catch continue;
-            gpa.free(picture);
+            const picture = p.read(gpa, @intCast(i), null) catch {
+                failures += 1;
+                continue;
+            };
+            defer gpa.free(picture);
+            if (checked) try testing.expectEqualSlices(u8, pictures.items[i], picture);
         }
     }
+    // Damage is noticed: most of these are cuts and changes that matter.
+    if (checked) try testing.expect(failures > 150);
 }
 
 // `gnu.cbt` through `gzip -9`, `bzip2 -9`, `xz -9` and `zstd -19`.
@@ -251,7 +336,7 @@ test "compressed tar comics" {
         try expectPages(file, .cbt);
         try testing.expectError(error.LimitExceeded, Publication.open(gpa, file, .{ .max_unpacked_tar = 1000 }, &diag));
         try testing.expectEqual(.limit_inflated_bytes, diag.code);
-        try damage(file);
+        try damage(file, !mem.eql(u8, file[0..4], "\x28\xb5\x2f\xfd"));
         try testing.checkAllAllocationFailures(testing.allocator, struct {
             fn run(a: mem.Allocator, bytes: []const u8) !void {
                 var p = try Publication.open(a, bytes, .{}, null);
@@ -264,11 +349,12 @@ test "compressed tar comics" {
 }
 
 test "damaged CB7 and CBT comics are errors, never crashes" {
-    try damage(@embedFile("../../testdata/lzma2.cb7"));
-    try damage(@embedFile("../../testdata/lzma.cb7"));
-    try damage(@embedFile("../../testdata/delta.cb7"));
-    try damage(@embedFile("../../testdata/pax.cbt"));
-    try damage(@embedFile("../../testdata/gnu.cbt"));
+    try damage(@embedFile("../../testdata/lzma2.cb7"), true);
+    try damage(@embedFile("../../testdata/lzma.cb7"), true);
+    try damage(@embedFile("../../testdata/delta.cb7"), true);
+    // A tar has no checksum over its data.
+    try damage(@embedFile("../../testdata/pax.cbt"), false);
+    try damage(@embedFile("../../testdata/gnu.cbt"), false);
 }
 
 // Changed headers with their checksum put right, so that the parser and not
@@ -364,5 +450,136 @@ test "page names that are not safe paths" {
         const picture = try p.read(gpa, @intCast(i), null);
         defer gpa.free(picture);
         try testing.expectEqualStrings(data, picture);
+    }
+}
+
+/// Every page's own document leads to its own picture.
+fn expectDocumentsShowPages(p: *Publication) !void {
+    const gpa = testing.allocator;
+    for (0..p.sections.len) |i| {
+        var blocks = try p.blocks(gpa, p.sections[i].document.?, null);
+        defer blocks.deinit();
+        try testing.expectEqual(1, blocks.blocks.len);
+        try testing.expectEqual(p.pageImage(@intCast(i)).?, blocks.blocks[0].image.?.resource.?);
+    }
+}
+
+test "pages whose safe names come out the same stay separate pages" {
+    const gpa = testing.allocator;
+    // `/1.jpg` and `1.jpg` are one name once made safe; so are `../x.jpg` (the
+    // third entry, so `entry2.jpg`) and the real `entry2.jpg`.
+    const file = try ebook.zip.testArchive(&.{
+        .{ .name = "/1.jpg", .data = "first" },
+        .{ .name = "1.jpg", .data = "second" },
+        .{ .name = "../x.jpg", .data = "third" },
+        .{ .name = "entry2.jpg", .data = "fourth" },
+    });
+    defer gpa.free(file);
+    var p = try Publication.open(gpa, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(4, p.sections.len);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(gpa);
+    var got: [4][]u8 = undefined;
+    for (0..4) |i| {
+        try testing.expect(!(try seen.getOrPut(gpa, p.resources[i].path)).found_existing);
+        got[i] = try p.read(gpa, @intCast(i), null);
+    }
+    defer for (got) |d| gpa.free(d);
+    // All four pictures are there, each once.
+    for ([_][]const u8{ "first", "second", "third", "fourth" }) |want| {
+        var n: usize = 0;
+        for (got) |d| n += @intFromBool(mem.eql(u8, d, want));
+        try testing.expectEqual(1, n);
+    }
+    try expectDocumentsShowPages(&p);
+}
+
+test "a name that is written again in a tar archive is its last file" {
+    const gpa = testing.allocator;
+    const file = try ebook.tar.testArchive(gpa, &.{
+        .{ .name = "1.jpg", .data = "old" },
+        .{ .name = "2.jpg", .data = "two" },
+        .{ .name = "1.jpg", .data = "new" },
+    });
+    defer gpa.free(file);
+    var p = try Publication.open(gpa, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(2, p.sections.len);
+    for ([_][]const u8{ "new", "two" }, 0..) |want, i| {
+        const got = try p.read(gpa, @intCast(i), null);
+        defer gpa.free(got);
+        try testing.expectEqualStrings(want, got);
+    }
+    try expectDocumentsShowPages(&p);
+}
+
+test "names with dot or empty components lead to their pictures" {
+    const gpa = testing.allocator;
+    const file = try ebook.zip.testArchive(&.{
+        .{ .name = "a/./1.jpg", .data = "one" },
+        .{ .name = "a//2.jpg", .data = "two" },
+        .{ .name = "b/.//4.jpg", .data = "four" },
+        .{ .name = "b/3.jpg", .data = "three" },
+    });
+    defer gpa.free(file);
+    var p = try Publication.open(gpa, file, .{}, null);
+    defer p.deinit();
+    try testing.expectEqual(4, p.sections.len);
+    for ([_][]const u8{ "a/1.jpg", "a/2.jpg", "b/3.jpg", "b/4.jpg" }, [_][]const u8{ "one", "two", "three", "four" }, 0..) |path, data, i| {
+        try testing.expectEqualStrings(path, p.resources[i].path);
+        const got = try p.read(gpa, @intCast(i), null);
+        defer gpa.free(got);
+        try testing.expectEqualStrings(data, got);
+    }
+    try expectDocumentsShowPages(&p);
+}
+
+test "a tar archive whose first name starts with PK is a comic" {
+    const gpa = testing.allocator;
+    const file = try ebook.tar.testArchive(gpa, &.{ .{ .name = "PKMN-001.jpg", .data = "one" }, .{ .name = "PKMN-002.jpg", .data = "two" } });
+    defer gpa.free(file);
+    try testing.expectEqual(.cbt, try ebook.detect.detect(gpa, file, .{}));
+}
+
+test "a comic's ComicInfo credits" {
+    const gpa = testing.allocator;
+    const file = try ebook.zip.testArchive(&.{
+        .{ .name = "1.jpg", .data = "x" },
+        .{ .name = "ComicInfo.xml", .data = "<ComicInfo><Letterer>L One</Letterer><Colorist>C One</Colorist></ComicInfo>" },
+    });
+    defer gpa.free(file);
+    var p = try Publication.open(gpa, file, .{}, null);
+    defer p.deinit();
+    // No MARC relator says "letterer": a contributor is what is true.
+    try testing.expectEqualStrings("L One", p.metadata.contributors[1].name);
+    try testing.expectEqualStrings("ctb", p.metadata.contributors[1].role);
+    try testing.expectEqualStrings("clr", p.metadata.contributors[0].role);
+}
+
+test "a comic's pages are bounded by max_package_entries, exactly" {
+    const gpa = testing.allocator;
+    const file = try ebook.zip.testArchive(&.{ .{ .name = "1.jpg", .data = "a" }, .{ .name = "2.jpg", .data = "b" }, .{ .name = "3.jpg", .data = "c" } });
+    defer gpa.free(file);
+    var p = try Publication.open(gpa, file, .{ .max_package_entries = 3 }, null);
+    p.deinit();
+    var diag: ebook.Diagnostic = .{};
+    try testing.expectError(error.LimitExceeded, Publication.open(gpa, file, .{ .max_package_entries = 2 }, &diag));
+    try testing.expectEqual(.limit_package_entries, diag.code.?);
+}
+
+test "CBR names: the length limit" {
+    const gpa = testing.allocator;
+    if (!ebook.rar.enabled) return error.SkipZigTest;
+    const four = try ebook.rar.testArchive(gpa, &.{.{ "a.jpg", "x" }});
+    defer gpa.free(four);
+    const five = try ebook.rar.testArchive5(gpa, &.{.{ "a.jpg", "x" }});
+    defer gpa.free(five);
+    for ([_][]const u8{ four, five }) |file| {
+        var p = try Publication.open(gpa, file, .{ .max_name_bytes = 5 }, null);
+        p.deinit();
+        var diag: ebook.Diagnostic = .{};
+        try testing.expectError(error.LimitExceeded, Publication.open(gpa, file, .{ .max_name_bytes = 4 }, &diag));
+        try testing.expectEqual(.limit_name_bytes, diag.code.?);
     }
 }

@@ -108,6 +108,14 @@ most `max_solid_cache`. Tested with cut and changed files, changed headers with
 right checksums, random input to the decoders and allocation failures. A read
 of a solid block can cost as much time as decompressing the whole block.
 
+Changed after a model-run audit of the containers, 2026-12-11: a 7z file
+property that costs memory for every file (empty streams, names) may come once,
+a folder has at most 64 coders and streams, and all folders together at most
+`4 * max_archive_entries` coders; a folder of coders in a graph (BCJ2) counts
+every stage against `max_inflated_bytes`, since it is decoded whole. The ZIP
+central directory must hold exactly the entries the end record counts and end
+where the end record begins, so that two readers see the same entries.
+
 ## More 7z methods and compressed tar, 2026-12-11
 
 Not separately reviewed. BZip2 holds one table of 3.6 MB; PPMd the model
@@ -117,15 +125,30 @@ filters other than one Delta holds every stage, together at most twice
 `max_unpacked_tar`. The PPMd model is a translation of C that keeps links as
 offsets; it is bounds-checked in Debug and ReleaseSafe builds only. Tested with
 changed, cut and random data and allocation failures. gzip and Zstandard are
-the standard library's decoders.
+the standard library's decoders. What an XZ file says about its size does not
+set the memory used to look into it: `Limits.max_unpacked_tar` bounds it, also
+for detection (the audit found a 10 KB XZ file that said 2^40 bytes, with a
+4 GiB dictionary, making detection allocate 4 GiB). A gzip file of several members
+is read to its end; bytes after a member that are no member are left, as
+`gzip` leaves them. Sparse tar files are left out, not read as their map.
 
 ## CBR and libarchive, 2026-12-08
 
 C code now parses untrusted input when built with `-Dcbr` (decision 0009).
 Only the RAR 4 and RAR 5 readers are registered, with no filters, from memory;
 nothing is written to disk. Entry count, name length and unpacked size follow
-`Limits`; memory libarchive takes itself does not, and it calls `exit` if some
-of its allocations fail.
+`Limits`; memory libarchive takes itself does not (a RAR 4 PPMd model up to
+256 MiB, a RAR 5 window up to 64 MiB for every read, which opens the archive
+again), and it calls `exit` if some of its allocations fail. libarchive is
+built in the optimize mode of the build, so what Zig does about undefined
+behaviour in C code (checks in Debug and ReleaseSafe by default) follows it.
+
+The file headers are also read in `src/rar.zig`, with bounds checks, beside
+libarchive: the CRC-32 of each file is checked on `read` (libarchive does not
+check it for RAR 4, nor for a stored RAR 5 file), and RAR 4 names in WinRAR's
+Unicode form are decoded there, which does not depend on the locale of the
+process. A header is used only if its unpacked size is the one libarchive
+listed.
 
 Checked once: the 131 RAR files of libarchive's own test suite, many of them
 hostile, gave no crash through `src/rar.zig`, and no finding from

@@ -11,8 +11,11 @@
 //! Design (decision 0002):
 //! - The whole file is in memory; the `Archive` borrows it.
 //! - The central directory is the only source of truth. Local headers are read
-//!   only to find the data and must agree with it, so a file cannot show one
-//!   set of entries to one reader and another set to a second.
+//!   only to find the data and must agree with it. The directory must hold
+//!   exactly the entries the end record counts and end where the end record
+//!   begins (or at a digital signature record, APPNOTE 4.3.13), so that a
+//!   reader that counts differently, or that finds the directory from the end
+//!   record backwards, sees the same entries.
 //! - Everything an entry header declares is checked against `Limits` before
 //!   any allocation; the inflated output must be exactly the declared size and
 //!   match the CRC-32.
@@ -237,6 +240,13 @@ pub const Archive = struct {
             slot.value_ptr.* = @intCast(i);
             pos += total;
         }
+        // Entries the count leaves out, or bytes between the directory and the
+        // end records, would show one set of entries to a reader that counts
+        // or looks for the directory in another way.
+        if (pos != cd.len) return fail(diag, .zip_corrupt, "", end.cd_offset + pos, error.InvalidArchive);
+        const cd_end = end.cd_offset + end.cd_size;
+        if (cd_end != end.cd_limit and !mem.startsWith(u8, bytes[@intCast(cd_end)..], "PK\x05\x05"))
+            return fail(diag, .zip_corrupt, "", cd_end, error.InvalidArchive);
         return .{
             .gpa = gpa,
             .bytes = bytes,
@@ -274,8 +284,10 @@ pub const Archive = struct {
         if (a.find(name)) |e| return e;
         if (a.fold_index == null) try a.buildFoldIndex();
         var buf: [512]u8 = undefined;
-        if (name.len > buf.len) return null;
-        const key = std.ascii.lowerString(buf[0..name.len], name);
+        // Names go up to `max_name_bytes`, which is longer than `buf`.
+        const long: ?[]u8 = if (name.len > buf.len) try a.gpa.alloc(u8, name.len) else null;
+        defer if (long) |l| a.gpa.free(l);
+        const key = std.ascii.lowerString(long orelse buf[0..name.len], name);
         const i = (a.fold_index.?.get(key) orelse return null) orelse return null;
         return &a.entries[i];
     }
@@ -565,11 +577,14 @@ fn inflateExact(compressed: []const u8, out: []u8, name: []const u8, diag: ?*Dia
     if (more != 0) return fail(diag, .zip_size_mismatch, name, null, error.CorruptEntry);
 }
 
-/// Finds the end-of-central-directory record (§4.3.16). A record whose comment
-/// ends exactly at the end of the file wins, searching from the end, so a
-/// record-like byte string inside the comment is not trusted. If none fits
-/// exactly, the last record whose comment ends inside the file is used: some
-/// producers append stray bytes after the archive and real books carry them.
+/// Finds the end-of-central-directory record (§4.3.16). Searching from the
+/// end, the first record whose comment ends exactly at the end of the file
+/// wins. That includes a record-like byte string inside the real comment whose
+/// own comment length runs to the end of the file; readers that take the last
+/// signature (Python's `zipfile`) trust it too. A string whose length does not
+/// fit is passed over. If none fits exactly, the last record whose comment
+/// ends inside the file is used: some producers append stray bytes after the
+/// archive and real books carry them.
 fn findEocd(bytes: []const u8) ?usize {
     if (bytes.len < eocd_len) return null;
     const highest = bytes.len - eocd_len;
@@ -601,22 +616,45 @@ pub fn checkName(name: []const u8) ?NameProblem {
     return null;
 }
 
+/// Whether `name` has an empty component or a `.`, other than a final empty
+/// one that marks a directory.
+fn needsTidying(name: []const u8) bool {
+    var parts = mem.splitScalar(u8, name, '/');
+    while (parts.next()) |part| {
+        if (mem.eql(u8, part, ".") or (part.len == 0 and parts.peek() != null)) return true;
+    }
+    return false;
+}
+
+/// `name` without its empty and `.` components, which every reader treats as
+/// not there; a final `/` stays.
+fn tidy(a: mem.Allocator, name: []const u8) mem.Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var parts = mem.splitScalar(u8, name, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or mem.eql(u8, part, ".")) continue;
+        if (out.items.len != 0) try out.append(a, '/');
+        try out.appendSlice(a, part);
+    }
+    if (out.items.len != 0 and mem.endsWith(u8, name, "/")) try out.append(a, '/');
+    return out.toOwnedSlice(a);
+}
+
 /// A safe relative path for an entry that is only listed and read, never
-/// written: `name` itself, or without a leading `/` or `./` and with `/` for
-/// `\`, or else `entry<number>` with the same extension. `a` should be an
-/// arena; the result may be `name`.
+/// written: `name` itself, or without a leading `/`, and without empty and `.`
+/// components, and with `/` for `\`, or else `entry<number>` with the same
+/// extension. `a` should be an arena; the result may be `name`.
 pub fn safeName(a: mem.Allocator, name: []const u8, number: u64) mem.Allocator.Error![]const u8 {
-    if (checkName(name) == null and !mem.startsWith(u8, name, "./")) return name;
+    if (checkName(name) == null and !mem.startsWith(u8, name, "./") and !needsTidying(name)) return name;
     var rest = name;
     if (mem.indexOfScalar(u8, rest, '\\') != null) {
         const turned = try a.dupe(u8, rest);
         mem.replaceScalar(u8, turned, '\\', '/');
         rest = turned;
     }
-    while (mem.startsWith(u8, rest, "/") or mem.startsWith(u8, rest, "./")) {
-        rest = rest[mem.indexOfScalar(u8, rest, '/').? + 1 ..];
-    }
-    if (checkName(rest) == null) return rest;
+    if (needsTidying(rest) or mem.startsWith(u8, rest, "/")) rest = try tidy(a, rest);
+    if (rest.len != 0 and checkName(rest) == null) return rest;
     var extension = std.fs.path.extension(name);
     if (extension.len > 8 or checkName(extension) != null) extension = "";
     return std.fmt.allocPrint(a, "entry{d}{s}", .{ number, extension });
@@ -978,7 +1016,7 @@ test "unsupported: encryption, method, multi-disk" {
     try testing.expectEqual(diagnostics.Code.zip_multi_disk, d.code.?);
 }
 
-test "a comment after the record is found; fake record inside the comment is not trusted" {
+test "a comment after the record is found, with a record-like string in it" {
     var z: TestZip = .{};
     defer z.deinit();
     try z.add(.{ .name = "a", .data = "x" });
@@ -1011,6 +1049,116 @@ test "stray bytes after the archive are tolerated and counted" {
     defer ar.deinit();
     try testing.expectEqual(@as(u64, 3), ar.trailing_bytes);
     try testing.expectEqual(@as(usize, 1), ar.entries.len);
+}
+
+test "a record-like string in the comment is trusted only if its length fits" {
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "a", .data = "x" });
+    try z.add(.{ .name = "b", .data = "y" });
+    const plain = try z.finish();
+    defer testing.allocator.free(plain);
+    const p = findEocd(plain).?;
+    // The real record's comment holds a copy of the record with a count of 1.
+    var comment: [eocd_len + 4]u8 = undefined;
+    @memcpy(comment[0..eocd_len], plain[p..][0..eocd_len]);
+    mem.writeInt(u16, comment[8..10], 1, .little);
+    mem.writeInt(u16, comment[10..12], 1, .little);
+    @memcpy(comment[eocd_len..], "tail");
+    const with = try testing.allocator.alloc(u8, plain.len + comment.len);
+    defer testing.allocator.free(with);
+    @memcpy(with[0..plain.len], plain);
+    @memcpy(with[plain.len..], &comment);
+    mem.writeInt(u16, with[p + 20 ..][0..2], comment.len, .little);
+    // The copy has no comment of its own: it ends before the end of the file,
+    // so the real record, which does, is the one used.
+    try testing.expectEqual(p, findEocd(with).?);
+    var ar = try Archive.open(testing.allocator, with, .{}, null);
+    defer ar.deinit();
+    try testing.expectEqual(2, ar.entries.len);
+    // With a comment length that runs to the end, it is the later one that
+    // fits exactly, and the one found, as it is for a reader that takes the
+    // last signature. This is what the comment of `findEocd` says.
+    mem.writeInt(u16, with[plain.len + 20 ..][0..2], 4, .little);
+    try testing.expectEqual(plain.len, findEocd(with).?);
+}
+
+test "the directory holds the entries counted, and ends where the end record begins" {
+    var z: TestZip = .{};
+    defer z.deinit();
+    try z.add(.{ .name = "mimetype", .data = "application/epub+zip" });
+    try z.add(.{ .name = "hidden.txt", .data = "h" });
+    const plain = try z.finish();
+    defer testing.allocator.free(plain);
+    const p = findEocd(plain).?;
+    var d: Diagnostic = .{};
+    {
+        var ok = try Archive.open(testing.allocator, plain, .{}, null);
+        defer ok.deinit();
+        try testing.expectEqual(2, ok.entries.len);
+    }
+    // A count of one: a reader that goes by the directory's size would see
+    // two entries, this one would see one.
+    const fewer = try testing.allocator.dupe(u8, plain);
+    defer testing.allocator.free(fewer);
+    mem.writeInt(u16, fewer[p + 8 ..][0..2], 1, .little);
+    mem.writeInt(u16, fewer[p + 10 ..][0..2], 1, .little);
+    try testing.expectError(error.InvalidArchive, Archive.open(testing.allocator, fewer, .{}, &d));
+    try testing.expectEqual(diagnostics.Code.zip_corrupt, d.code.?);
+    // Bytes between the directory and the end record: a reader that looks for
+    // the directory from the end record backwards would find another one.
+    const gap = try testing.allocator.alloc(u8, plain.len + 5);
+    defer testing.allocator.free(gap);
+    @memcpy(gap[0..p], plain[0..p]);
+    @memcpy(gap[p..][0..5], "junk!");
+    @memcpy(gap[p + 5 ..], plain[p..]);
+    try testing.expectError(error.InvalidArchive, Archive.open(testing.allocator, gap, .{}, &d));
+    try testing.expectEqual(diagnostics.Code.zip_corrupt, d.code.?);
+    // A digital signature record (§4.3.13) may stand there.
+    @memcpy(gap[p..][0..5], "PK\x05\x05\x00");
+    var signed = try Archive.open(testing.allocator, gap, .{}, null);
+    defer signed.deinit();
+    try testing.expectEqual(2, signed.entries.len);
+}
+
+test "safe names: no empty or dot components" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{
+        .{ "a/./1.jpg", "a/1.jpg" },
+        .{ "a//2.jpg", "a/2.jpg" },
+        .{ "b/.//4.jpg", "b/4.jpg" },
+        .{ "./x.jpg", "x.jpg" },
+        .{ "/x.jpg", "x.jpg" },
+        .{ "//./x.jpg", "x.jpg" },
+        .{ "a\\.\\b\\c.jpg", "a/b/c.jpg" },
+        .{ "fine/name.jpg", "fine/name.jpg" },
+        .{ "dir/", "dir/" },
+        .{ "a//", "a/" },
+        // What cannot be made safe becomes entry<number> with its extension.
+        .{ "../1.jpg", "entry7.jpg" },
+        .{ "a/../1.png", "entry7.png" },
+        .{ ".", "entry7" },
+        .{ "", "entry7" },
+        .{ "./", "entry7" },
+        .{ "C:/x.gif", "entry7.gif" },
+    }) |case| {
+        try testing.expectEqualStrings(case[1], try safeName(a, case[0], 7));
+    }
+}
+
+test "case-insensitive lookup of a name longer than the buffer" {
+    var long: [1000]u8 = @splat('x');
+    @memcpy(long[0..4], "Book");
+    var upper = long;
+    @memcpy(upper[0..4], "BOOK");
+    const file = try testArchive(&.{.{ .name = &long, .data = "x" }});
+    defer testing.allocator.free(file);
+    var ar = try Archive.open(testing.allocator, file, .{}, null);
+    defer ar.deinit();
+    try testing.expectEqualStrings(&long, (try ar.findIgnoreCase(&upper)).?.name);
+    try testing.expectEqual(null, try ar.findIgnoreCase(upper[0..999]));
 }
 
 test "case-insensitive lookup answers only when unambiguous" {

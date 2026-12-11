@@ -64,24 +64,26 @@ fn x86(data: []u8, ip: u32) void {
         // The operand follows the opcode.
         const p = i + 1;
         at = p;
+        // `mask` stays as it is until it is used or the instruction is skipped:
+        // Bra86.c tests the sign byte that the unshifted mask names, which for
+        // mask 1 is the low byte of the operand.
         if (mask != 0) {
             const skip = mask > 4 or mask == 3;
-            mask >>= 1;
-            if (skip or signByte(data[p + mask])) {
-                mask |= 4;
+            if (skip or signByte(data[p + (mask >> 1)])) {
+                mask = (mask >> 1) | 4;
                 continue;
             }
         }
         var v = get(data, p) +% (1 << 24);
         if (v & 0xfe00_0000 != 0) {
-            mask |= 4;
+            mask = (mask >> 1) | 4;
             continue;
         }
         // Relative to the next instruction.
         const c = address(ip, p + 4);
         v -%= c;
         if (mask != 0) {
-            const shift: u5 = @intCast(mask << 3);
+            const shift: u5 = @intCast((mask & 6) << 2);
             if (signByte((v >> shift) & 0xff)) {
                 v ^= (@as(u32, 0x100) << shift) -% 1;
                 v -%= c;
@@ -309,6 +311,32 @@ pub fn bcj2(out: []u8, main: []const u8, calls: []const u8, jumps: []const u8, c
         n += take;
         previous = target[3];
     }
+}
+
+// Ten pairs of 300 bytes: opcode-dense data, then what `7z a -m0=BCJ -m1=Copy`
+// (7-Zip 26.00) packed for it. The first five failed while the converter
+// shifted its mask too early (the previous opcode one byte back).
+test "x86 BCJ gives back what 7-Zip converted" {
+    const pairs = @embedFile("testdata/x86_bcj.bin");
+    var at: usize = 0;
+    while (at < pairs.len) : (at += 600) {
+        var packed_copy: [300]u8 = pairs[at + 300 ..][0..300].*;
+        branch(.x86, &packed_copy, 0);
+        try std.testing.expectEqualSlices(u8, pairs[at..][0..300], &packed_copy);
+    }
+}
+
+// Calls and jumps with the same absolute target become the same bytes, and
+// converting back gives the relative operand: E8 at 0 with absolute 0x1005
+// is relative 0x1000.
+test "x86 BCJ turns an absolute call target relative" {
+    var data = [_]u8{ 0xe8, 0x05, 0x10, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90 };
+    branch(.x86, &data, 0);
+    try std.testing.expectEqualSlices(u8, &.{ 0xe8, 0x00, 0x10, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90 }, &data);
+    // The start address moves the result.
+    var moved = [_]u8{ 0xe8, 0x05, 0x10, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90 };
+    branch(.x86, &moved, 0x100);
+    try std.testing.expectEqualSlices(u8, &.{ 0xe8, 0x00, 0x0f, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90 }, &moved);
 }
 
 test "branch converters and BCJ2 take any bytes" {

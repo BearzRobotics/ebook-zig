@@ -94,6 +94,7 @@ test {
     _ = @import("formats/comic/comic_test.zig");
     _ = validate;
     _ = @import("validate_test.zig");
+    _ = @import("validate/extensions.zig");
     _ = @import("hardening_test.zig");
     _ = @import("unicode/fold.zig");
     _ = daisy.daisy3;

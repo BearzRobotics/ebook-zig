@@ -454,8 +454,17 @@ pub const Tokenizer = struct {
                 t.pos += 1;
                 break;
             }
-            // Skip an escaped ")" whole; other escapes need no care here.
-            t.pos += if (t.validEscape(0) and t.peek(1) == ')') 2 else 1;
+            if (t.validEscape(0)) {
+                // An escape is consumed whole, so that an escaped ")" or an
+                // escaped backslash before one is not taken for the end
+                // (CSS-17). A hex escape is up to six digits and a space.
+                t.pos += 1;
+                var n: usize = 0;
+                while (n < 6 and std.ascii.isHex(t.peek(0))) : (n += 1) t.pos += 1;
+                if (n == 0) {
+                    if (t.pos < t.input.len) t.pos += 1;
+                } else if (isWhitespace(t.peek(0))) t.pos += 1;
+            } else t.pos += 1;
         }
         return t.token(.bad_url, start);
     }
@@ -529,4 +538,26 @@ test "a token of each awkward kind" {
     _ = try t.next();
     try testing.expect((try t.next()).?.unterminated);
     try testing.expect((try t.next()) == null);
+}
+
+test "a bad url ends at the first ) that is not escaped (CSS-17)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // `\\` is an escaped backslash, so the `)` after it ends the url; `\)` is
+    // an escaped `)`; `\29 ` is a hex escape of one (and its space). The
+    // numbers are the tokens: the bad url, a space and `x` (or `y`).
+    const cases = [_]struct { []const u8, usize }{
+        .{ "url(a\"b\\\\) x", 3 },
+        .{ "url(a\"b\\) x) y", 3 },
+        .{ "url(a\"b\\29 ) x", 3 },
+        .{ "url(a\"b\\", 1 },
+    };
+    for (cases) |c| {
+        var t: Tokenizer = .{ .input = c[0], .arena = arena.allocator() };
+        const first = (try t.next()).?;
+        try testing.expectEqual(Type.bad_url, first.type);
+        var n: usize = 1;
+        while (try t.next()) |_| n += 1;
+        try testing.expectEqual(c[1], n);
+    }
 }

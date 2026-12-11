@@ -252,6 +252,9 @@ const Parser = struct {
     parent: ?[]const Selector,
     depth: u32 = 0,
     in_has: bool = false,
+    /// `highest(parent)`, once known: a selector may name `&` many times, and
+    /// the list can be long (CSS-5).
+    parent_specificity: ?u32 = null,
 
     const Error = mem.Allocator.Error;
 
@@ -346,7 +349,8 @@ const Parser = struct {
                             // Outside a style rule it is the root.
                             if (p.parent) |list| {
                                 try tests.append(p.a, .{ .any = list });
-                                addPacked(&weight, highest(list));
+                                if (p.parent_specificity == null) p.parent_specificity = highest(list);
+                                addPacked(&weight, p.parent_specificity.?);
                             } else try tests.append(p.a, .root);
                             i += 1;
                         } else {
@@ -764,10 +768,15 @@ fn matchCompound(tests: []const Test, node: *const Node, steps: *Budget) bool {
                 if (el.attr("href") == null) return false;
             },
             .root => if (node.parent != null) return false,
-            .empty => for (el.children) |child| switch (child) {
-                .element => return false,
-                .text, .cdata => |text| if (text.len != 0) return false,
-                else => {},
+            .empty => for (el.children) |child| {
+                // Comments and the like are skipped but not free (CSS-4).
+                steps.left -|= 1;
+                if (steps.left == 0) return false;
+                switch (child) {
+                    .element => return false,
+                    .text, .cdata => |text| if (text.len != 0) return false,
+                    else => {},
+                }
             },
             .only => |of_type| for (node.siblings, 0..) |other, i| {
                 steps.left -|= 1;

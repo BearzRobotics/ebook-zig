@@ -115,62 +115,84 @@ fn lengthOnly(v: css.Value, units: Units) ?Length {
 
 // ---------------------------------------------------------------- text
 
-/// `text` as one more piece of a value, without its white space.
+/// Most bytes of a value kept as text.
+const max_text = 8192;
+
+/// The first `max` bytes of `s`, fewer if that would cut a code point: the
+/// bytes of a string value are UTF-8 (CSS-7).
+pub fn utf8Prefix(s: []const u8, max: usize) []const u8 {
+    if (s.len <= max) return s;
+    var n = max;
+    while (n > 0 and s[n] & 0xC0 == 0x80) n -= 1;
+    return s[0..n];
+}
+
+/// `bytes` appended, but no more of it than the cap can keep.
+fn put(out: *std.ArrayList(u8), a: mem.Allocator, bytes: []const u8) Error!void {
+    try out.appendSlice(a, bytes[0..@min(bytes.len, max_text + 1 -| out.items.len)]);
+}
+
+/// `list` as text, to at most `max_text` bytes.
 pub fn serialize(out: *std.ArrayList(u8), a: mem.Allocator, list: []const css.Value, depth: u32) Error!void {
-    for (list) |v| switch (v) {
-        .token => |t| switch (t.type) {
-            .whitespace => try out.append(a, ' '),
-            .comma => try out.append(a, ','),
-            .colon => try out.append(a, ':'),
-            .semicolon => try out.append(a, ';'),
-            .ident, .delim => try out.appendSlice(a, t.value),
-            .string => {
-                try out.append(a, '"');
-                for (t.value) |c| {
-                    if (c == '"' or c == '\\') try out.append(a, '\\');
-                    try out.append(a, c);
-                }
-                try out.append(a, '"');
-            },
-            .number => try out.appendSlice(a, t.repr),
-            .percentage => {
-                try out.appendSlice(a, t.repr);
-                try out.append(a, '%');
-            },
-            .dimension => {
-                try out.appendSlice(a, t.repr);
-                try out.appendSlice(a, t.value);
-            },
-            .hash => {
-                try out.append(a, '#');
-                try out.appendSlice(a, t.value);
-            },
-            .url => {
-                try out.appendSlice(a, "url(");
-                try out.appendSlice(a, t.value);
-                try out.append(a, ')');
-            },
-            else => try out.appendSlice(a, t.value),
-        },
-        .group => |g| {
-            switch (g.open) {
-                .function => {
-                    try out.appendSlice(a, g.name);
-                    try out.append(a, '(');
+    for (list) |v| {
+        // Nothing past the cap is kept, so nothing past it is read (CSS-15).
+        if (out.items.len > max_text) break;
+        switch (v) {
+            .token => |t| switch (t.type) {
+                .whitespace => try out.append(a, ' '),
+                .comma => try out.append(a, ','),
+                .colon => try out.append(a, ':'),
+                .semicolon => try out.append(a, ';'),
+                .ident, .delim => try put(out, a, t.value),
+                .string => {
+                    try out.append(a, '"');
+                    for (t.value) |c| {
+                        if (out.items.len > max_text) break;
+                        if (c == '"' or c == '\\') try out.append(a, '\\');
+                        try out.append(a, c);
+                    }
+                    try out.append(a, '"');
                 },
-                .open_square => try out.append(a, '['),
-                .open_curly => try out.append(a, '{'),
-                else => try out.append(a, '('),
-            }
-            if (depth < 16) try serialize(out, a, g.values, depth + 1);
-            try out.append(a, switch (g.open) {
-                .open_square => ']',
-                .open_curly => '}',
-                else => ')',
-            });
-        },
-    };
-    if (out.items.len > 8192) out.shrinkRetainingCapacity(8192);
+                .number => try put(out, a, t.repr),
+                .percentage => {
+                    try put(out, a, t.repr);
+                    try out.append(a, '%');
+                },
+                .dimension => {
+                    try put(out, a, t.repr);
+                    try put(out, a, t.value);
+                },
+                .hash => {
+                    try out.append(a, '#');
+                    try put(out, a, t.value);
+                },
+                .url => {
+                    try put(out, a, "url(");
+                    try put(out, a, t.value);
+                    try out.append(a, ')');
+                },
+                else => try put(out, a, t.value),
+            },
+            .group => |g| {
+                switch (g.open) {
+                    .function => {
+                        try put(out, a, g.name);
+                        try out.append(a, '(');
+                    },
+                    .open_square => try out.append(a, '['),
+                    .open_curly => try out.append(a, '{'),
+                    else => try out.append(a, '('),
+                }
+                if (depth < 16) try serialize(out, a, g.values, depth + 1);
+                try out.append(a, switch (g.open) {
+                    .open_square => ']',
+                    .open_curly => '}',
+                    else => ')',
+                });
+            },
+        }
+    }
+    if (out.items.len > max_text) out.shrinkRetainingCapacity(utf8Prefix(out.items, max_text).len);
 }
 
 /// A value as text, kept.
@@ -840,7 +862,7 @@ pub fn hyphenCharacter(parts: []const css.Value, sink: Sink) Error!?[]const u8 {
     if (parts.len != 1) return null;
     if (word(parts[0], &.{"auto"})) return "";
     if (parts[0] != .token or parts[0].token.type != .string) return null;
-    return try sink.bytes(parts[0].token.value[0..@min(parts[0].token.value.len, 16)]);
+    return try sink.bytes(utf8Prefix(parts[0].token.value, 16));
 }
 
 /// `auto`, or a ratio of two positive numbers; the ratio comes out as one

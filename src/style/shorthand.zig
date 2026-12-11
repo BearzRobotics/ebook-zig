@@ -24,12 +24,14 @@ pub fn identValue(name: []const u8) css.Value {
     return .{ .token = .{ .type = .ident, .start = 0, .end = 0, .value = name } };
 }
 
-fn numberValue(n: f64) css.Value {
-    return .{ .token = .{ .type = .number, .start = 0, .end = 0, .number = n, .integer = @floor(n) == n } };
+/// `repr` is what `grammar.serialize` writes: a value without it comes out
+/// empty (CSS-11).
+fn numberValue(comptime n: f64) css.Value {
+    return .{ .token = .{ .type = .number, .start = 0, .end = 0, .number = n, .integer = @floor(n) == n, .repr = std.fmt.comptimePrint("{d}", .{n}) } };
 }
 
-fn percentValue(n: f64) css.Value {
-    return .{ .token = .{ .type = .percentage, .start = 0, .end = 0, .number = n } };
+fn percentValue(comptime n: f64) css.Value {
+    return .{ .token = .{ .type = .percentage, .start = 0, .end = 0, .number = n, .repr = std.fmt.comptimePrint("{d}", .{n}) } };
 }
 
 const comma: css.Value = .{ .token = .{ .type = .comma, .start = 0, .end = 0 } };
@@ -113,7 +115,7 @@ pub fn tags(name: []const u8) ?[]const Property {
     for (pairs) |p| if (std.ascii.eqlIgnoreCase(name, p[0])) return &p[1];
     for (triples) |t| if (std.ascii.eqlIgnoreCase(name, t[0])) return t[1];
     for (others) |o| if (std.ascii.eqlIgnoreCase(name, o[0])) return o[1];
-    if (std.ascii.eqlIgnoreCase(name, "white-space")) return &.{ .white_space, .white_space_collapse, .text_wrap_mode };
+    if (std.ascii.eqlIgnoreCase(name, "white-space")) return &.{ .white_space_collapse, .text_wrap_mode };
     if (std.ascii.eqlIgnoreCase(name, "transition")) return &transition_longhands;
     if (std.ascii.eqlIgnoreCase(name, "animation")) return &animation_longhands;
     if (std.ascii.eqlIgnoreCase(name, "container")) return &.{ .container_name, .container_type };
@@ -416,7 +418,7 @@ pub fn split(a: mem.Allocator, list: *List, name: []const u8, value: []const css
         if (parts.len == 1 and isWide(value[parts[0]])) {
             for (std.enums.values(Property)) |p| {
                 // Neither direction nor the custom properties are reset.
-                if (p == .direction or p == .unicode_bidi or logicalOf(p) != null or p == .white_space_collapse or p == .text_wrap_mode) continue;
+                if (p == .direction or p == .unicode_bidi or logicalOf(p) != null or p == .white_space) continue;
                 try append(a, list, p, one(value, parts[0]), important);
             }
         }
@@ -612,13 +614,29 @@ pub fn split(a: mem.Allocator, list: *List, name: []const u8, value: []const css
     }
 
     if (eql(name, "white-space")) {
-        // The legacy keywords are the property itself; the new ones are two.
-        if (parts.len == 1) {
-            try append(a, list, .white_space, value, important);
+        // A shorthand of `white-space-collapse` and `text-wrap-mode` (CSS Text
+        // 4 §3), so that a longhand before or after it in the cascade loses
+        // or wins by its place, as for any shorthand (CSS-9). The legacy
+        // keywords are values of the two.
+        if (wide(value, parts)) |w| {
+            try append(a, list, .white_space_collapse, w, important);
+            try append(a, list, .text_wrap_mode, w, important);
             return true;
         }
         var collapse: []const css.Value = comptime &.{identValue("collapse")};
         var wrap_: []const css.Value = comptime &.{identValue("wrap")};
+        if (parts.len == 1 and value[parts[0]] == .token and value[parts[0]].token.type == .ident) {
+            const legacy = [_][3][]const u8{
+                .{ "normal", "collapse", "wrap" },   .{ "pre", "preserve", "nowrap" },
+                .{ "pre-wrap", "preserve", "wrap" }, .{ "pre-line", "preserve-breaks", "wrap" },
+                .{ "nowrap", "collapse", "nowrap" }, .{ "break-spaces", "break-spaces", "wrap" },
+            };
+            inline for (legacy) |l| if (eql(value[parts[0]].token.value, l[0])) {
+                try append(a, list, .white_space_collapse, comptime &.{identValue(l[1])}, important);
+                try append(a, list, .text_wrap_mode, comptime &.{identValue(l[2])}, important);
+                return true;
+            };
+        }
         var seen_collapse = false;
         var seen_wrap = false;
         if (parts.len == 0 or parts.len > 3) return true;

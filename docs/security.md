@@ -30,11 +30,16 @@ resolved path, 32 steps of manifest fallback, 131,072 index entries and
 1,000 validation findings, and for one document's blocks: 64 style sheets of
 2 MiB together (the most found in a real book was 291 KB), no more linked
 sheets once 8 MiB have been read, 20,000 selectors, 20 million steps of
-selector matching (after which the book's rules stop applying), 256 bytes for a
-font family name and 512 levels of elements. A sheet over a bound styles
-nothing. The text that style sheets generate (`content`) is 256 KiB for a
-document, charged before it is made, and its scratch memory is given back at
-the end of each element; a marker is 256 bytes.
+selector matching (after which the book's rules stop applying; the work of
+reading rules, `:empty`, `@container` preludes and `var()` values is counted
+in them), 4,096 component values for a `var()` value (counted as a tree, as
+parts of it are shared), 262,144 units for all the custom properties of a
+document (a unit is a value, or sixteen bytes of text), 256 bytes for a font
+family name and 512 levels of elements. The declarations a rule comes to
+(`all` is some three hundred) count against the parser memory above, and a rule
+that would go over it is dropped. A sheet over a bound styles nothing. The text that style sheets generate
+(`content`) is 256 KiB for a document, charged before it is made, and its scratch
+memory is given back at the end of each element; a marker is 256 bytes.
 
 Under the default limits a hostile file can still cost hundreds of megabytes of
 memory and several seconds. Building the timeline of a 31 MB SMIL (about

@@ -798,6 +798,14 @@ pub const Sheets = struct {
         return s.add(bytes, 1);
     }
 
+    /// Charges `bytes` to the memory the book's sheets may take; false, and
+    /// nothing charged, if that would be more than `Limits.max_css_memory`.
+    fn spend(s: *Sheets, bytes: usize) bool {
+        if (s.parsed_bytes + bytes > s.limits.max_css_memory) return false;
+        s.parsed_bytes += bytes;
+        return true;
+    }
+
     fn add(s: *Sheets, bytes: []const u8, origin: u1) error{OutOfMemory}!void {
         // The parse results live as long as the arena, so together they may
         // take twice what one may.
@@ -956,24 +964,30 @@ pub const Sheets = struct {
         // The declarations are the same for each.
         var declared: PageRule = .{};
         const units: Units = .{ .viewport = s.viewport };
-        for (rule.declarations) |d| {
-            if (std.ascii.eqlIgnoreCase(d.name, "size")) {
-                declared.size = pageSize(trim(d.value), units) orelse continue;
-                continue;
-            }
-            var list: std.ArrayList(Declaration) = .empty;
-            try expand(s.a, &list, d, s.viewport, false);
-            for (list.items) |x| {
-                if (x.value.len == 0) continue;
-                const margins = [_]Property{ .margin_top, .margin_right, .margin_bottom, .margin_left };
-                const paddings = [_]Property{ .padding_top, .padding_right, .padding_bottom, .padding_left };
-                for (margins, 0..) |p, i| if (x.property == p) {
-                    declared.margin[i] = values.length(trim(x.value)[0], units);
-                };
-                for (paddings, 0..) |p, i| if (x.property == p) {
-                    declared.padding[i] = values.length(trim(x.value)[0], units);
-                };
-                if (x.property == .background_color) declared.background_color = values.color(trim(x.value)[0]);
+        // Declarations may follow a margin box (CSS Syntax 3 §5.4.4); the parser
+        // keeps those apart, as `nested_declarations` rules (CSS-12).
+        for (0..rule.rules.len + 1) |run| {
+            const written = if (run == 0) rule.declarations else if (rule.rules[run - 1].kind == .nested_declarations) rule.rules[run - 1].declarations else continue;
+            for (written) |d| {
+                if (std.ascii.eqlIgnoreCase(d.name, "size")) {
+                    declared.size = pageSize(trim(d.value), units) orelse continue;
+                    continue;
+                }
+                var list: std.ArrayList(Declaration) = .empty;
+                try expand(s.a, &list, d, s.viewport, false);
+                if (!s.spend(list.items.len * @sizeOf(Declaration))) return;
+                for (list.items) |x| {
+                    if (x.value.len == 0) continue;
+                    const margins = [_]Property{ .margin_top, .margin_right, .margin_bottom, .margin_left };
+                    const paddings = [_]Property{ .padding_top, .padding_right, .padding_bottom, .padding_left };
+                    for (margins, 0..) |p, i| if (x.property == p) {
+                        declared.margin[i] = values.length(trim(x.value)[0], units);
+                    };
+                    for (paddings, 0..) |p, i| if (x.property == p) {
+                        declared.padding[i] = values.length(trim(x.value)[0], units);
+                    };
+                    if (x.property == .background_color) declared.background_color = values.color(trim(x.value)[0]);
+                }
             }
         }
         // The margin boxes: `@top-center { content: counter(page) }` and the like.
@@ -984,7 +998,9 @@ pub const Sheets = struct {
             var declarations: std.ArrayList(Declaration) = .empty;
             for (inner.declarations) |d| {
                 if (isCustom(d.name)) continue;
+                const before = declarations.items.len;
                 try expand(s.a, &declarations, d, s.viewport, false);
+                if (declarations.items.len > before and !s.spend((declarations.items.len - before) * @sizeOf(Declaration))) return;
             }
             if (declarations.items.len == 0 or boxes.items.len >= 16) continue;
             try boxes.append(s.a, .{ .kind = kind, .declarations = declarations.items });
@@ -1139,10 +1155,19 @@ pub const Sheets = struct {
     fn addStyle(s: *Sheets, selectors: []const selector.Selector, written: []const css.Declaration, place: Place) error{OutOfMemory}!void {
         var custom: std.ArrayList(CustomDeclaration) = .empty;
         var declarations: std.ArrayList(Declaration) = .empty;
+        var charged: usize = 0;
         for (written) |d| {
             if (isCustom(d.name)) {
                 try custom.append(s.a, .{ .name = d.name, .value = trim(d.value), .important = d.important });
             } else try expand(s.a, &declarations, d, s.viewport, false);
+            // `all` becomes some three hundred declarations, so what is kept
+            // is not in proportion to what was written (CSS-3): it is charged
+            // to the parser's memory, and the rule is dropped once that is
+            // spent.
+            if (declarations.items.len > charged) {
+                if (!s.spend((declarations.items.len - charged) * @sizeOf(Declaration))) return;
+                charged = declarations.items.len;
+            }
         }
         if (declarations.items.len == 0 and custom.items.len == 0) return;
         for (selectors) |sel| {
@@ -1282,6 +1307,9 @@ pub const Sheets = struct {
     /// makes the whole unknown, as no container is then chosen.
     fn containerQuery(s: *Sheets, temp: mem.Allocator, list: []const css.Value, custom: ?*const Custom, kind: enum { container, style }, depth: u32) error{OutOfMemory}!?bool {
         if (depth > max_rule_nesting or s.steps == 0) return null;
+        // Read once per element the rule may apply to: charged by its length,
+        // or a long prelude costs without limit (CSS-2).
+        s.steps -|= list.len;
         var parts: std.ArrayList(css.Value) = .empty;
         for (list) |v| if (!isSpace(v)) try parts.append(temp, v);
         const items = parts.items;
@@ -1341,7 +1369,8 @@ pub const Sheets = struct {
             return if (std.ascii.eqlIgnoreCase(k, "initial")) have == null else null;
         };
         var want: std.ArrayList(css.Value) = .empty;
-        if (!try s.substitute(temp, &want, rest, .{ .inherited = custom }, 0)) return false;
+        var size: usize = 0;
+        if (!try s.substitute(temp, &want, rest, .{ .inherited = custom }, 0, &size)) return false;
         return sameValues(have orelse return false, want.items);
     }
 
@@ -1504,8 +1533,14 @@ pub const Sheets = struct {
         }
         for (shorthand.logical) |l| {
             const written = cascade.winners[@backingInt(l.tag)];
+            const physical = shorthand.physical(l, mode, rtl);
+            // `revert` goes to what the default sheet says, which it may say
+            // with the logical property (`margin-block`) (CSS-13).
+            const given = cascade.defaults[@backingInt(l.tag)];
+            const reverted = &cascade.defaults[@backingInt(physical)];
+            if (given.value != null and (reverted.value == null or given.weight > reverted.weight)) reverted.* = given;
             if (written.value == null) continue;
-            const target = &cascade.winners[@backingInt(shorthand.physical(l, mode, rtl))];
+            const target = &cascade.winners[@backingInt(physical)];
             if (target.value == null or written.weight > target.weight) {
                 target.* = written;
                 target.logical = l.tag;
@@ -1523,10 +1558,10 @@ pub const Sheets = struct {
         }
         // These may point into a parse that ends with this call.
         if (out.font_family.ptr != parent.font_family.ptr) out.font_family = try s.keep(out.font_family);
-        if (out.page.ptr != parent.page.ptr and out.page.len != 0) out.page = try s.keep(out.page[0..@min(out.page.len, max_family)]);
+        if (out.page.ptr != parent.page.ptr and out.page.len != 0) out.page = try s.keep(layout.grammar.utf8Prefix(out.page, max_family));
         const string = &out.typography.list_style_string;
         if (string.ptr != parent.typography.list_style_string.ptr) {
-            string.* = try s.keep(string.*[0..@min(string.len, max_family)]);
+            string.* = try s.keep(layout.grammar.utf8Prefix(string.*, max_family));
         }
         inline for ([_]Property{ .quotes, .content, .counter_reset, .counter_set, .counter_increment }) |property| {
             const field = &@field(out, @tagName(property));
@@ -1541,10 +1576,7 @@ pub const Sheets = struct {
     /// A copy that lasts, from the budget the custom properties have; null
     /// once that is spent.
     fn hold(s: *Sheets, list: []const css.Value) error{OutOfMemory}!?[]const css.Value {
-        var cost = count(list);
-        for (list) |v| {
-            if (v == .token) cost += v.token.value.len / 16;
-        }
+        const cost = weigh(list, max_custom_values + 1);
         if (cost > s.custom_values) {
             s.custom_values = 0;
             return null;
@@ -1582,7 +1614,8 @@ pub const Sheets = struct {
         };
         const name = winner.pending orelse return value;
         var filled: std.ArrayList(css.Value) = .empty;
-        if (!try s.substitute(temp, &filled, value, .{ .inherited = custom }, 0)) return unset;
+        var size: usize = 0;
+        if (!try s.substitute(temp, &filled, value, .{ .inherited = custom }, 0, &size)) return unset;
         var declarations: std.ArrayList(Declaration) = .empty;
         try expand(temp, &declarations, .{ .name = name, .value = filled.items, .important = false }, s.viewport, false);
         const wanted = winner.logical orelse property;
@@ -1611,7 +1644,8 @@ pub const Sheets = struct {
                 if (!std.ascii.eqlIgnoreCase(wide.?, "initial")) result = try s.find(temp, name, .{ .inherited = lookup.inherited }, depth);
             } else {
                 var filled: std.ArrayList(css.Value) = .empty;
-                if (try s.substitute(temp, &filled, w.value, lookup, depth + 1)) result = filled.items;
+                var size: usize = 0;
+                if (try s.substitute(temp, &filled, w.value, lookup, depth + 1, &size)) result = filled.items;
             }
             // `own` does not grow while it is being resolved.
             w.state = .done;
@@ -1627,14 +1661,21 @@ pub const Sheets = struct {
     }
 
     /// Appends `list` with every `var()` filled in. False if one has neither a
-    /// value nor a fallback, or the result is too large.
-    fn substitute(s: *Sheets, temp: mem.Allocator, out: *std.ArrayList(css.Value), list: []const css.Value, lookup: Lookup, depth: u32) error{OutOfMemory}!bool {
+    /// value nor a fallback, or the result is too large. `size` counts the
+    /// component values the result has, those inside groups too: a value
+    /// found by `find` is shared, so it counts as a tree (CSS-1: sixteen
+    /// copies of a value that has sixteen copies of another come to a tree
+    /// no list length shows), and counts against `steps` as well.
+    fn substitute(s: *Sheets, temp: mem.Allocator, out: *std.ArrayList(css.Value), list: []const css.Value, lookup: Lookup, depth: u32, size: *usize) error{OutOfMemory}!bool {
         if (depth > max_var_depth) return false;
         for (list) |v| {
-            if (out.items.len >= max_substitution or s.steps == 0) return false;
+            if (size.* >= max_substitution or s.steps == 0) return false;
             s.steps -= 1;
             switch (v) {
-                .token => try out.append(temp, v),
+                .token => {
+                    size.* += 1;
+                    try out.append(temp, v);
+                },
                 .group => |g| if (g.open == .function and std.ascii.eqlIgnoreCase(g.name, "var")) {
                     var i: usize = 0;
                     while (i < g.values.len and isSpace(g.values[i])) i += 1;
@@ -1648,13 +1689,16 @@ pub const Sheets = struct {
                         break :blk trim(g.values[i + 1 ..]);
                     };
                     if (try s.find(temp, name, lookup, depth)) |found| {
-                        if (out.items.len + found.len > max_substitution) return false;
-                        s.steps -|= found.len;
+                        const n = count(found, max_substitution + 1);
+                        if (size.* + n > max_substitution) return false;
+                        size.* += n;
+                        s.steps -|= n;
                         try out.appendSlice(temp, found);
-                    } else if (!try s.substitute(temp, out, fallback orelse return false, lookup, depth + 1)) return false;
+                    } else if (!try s.substitute(temp, out, fallback orelse return false, lookup, depth + 1, size)) return false;
                 } else {
+                    size.* += 1;
                     var inner: std.ArrayList(css.Value) = .empty;
-                    if (!try s.substitute(temp, &inner, g.values, lookup, depth + 1)) return false;
+                    if (!try s.substitute(temp, &inner, g.values, lookup, depth + 1, size)) return false;
                     const group = try temp.create(css.Group);
                     group.* = .{ .open = g.open, .name = g.name, .values = inner.items };
                     try out.append(temp, .{ .group = group });
@@ -1671,7 +1715,7 @@ pub const Sheets = struct {
         for (own.keys()) |name| {
             const result = try s.find(temp, name, .{ .own = own, .inherited = inherited }, 0);
             // Past the budget, the rest are as if never written.
-            const cost = 1 + if (result) |r| count(r) else 0;
+            const cost = 1 + name.len / 16 + if (result) |r| weigh(r, max_custom_values + 1) else 0;
             if (cost > s.custom_values) {
                 s.custom_values = 0;
                 break;
@@ -1687,9 +1731,14 @@ pub const Sheets = struct {
         for (found.items) |n| {
             // The default sheet is small and always applies.
             const rule = &s.rules.items[n];
+            // Its rules come first in every list. A rule is charged for being
+            // looked at, those for a pseudo-element the element is not styled
+            // as too (CSS-16).
+            if (rule.origin == 1) {
+                if (s.steps == 0) return;
+                s.steps -= 1;
+            }
             if (rule.selector.pseudo != cascade.pseudo) continue;
-            // Its rules come first in every list.
-            if (rule.origin == 1 and s.steps == 0) return;
             var unlimited: u64 = 1 << 20;
             const steps = if (rule.origin == 0) &unlimited else &s.steps;
             if (!selector.matches(rule.selector, node, steps, temp)) continue;
@@ -1837,13 +1886,63 @@ fn hasVar(list: []const css.Value, depth: u32) bool {
     return false;
 }
 
-/// How many component values there are, those inside groups included.
-fn count(list: []const css.Value) usize {
+/// How many component values there are, those inside groups included, or
+/// `cap` if there are more. Groups are shared between values (`var()` fills
+/// in the same one many times), so what is counted is the tree, and counting
+/// stops at `cap` instead of walking it all.
+fn count(list: []const css.Value, cap: usize) usize {
     var n: usize = list.len;
-    for (list) |v| if (v == .group) {
-        n += count(v.group.values);
+    for (list) |v| {
+        if (n >= cap) return cap;
+        if (v == .group) n += count(v.group.values, cap - n);
+    }
+    return @min(n, cap);
+}
+
+/// `font-weight: bolder` of an inherited weight (CSS Fonts 4 §2.2.1).
+fn bolder(w: u16) u16 {
+    if (w < 350) return 400;
+    if (w < 550) return 700;
+    // From 900 up there is no change.
+    return @max(w, 900);
+}
+
+/// `font-weight: lighter` of an inherited weight (CSS Fonts 4 §2.2.1).
+fn lighter(w: u16) u16 {
+    if (w < 100) return w;
+    if (w < 550) return 100;
+    if (w < 750) return 400;
+    return 700;
+}
+
+test "bolder and lighter follow the table of CSS Fonts 4 section 2.2.1" {
+    const testing = std.testing;
+    const cases = [_][3]u16{
+        .{ 1, 400, 1 },     .{ 99, 400, 99 },     .{ 100, 400, 100 }, .{ 349, 400, 100 },
+        .{ 350, 700, 100 }, .{ 400, 700, 100 },   .{ 549, 700, 100 }, .{ 550, 900, 400 },
+        .{ 700, 900, 400 }, .{ 749, 900, 400 },   .{ 750, 900, 700 }, .{ 899, 900, 700 },
+        .{ 900, 900, 700 }, .{ 1000, 1000, 700 },
     };
-    return n;
+    for (cases) |c| {
+        try testing.expectEqual(c[1], bolder(c[0]));
+        try testing.expectEqual(c[2], lighter(c[0]));
+    }
+}
+
+/// What keeping a copy of `list` costs from the budget of the custom
+/// properties: a unit per component value and one for each sixteen bytes of
+/// text in them (CSS-14: a long string is copied for every element), or `cap`.
+fn weigh(list: []const css.Value, cap: usize) usize {
+    var n: usize = 0;
+    for (list) |v| {
+        if (n >= cap) return cap;
+        n += 1;
+        switch (v) {
+            .token => |t| n += t.value.len / 16,
+            .group => |g| n += weigh(g.values, cap - @min(n, cap)) + g.name.len / 16,
+        }
+    }
+    return @min(n, cap);
 }
 
 /// Values that outlive the parse they came from.
@@ -1859,6 +1958,9 @@ fn copy(a: mem.Allocator, list: []const css.Value) error{OutOfMemory}![]const cs
         .token => |t| {
             var token = t;
             token.value = try a.dupe(u8, t.value);
+            // The text of a number points into the parse too (CSS-6): left
+            // as it was, it is read after the style attribute's parse is gone.
+            token.repr = try a.dupe(u8, t.repr);
             to.* = .{ .token = token };
         },
         .group => |g| {
@@ -2125,12 +2227,18 @@ fn isWide(k: []const u8) bool {
     return eqlAny(k, &.{ "inherit", "initial", "unset" });
 }
 
+/// The CSS-wide keywords a shorthand passes on to each of its longhands;
+/// `revert` among them (CSS-18).
+fn isWideOrRevert(k: []const u8) bool {
+    return isWide(k) or eqlAny(k, &.{ "revert", "revert-layer" });
+}
+
 /// `line || style || colour || thickness`. One part that is none of these, and
 /// the whole declaration is ignored.
 fn decorationShorthand(a: mem.Allocator, list: *std.ArrayList(Declaration), value: []const css.Value, parts: []const usize, important: bool) error{OutOfMemory}!void {
     const longhands = [_]Property{ .decoration_line, .decoration_style, .decoration_color, .decoration_thickness };
     var each: [longhands.len][]const css.Value = @splat(initial_value);
-    if (parts.len == 1 and keyword(value[parts[0]]) != null and isWide(keyword(value[parts[0]]).?)) {
+    if (parts.len == 1 and keyword(value[parts[0]]) != null and isWideOrRevert(keyword(value[parts[0]]).?)) {
         each = @splat(value);
     } else {
         // Where the run of words naming lines begins and ends.
@@ -2167,7 +2275,7 @@ fn decorationShorthand(a: mem.Allocator, list: *std.ArrayList(Declaration), valu
 /// width, style, colour for each side.
 fn borderShorthand(a: mem.Allocator, list: *std.ArrayList(Declaration), longhands: []const Property, value: []const css.Value, parts: []const usize, important: bool) error{OutOfMemory}!void {
     var each: [3][]const css.Value = @splat(initial_value);
-    if (parts.len == 1 and keyword(value[parts[0]]) != null and isWide(keyword(value[parts[0]]).?)) {
+    if (parts.len == 1 and keyword(value[parts[0]]) != null and isWideOrRevert(keyword(value[parts[0]]).?)) {
         each = @splat(value);
     } else {
         var seen: [3]bool = @splat(false);
@@ -2191,7 +2299,7 @@ fn borderShorthand(a: mem.Allocator, list: *std.ArrayList(Declaration), longhand
 
 /// `text-emphasis`.
 fn otherShorthand(a: mem.Allocator, list: *std.ArrayList(Declaration), value: []const css.Value, parts: []const usize, important: bool) error{OutOfMemory}!void {
-    const wide = parts.len == 1 and keyword(value[parts[0]]) != null and isWide(keyword(value[parts[0]]).?);
+    const wide = parts.len == 1 and keyword(value[parts[0]]) != null and isWideOrRevert(keyword(value[parts[0]]).?);
     const add = struct {
         fn one(al: mem.Allocator, out: *std.ArrayList(Declaration), property: Property, part: []const css.Value, flag: bool) error{OutOfMemory}!void {
             return out.append(al, .{ .property = property, .value = part, .important = flag });
@@ -2452,8 +2560,8 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
         .font_weight => if (keyword(v)) |k| {
             if (std.ascii.eqlIgnoreCase(k, "normal")) out.font_weight = 400;
             if (std.ascii.eqlIgnoreCase(k, "bold")) out.font_weight = 700;
-            if (std.ascii.eqlIgnoreCase(k, "bolder")) out.font_weight = if (parent.font_weight < 600) 700 else 900;
-            if (std.ascii.eqlIgnoreCase(k, "lighter")) out.font_weight = if (parent.font_weight > 500) 400 else 100;
+            if (std.ascii.eqlIgnoreCase(k, "bolder")) out.font_weight = bolder(parent.font_weight);
+            if (std.ascii.eqlIgnoreCase(k, "lighter")) out.font_weight = lighter(parent.font_weight);
         } else if (values.number(v, units)) |n| {
             if (!std.math.isNan(n)) out.font_weight = @intFromFloat(std.math.clamp(n, 1, 1000));
         },
@@ -2479,8 +2587,14 @@ fn set(out: *Computed, property: Property, value: []const css.Value, parent: Com
             if (std.ascii.eqlIgnoreCase(k, "justify-all")) out.text_align = .justify;
             if (std.ascii.eqlIgnoreCase(k, "match-parent")) out.text_align = parent.text_align;
         },
-        .text_indent => if (values.length(v, units)) |l| {
-            out.text_indent = l;
+        // `hanging` and `each-line` may come before or after the length; they
+        // are not applied (the first line is indented as usual) but do not
+        // make the length unread (CSS-18).
+        .text_indent => for (value) |part| {
+            if (values.length(part, units)) |l| {
+                out.text_indent = l;
+                break;
+            }
         },
         .white_space => if (keyword(v)) |k| {
             if (eqlAny(k, &.{ "normal", "nowrap", "pre", "pre-wrap", "pre-line", "break-spaces" })) {

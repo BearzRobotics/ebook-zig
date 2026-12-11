@@ -36,7 +36,9 @@ fields.
 
 On `main`, after rc.8 (unreleased): CB7 and CBT comics (decision 0011).
 Consumers with exhaustive switches must handle `Format.cb7` and `.cbt`;
-`Limits.max_solid_cache` is new.
+`Limits.max_solid_cache` is new. Comic pages with unsafe names (`/001.jpg`, as
+real CBZ files have) were listed but unreadable before this; rc.8 and earlier
+have that fault.
 
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.
@@ -52,7 +54,7 @@ No format is complete in the sense of SPEC §13.
 ## Unverified
 
 Plain-text PalmDOC has only constructed test data; HUFF/CDIC has one real book
-(libmobi's). There is one DAISY 3 sample. Only Linux x86-64 has been tried. The security review was done
+(libmobi's). DAISY 3 with audio has one sample. Only Linux x86-64 has been tried. The security review was done
 by a model, not a person.
 
 ## Elsewhere

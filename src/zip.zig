@@ -601,6 +601,27 @@ pub fn checkName(name: []const u8) ?NameProblem {
     return null;
 }
 
+/// A safe relative path for an entry that is only listed and read, never
+/// written: `name` itself, or without a leading `/` or `./` and with `/` for
+/// `\`, or else `entry<number>` with the same extension. `a` should be an
+/// arena; the result may be `name`.
+pub fn safeName(a: mem.Allocator, name: []const u8, number: u64) mem.Allocator.Error![]const u8 {
+    if (checkName(name) == null and !mem.startsWith(u8, name, "./")) return name;
+    var rest = name;
+    if (mem.indexOfScalar(u8, rest, '\\') != null) {
+        const turned = try a.dupe(u8, rest);
+        mem.replaceScalar(u8, turned, '\\', '/');
+        rest = turned;
+    }
+    while (mem.startsWith(u8, rest, "/") or mem.startsWith(u8, rest, "./")) {
+        rest = rest[mem.indexOfScalar(u8, rest, '/').? + 1 ..];
+    }
+    if (checkName(rest) == null) return rest;
+    var extension = std.fs.path.extension(name);
+    if (extension.len > 8 or checkName(extension) != null) extension = "";
+    return std.fmt.allocPrint(a, "entry{d}{s}", .{ number, extension });
+}
+
 fn directoryError(diag: ?*Diagnostic, err: anyerror) Error {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     Diagnostic.report(diag, .directory_unreadable, "", null);

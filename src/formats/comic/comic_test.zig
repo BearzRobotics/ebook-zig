@@ -317,3 +317,23 @@ test "CB7 and CBT under allocation failure" {
         }.run, .{file});
     }
 }
+
+// Real CBZ files name their pages `/001.jpg`; Windows tools write `a\\1.jpg`.
+test "page names that are not safe paths" {
+    const gpa = testing.allocator;
+    const file = try ebook.zip.testArchive(&.{
+        .{ .name = "/002.jpg", .data = "two" },
+        .{ .name = "dir\\010.jpg", .data = "three" },
+        .{ .name = "/001.jpg", .data = "one" },
+        .{ .name = "../zz.jpg", .data = "four" },
+    });
+    defer gpa.free(file);
+    var p = try Publication.open(gpa, file, .{}, null);
+    defer p.deinit();
+    for ([_][]const u8{ "001.jpg", "002.jpg", "dir/010.jpg", "entry3.jpg" }, [_][]const u8{ "one", "two", "three", "four" }, 0..) |path, data, i| {
+        try testing.expectEqualStrings(path, p.resources[i].path);
+        const picture = try p.read(gpa, @intCast(i), null);
+        defer gpa.free(picture);
+        try testing.expectEqualStrings(data, picture);
+    }
+}

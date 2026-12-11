@@ -166,11 +166,8 @@ pub const Archive = struct {
             const raw = c.archive_entry_pathname_utf8(entry) orelse c.archive_entry_pathname(entry);
             var name: []const u8 = if (raw) |r| mem.span(r) else "";
             if (name.len > limits.max_name_bytes) return fail(diag, .limit_name_bytes, "", error.LimitExceeded);
-            if (name.len == 0 or zip.checkName(name) != null) {
-                var extension = std.fs.path.extension(name);
-                if (extension.len > 8 or !std.unicode.utf8ValidateSlice(extension)) extension = "";
-                name = try std.fmt.allocPrint(a, "entry{d}{s}", .{ ordinal, extension });
-            } else name = try a.dupe(u8, name);
+            // libarchive's string lasts only until the next header.
+            name = try zip.safeName(a, try a.dupe(u8, name), ordinal);
             try entries.append(a, .{
                 .name = name,
                 .size = @intCast(@max(c.archive_entry_size(entry), 0)),

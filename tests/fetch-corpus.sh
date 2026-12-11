@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception
 # Downloads the public test corpus into tests/corpus/ (ignored by git). Sources
 # and licenses are listed in tests/corpus/README.md.
-#   tests/fetch-corpus.sh [gutenberg|idpf|w3c|epubcheck|daisy|libmobi ...]   (default: all)
+#   tests/fetch-corpus.sh [gutenberg|idpf|w3c|epubcheck|daisy|libmobi|comics|
+#                          sevenz|daisy3|fb2books ...]   (default: all)
 # Needs rsync, curl, jq, git and zip. Re-running skips what is already there.
 set -eu
 corpus=$(cd "$(dirname "$0")/corpus" && pwd)
@@ -94,7 +95,67 @@ libmobi() {
   done
 }
 
-[ $# -gt 0 ] || set -- gutenberg idpf w3c epubcheck daisy libmobi
+# A file of an Internet Archive item, one at a time with a pause. The name is
+# percent-encoded by hand: these hold spaces, brackets and `&`.
+ia() { # ITEM NAME DIRECTORY
+  url=$(jq -rn --arg i "$1" --arg n "$2" '"https://archive.org/download/\($i)/\($n | split("/") | map(@uri) | join("/"))"')
+  [ -s "$3/${2##*/}" ] || { get "$url" "$3/${2##*/}" && sleep 2; }
+}
+
+# Comics: public-domain scans, openly published webcomics, and two comics each
+# offered by one uploader as CBR, CBZ (and CBT), to compare the readers.
+comics() {
+  d=$public/comics
+  mkdir -p "$d"
+  ia samandmax_webcomic 'clear & flat.cbt' "$d"
+  ia samandmax_webcomic 'flat only.cbt' "$d"
+  for e in cbr cbt cbz; do ia kipo_comic "jpg.$e" "$d"; done
+  ia hank_test_item_2 manual.cbt "$d"
+  for e in cbr cbz; do ia MiseryDepot "MiseryDepot2008papyrusComics.$e" "$d"; done
+  ia mother-earth 'Mother Earth v02n04 (1907-06) (-covers Harvard DSR).cbr' "$d"
+  ia spot-v-01n-02-1940-10.-country-press-darwination-mc-coy-ia 'Spot v01n02 1940-10.Country Press (Darwination-McCoy-IA).cbr' "$d"
+  ia Top-notchMagazineFebruay1st1912 tn1912021.cbz "$d"
+  for n in 01 02 03; do ia peppercarrot-en "peppercarrot_episode$n.cbz" "$d"; done
+  # These two keep their files in Git LFS.
+  lfs=https://media.githubusercontent.com/media
+  for f in bobby_make_believe_sample.cb7 bobby_make_believe_sample_dir.cb7; do
+    get "$lfs/BriceCroix/cbx-converter/e94f9e572cf9065380fbc3f983345980f62a6bbf/tests/assets/$f" "$d/$f"
+  done
+  get "$lfs/frcooper/cbrXz/35fc2d5e58da5fc40a07ba68d1b28703f4a1cd38/tests/fixtures/testfile.cb7" "$d/testfile.cb7"
+}
+
+# py7zr's test archives (LGPL-2.1): every method and many ways of being broken.
+sevenz() {
+  mkdir -p "$public/sevenz"
+  git clone -q --depth 1 https://github.com/miurahr/py7zr "$work/py7zr"
+  find "$work/py7zr/tests/data" -maxdepth 1 -type f -name '*.7z' -exec cp {} "$public/sevenz/" \;
+}
+
+# DAISY 3 text books of public-domain works at the Internet Archive.
+daisy3() {
+  d=$public/daisy3
+  mkdir -p "$d"
+  ia ataleoftwocities00098gut old/2city12p_daisy.zip "$d"
+  for p in mothersremedies17439gut:17439-doc thebrotherskaram28054gut:28054-pdf \
+    simplesabotagefi26184gut:26184-images daemonologie25929gut:25929-pdf \
+    relativitythespe30155gut:30155-doc thefoundationsof17384gut:17384-pdf; do
+    ia "${p%:*}" "${p#*:}_daisy.zip" "$d"
+  done
+  for i in goodytwoshoes00newyiala meditationsofmar00marc newtonspmathema00newtrich \
+    dictionaryhindus00shak toietmoi009014mbp; do
+    ia "$i" "${i}_daisy.zip" "$d"
+  done
+}
+
+# Whole FictionBook books: a calibre conversion and a long Russian magazine.
+fb2books() {
+  mkdir -p "$public/fb2books"
+  gh=https://raw.githubusercontent.com
+  get "$gh/jyliuu/rinky/01777153f7ce4da5458936eaf7653a6565dab79d/testdata/formats/alice-calibre.fb2" "$public/fb2books/alice-calibre.fb2"
+  get "$gh/gr0grig/hacking_books_ru/d0821bed3c35d95d59b9e3906c5e891319d7e175/phrack/Phrack_RU_issue_004.fb2" "$public/fb2books/Phrack_RU_issue_004.fb2"
+}
+
+[ $# -gt 0 ] || set -- gutenberg idpf w3c epubcheck daisy libmobi comics sevenz daisy3 fb2books
 for source in "$@"; do
   echo "fetching $source"
   "$source"

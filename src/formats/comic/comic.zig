@@ -152,7 +152,13 @@ pub const Container = union(enum) {
     /// The bytes of the entry at `index`, which the caller frees.
     fn read(c: *Container, gpa: mem.Allocator, index: u32, diag: ?*Diagnostic) Error![]u8 {
         return switch (c.*) {
-            .zip => |*z| z.read(gpa, &z.entries[index], diag),
+            .zip => |*z| blk: {
+                var entry = z.entries[index];
+                // Nothing is written to disk, and the page has a safe name:
+                // an odd one in the archive need not hide the picture.
+                entry.name_problem = null;
+                break :blk z.read(gpa, &entry, diag);
+            },
             inline .rar, .sevenz, .tar => |*r| r.read(gpa, &r.entries[index], diag),
         };
     }
@@ -203,9 +209,11 @@ pub const Book = struct {
         var pages: std.ArrayList(Page) = .empty;
         var info_entry: ?Page = null;
         for (0..owned.count()) |index| {
-            const name = owned.name(index);
-            // A ZIP also lists directories; the RAR reader leaves them out.
-            if (mem.endsWith(u8, name, "/") or isClutter(name)) continue;
+            const raw = owned.name(index);
+            // A ZIP also lists directories; the other readers leave them out.
+            if (mem.endsWith(u8, raw, "/")) continue;
+            const name = try zip.safeName(a, raw, index);
+            if (isClutter(name)) continue;
             const found: Page = .{ .name = name, .index = @intCast(index) };
             if (std.ascii.eqlIgnoreCase(std.fs.path.basenamePosix(name), "ComicInfo.xml")) info_entry = found;
             if (imageType(name) == null) continue;

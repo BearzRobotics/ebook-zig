@@ -161,6 +161,8 @@ const id = struct {
 };
 
 fn methodOf(coder: []const u8) Method {
+    // Copy may be written with no identifier at all.
+    if (coder.len == 0) return .copy;
     const known = [_]struct { []const u8, Method }{
         .{ "\x00", .copy },                  .{ "\x21", .lzma2 },
         .{ "\x03\x01\x01", .lzma },          .{ "\x04\x01\x08", .deflate },
@@ -541,11 +543,8 @@ pub const Archive = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => "",
             };
-            if (name.len == 0 or name.len > limits.max_name_bytes or zip.checkName(name) != null) {
-                var extension = std.fs.path.extension(name);
-                if (extension.len > 8) extension = "";
-                name = try std.fmt.allocPrint(a, "entry{d}{s}", .{ number, extension });
-            }
+            if (name.len > limits.max_name_bytes) name = "";
+            name = try zip.safeName(a, name, number);
             try entries.append(a, .{
                 .name = name,
                 .size = p.size,
@@ -680,6 +679,11 @@ fn testNumber(gpa: mem.Allocator, out: *std.ArrayList(u8), value: usize) !void {
 }
 
 const testing = std.testing;
+
+test "a coder with no identifier is Copy" {
+    try testing.expectEqual(Method.copy, methodOf(""));
+    try testing.expectEqual(Method.copy, methodOf("\x00"));
+}
 
 test "a block read far in is decompressed once and kept, within its limit" {
     const gpa = testing.allocator;

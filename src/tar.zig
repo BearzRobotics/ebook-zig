@@ -152,14 +152,8 @@ pub const Archive = struct {
                     };
                     // The old form of a directory.
                     if (mem.endsWith(u8, name, "/")) continue;
-                    // `tar cf x.tar .` writes names like `./a`.
-                    while (mem.startsWith(u8, name, "./")) name = name[2..];
                     if (name.len > limits.max_name_bytes) return fail(diag, .limit_name_bytes, error.LimitExceeded);
-                    if (name.len == 0 or zip.checkName(name) != null) {
-                        var extension = std.fs.path.extension(name);
-                        if (extension.len > 8 or !std.unicode.utf8ValidateSlice(extension)) extension = "";
-                        name = try std.fmt.allocPrint(a, "entry{d}{s}", .{ headers - 1, extension });
-                    }
+                    name = try zip.safeName(a, name, headers - 1);
                     try entries.append(a, .{ .name = name, .data = data });
                 },
             }

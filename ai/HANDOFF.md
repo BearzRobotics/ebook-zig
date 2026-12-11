@@ -1,4 +1,4 @@
-# ebook-zig handoff (2026-12-09)
+# ebook-zig handoff (2026-12-10)
 
 Read `ai/AGENT.md`, `ai/AGENTS.md`, `ai/SPEC.md`, then this file.
 `docs/standards.md` is the coverage matrix; `docs/architecture.md` the module
@@ -6,7 +6,7 @@ map; `docs/roadmap.md` what is next.
 
 ## State
 
-0.1.0-rc.7 is a GitHub pre-release on `main`, made for dkde's PDF reader and
+0.1.0-rc.8 is a GitHub pre-release on `main`, made for dkde's PDF reader and
 util-terminal's document viewer. rc.2 added `Publication.cover`, `resolve` and
 `blocks` with basic styling (decision 0007); rc.3 added notes, table cells,
 direction and language; rc.4 the fixes from a second security review (its
@@ -27,6 +27,13 @@ KF8 fixes. Consumers must note: `style.Length` has a `mixed` case,
 text, markers, decorations, typography). Both consumers pin the release
 pdfrender-zig uses, so pdfrender-zig moves first.
 
+rc.8 adds `@container` style queries, the mask properties, data navigation and
+region-based `nav` checks, and the fixes found by comparing computed styles with
+Chrome 158. The most important: `white-space: pre-wrap` followed by
+`-moz-pre-wrap` collapsed preformatted white space (rc.5 to rc.7 have this).
+Consumers must note: default margins are logical, and `style.Box` has `mask_*`
+fields.
+
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.
 
@@ -34,7 +41,7 @@ No format is complete in the sense of SPEC §13.
 
 ## Waiting for the maintainer
 
-- Bugs from dkde and util-terminal as they move to rc.7.
+- Bugs from dkde and util-terminal.
 - Standard Ebooks is not in the test corpus: its robots.txt bars Claude.
 - No HTML parser; lexbor and Gumbo are Apache-2.0 and need an explicit yes.
 

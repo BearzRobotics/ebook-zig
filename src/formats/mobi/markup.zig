@@ -21,7 +21,9 @@
 //! - `mbp:*` tags (page breaks, sections) become `div class="mbp-..."`;
 //!   `idx:*` and other prefixed tags become `span class="..."`.
 //! - `<head>` is dropped except `<guide><reference>`, which is returned as
-//!   `Xhtml.guide`; `<html>` and `<body>` are replaced by this module's own.
+//!   `Xhtml.guide`; `<html>` and `<body>` are replaced by this module's own. A
+//!   head that is not closed ends at `<body>`, at an element that a head
+//!   cannot hold or at text, as in HTML (`Stats.unclosed_head`).
 //! - Text is converted to UTF-8 from UTF-8 or windows-1252. Named entities
 //!   are the XHTML set; an unknown `&name;` is kept as literal text. Bytes
 //!   that cannot be valid XML (bad UTF-8, control characters) are replaced
@@ -62,6 +64,12 @@ pub const Stats = struct {
     filepos_past_end: u32 = 0,
     /// Elements nested deeper than the limit, written as empty elements instead.
     depth_clamped: u32 = 0,
+    /// A `<head>` that was never closed; the first element or text that
+    /// cannot belong to a head ended it, as in HTML.
+    unclosed_head: u32 = 0,
+    /// A byte offset that fell inside a character or entity; the anchor was
+    /// moved to the end of it.
+    split_positions: u32 = 0,
 };
 
 pub const Xhtml = struct {
@@ -80,6 +88,29 @@ pub const Xhtml = struct {
 };
 
 const void_elements = [_][]const u8{ "br", "hr", "img", "meta", "link", "input", "col", "area", "base", "param", "wbr", "embed", "source", "track", "basefont", "frame", "isindex" };
+
+/// Elements a head may hold; any other start tag, or text, ends a head that
+/// was not closed.
+fn isHeadElement(name: []const u8) bool {
+    for ([_][]const u8{ "title", "meta", "link", "style", "script", "base", "basefont", "noscript", "template" }) |h| {
+        if (mem.eql(u8, h, name)) return true;
+    }
+    return isMetadata(name);
+}
+
+/// The Open eBook (OEB 1.x) metadata that Mobipocket books carry in their
+/// head: `<metadata>`, `<dc-metadata>`, `<x-metadata>` and `<dc:Title>`, ...
+fn isMetadata(name: []const u8) bool {
+    return mem.endsWith(u8, name, "metadata") or mem.startsWith(u8, name, "dc:") or mem.startsWith(u8, name, "dc-");
+}
+
+/// Head elements whose content is text that is not for the reader.
+fn isHeadText(name: []const u8) bool {
+    for ([_][]const u8{ "title", "style", "script", "noscript", "template" }) |h| {
+        if (mem.eql(u8, h, name)) return true;
+    }
+    return isMetadata(name);
+}
 
 fn isVoid(name: []const u8) bool {
     for (void_elements) |v| if (mem.eql(u8, v, name)) return true;
@@ -122,7 +153,12 @@ const Lexer = struct {
         }
         const c = t[start + 1];
         if (c == '!' or c == '?') {
-            if (mem.startsWith(u8, t[start..], "<!--")) {
+            if (mem.startsWith(u8, t[start..], "<!-->")) {
+                // An empty comment (HTML Standard, "abrupt closing of empty comment").
+                l.pos = start + 5;
+            } else if (mem.startsWith(u8, t[start..], "<!--->")) {
+                l.pos = start + 6;
+            } else if (mem.startsWith(u8, t[start..], "<!--")) {
                 l.pos = if (mem.indexOfPos(u8, t, start + 4, "-->")) |e| e + 3 else t.len;
             } else l.pos = if (mem.indexOfScalarPos(u8, t, start + 2, '>')) |e| e + 1 else t.len;
             return .{ .skipped = start };
@@ -176,7 +212,8 @@ const Lexer = struct {
                     i = if (close) |c2| c2 + 1 else v_end;
                 } else {
                     const v_start = i;
-                    while (i < t.len and !isSpace(t[i]) and t[i] != '>') i += 1;
+                    // `<br clear=all/>`: the slash that closes the tag is not the value's.
+                    while (i < t.len and !isSpace(t[i]) and t[i] != '>' and !(t[i] == '/' and i + 1 < t.len and t[i + 1] == '>')) i += 1;
                     value = t[v_start..i];
                 }
             }
@@ -187,6 +224,12 @@ const Lexer = struct {
         return .{ .start = .{ .start = start, .name = name, .self_closing = self_closing } };
     }
 };
+
+/// A UTF-8 byte order mark is not text, in either character set. Positions
+/// still count it, so the lexer starts after it instead of the text being cut.
+fn bomLength(text: []const u8) usize {
+    return if (mem.startsWith(u8, text, "\xef\xbb\xbf")) 3 else 0;
+}
 
 fn isNameChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == ':' or c == '_' or c == '-' or c == '.';
@@ -214,7 +257,7 @@ pub fn convertAnchored(gpa: mem.Allocator, text: []const u8, charset: Charset, l
     var targets: std.ArrayList(u32) = .empty;
     try targets.appendSlice(a, anchors);
     {
-        var lx: Lexer = .{ .text = text };
+        var lx: Lexer = .{ .text = text, .pos = bomLength(text) };
         defer lx.attrs.deinit(gpa);
         while (try lx.next(gpa)) |tok| switch (tok) {
             // Guide references need anchors too.
@@ -267,6 +310,11 @@ const Converter = struct {
     guide: std.ArrayList(GuideRef) = .empty,
     stats: Stats = .{},
     in_head: bool = false,
+    /// Inside a `<title>`, `<style>` or similar of the head: text there is not
+    /// body text, whatever it is.
+    head_text: bool = false,
+    /// Where the output ended after the last `<br/>`.
+    br_end: usize = std.math.maxInt(usize),
     max_image: u32 = 0,
 
     const max_name = 64;
@@ -274,7 +322,7 @@ const Converter = struct {
     fn run(c: *Converter) Error!void {
         const a = c.a;
         try c.out.appendSlice(a, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>");
-        var lx: Lexer = .{ .text = c.text };
+        var lx: Lexer = .{ .text = c.text, .pos = bomLength(c.text) };
         defer lx.attrs.deinit(c.gpa);
         while (try lx.next(c.gpa)) |tok| {
             const at = switch (tok) {
@@ -283,6 +331,8 @@ const Converter = struct {
                 .end => |e| e.start,
                 .skipped => |p| p,
             };
+            // Text that a head cannot hold ends it (the head was left open).
+            if (c.in_head and !c.head_text and tok == .text and mem.trim(u8, c.text[tok.text.start..tok.text.end], " \t\r\n\x0c").len != 0) c.endUnclosedHead();
             if (!c.in_head) try c.anchorsUpTo(at);
             if (c.out.items.len > c.limits.max_entry_bytes *| 2) return c.limit();
             switch (tok) {
@@ -302,6 +352,12 @@ const Converter = struct {
             try c.closeTop();
         }
         try c.out.appendSlice(a, "</body></html>\n");
+    }
+
+    fn endUnclosedHead(c: *Converter) void {
+        c.in_head = false;
+        c.head_text = false;
+        c.stats.unclosed_head += 1;
     }
 
     fn limit(c: *Converter) Error {
@@ -368,14 +424,27 @@ const Converter = struct {
         var lower_buf: [max_name]u8 = undefined;
         if (raw_name.len > max_name) return;
         const name = std.ascii.lowerString(&lower_buf, raw_name);
-        if (mem.eql(u8, name, "html") or mem.eql(u8, name, "body")) return;
+        if (mem.eql(u8, name, "html")) return;
+        if (mem.eql(u8, name, "body")) {
+            // `<body>` ends a head that was left open.
+            if (c.in_head) c.endUnclosedHead();
+            return;
+        }
         if (mem.eql(u8, name, "head")) {
             c.in_head = !self_closing;
+            c.head_text = false;
             return;
         }
         if (mem.eql(u8, name, "guide")) return;
         if (mem.eql(u8, name, "reference")) return c.guideRef(attrs);
-        if (c.in_head) return; // title, meta, link and the like
+        if (c.in_head) {
+            if (isHeadElement(name)) {
+                if (isHeadText(name) and !self_closing) c.head_text = true;
+                return; // title, meta, link and the like
+            }
+            // A paragraph, heading or anything else is body content: the head ended.
+            c.endUnclosedHead();
+        }
         try c.impliedEnds(name);
 
         var emit_name: []const u8 = name;
@@ -401,6 +470,7 @@ const Converter = struct {
         if (class) |cl| try c.out.print(a, " class=\"{s}\"", .{cl});
         try c.attributes(emit_name, attrs, class != null);
         try c.out.appendSlice(a, if (empty) "/>" else ">");
+        if (mem.eql(u8, name, "br")) c.br_end = c.out.items.len;
         if (!empty) {
             try c.names.appendSlice(c.gpa, name);
             try c.stack.append(c.gpa, .{ .start = @intCast(c.names.items.len - name.len), .len = @intCast(name.len) });
@@ -489,10 +559,19 @@ const Converter = struct {
         const name = std.ascii.lowerString(&lower_buf, raw_name);
         if (mem.eql(u8, name, "head")) {
             c.in_head = false;
+            c.head_text = false;
             return;
         }
+        if (c.in_head and isHeadText(name)) c.head_text = false;
         if (mem.eql(u8, name, "html") or mem.eql(u8, name, "body") or mem.eql(u8, name, "guide") or mem.eql(u8, name, "reference")) return;
         if (c.in_head) return;
+        // A lone `</br>` is a line break to a browser (HTML Standard, "in
+        // body"). Directly after `<br>` it is the end of that element, as
+        // XML tools write an empty one (`<br></br>`): one break, not two.
+        if (mem.eql(u8, name, "br")) {
+            if (c.br_end == c.out.items.len) return;
+            return c.out.appendSlice(c.a, "<br/>");
+        }
         const emit_void = isVoid(name) or mem.eql(u8, name, "mbp:pagebreak");
         if (emit_void) return;
         // Find the nearest open element of this name.
@@ -524,12 +603,37 @@ const Converter = struct {
         // Anchors inside a text run split it.
         var s = start;
         while (c.next_target < c.targets.len and c.targets[c.next_target] < end and c.targets[c.next_target] >= s) {
-            const t = c.targets[c.next_target];
+            // Not inside a character or a reference: the anchor goes after it.
+            const t = c.boundary(c.targets[c.next_target], s, end);
+            if (t != c.targets[c.next_target]) c.stats.split_positions += 1;
             try c.emitBytes(c.text[s..t], false);
             try c.anchorsUpTo(t);
             s = t;
         }
         try c.emitBytes(c.text[s..end], false);
+    }
+
+    /// The first place at or after `t` (within `from..end` of one text run)
+    /// that is not inside a UTF-8 sequence or an `&...;` reference.
+    fn boundary(c: *const Converter, t: usize, from: usize, end: usize) usize {
+        var at = t;
+        if (c.charset == .utf8) {
+            while (at < end and c.text[at] & 0xc0 == 0x80 and at > from) at += 1;
+        }
+        // A reference that started before `at` and ends after it.
+        var back = at;
+        const limit_back = at -| 11;
+        while (back > from and back > limit_back) {
+            back -= 1;
+            if (c.text[back] == ';') break;
+            if (c.text[back] == '&') {
+                if (entityAt(c.text[back..end])) |e| {
+                    if (back + e.len > at) at = back + e.len;
+                }
+                break;
+            }
+        }
+        return @min(at, end);
     }
 
     /// Writes source bytes as UTF-8 XML text (or attribute value).
@@ -597,6 +701,8 @@ fn validXmlChar(cp: u21) bool {
 }
 
 fn validAttrName(n: []const u8) bool {
+    // The one prefix that XML defines without a declaration.
+    if (mem.eql(u8, n, "xml:lang") or mem.eql(u8, n, "xml:space")) return true;
     if (n.len == 0) return false;
     if (!(std.ascii.isAlphabetic(n[0]) or n[0] == '_')) return false;
     for (n) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-' or ch == '.')) return false;
@@ -626,7 +732,11 @@ fn entityAt(s: []const u8) ?struct { value: []const u8, len: usize } {
         else
             std.fmt.parseInt(u21, ref[1..], 10)) catch return null;
         if (!validXmlChar(cp)) return null;
-        const n = std.unicode.utf8Encode(cp, &Static.buf) catch return null;
+        // As in HTML (Standard, "numeric character reference end state"), a
+        // reference to a C1 control means the windows-1252 character; old
+        // Word-made books write `&#146;` for an apostrophe.
+        const mapped: u21 = if (cp >= 0x80 and cp < 0xa0) cp1252_high[cp - 0x80] else cp;
+        const n = std.unicode.utf8Encode(mapped, &Static.buf) catch return null;
         return .{ .value = Static.buf[0..n], .len = end + 1 };
     }
     for ([_]struct { []const u8, []const u8 }{ .{ "amp", "&" }, .{ "lt", "<" }, .{ "gt", ">" }, .{ "quot", "\"" }, .{ "apos", "'" } }) |p| {
@@ -879,4 +989,121 @@ test "a start tag ends the paragraph, item or cell left open before it" {
     var y = try convertTest("<p><b>a<p>b</b>", .utf8);
     defer y.deinit();
     try testing.expectEqualStrings("<p><b>a<p>b</p></b></p>", body(&y));
+}
+
+test "markup repair: an unclosed head does not drop the book" {
+    // HTML lets `<body>` end the head. The book used to convert to nothing.
+    var x = try convertTest("<html><head><title>T</title><body><p>The whole book</p></body></html>", .utf8);
+    defer x.deinit();
+    try testing.expectEqualStrings("<p>The whole book</p>", body(&x));
+    try testing.expectEqual(@as(u32, 1), x.stats.unclosed_head);
+    // So does any element, or text, that a head cannot hold.
+    var y = try convertTest("<head><title>T</title><meta name=a><p>after</p>", .utf8);
+    defer y.deinit();
+    try testing.expectEqualStrings("<p>after</p>", body(&y));
+    try testing.expectEqual(@as(u32, 1), y.stats.unclosed_head);
+    var z = try convertTest("<head><title>Title text</title>\n  Plain words <b>x</b>", .utf8);
+    defer z.deinit();
+    try testing.expectEqualStrings("Plain words <b>x</b>", mem.trim(u8, body(&z), " \n"));
+    try testing.expectEqual(@as(u32, 1), z.stats.unclosed_head);
+    // The guide of an unclosed head is still read.
+    var g = try convertTest("<head><guide><reference type=toc filepos=5></guide><body>abcdefgh", .utf8);
+    defer g.deinit();
+    try testing.expectEqual(@as(usize, 1), g.guide.len);
+    try testing.expect(mem.indexOf(u8, body(&g), "abcdefgh") != null);
+    // The metadata that these books keep in the head is not body text either.
+    var meta = try convertTest("<head><metadata><dc-metadata><dc:Title>A name</dc:Title>\n<dc:Date>2007</dc:Date></dc-metadata></metadata><body>shown", .utf8);
+    defer meta.deinit();
+    try testing.expectEqualStrings("shown", body(&meta));
+    try testing.expectEqual(@as(u32, 1), meta.stats.unclosed_head);
+    // A head that is closed is no repair, and its title is not body text.
+    var ok = try convertTest("<head><title>Not shown</title><style>p { x: y }</style></head><body>shown", .utf8);
+    defer ok.deinit();
+    try testing.expectEqualStrings("shown", body(&ok));
+    try testing.expectEqual(@as(u32, 0), ok.stats.unclosed_head);
+}
+
+test "markup repair: numeric references to C1 controls are windows-1252 characters" {
+    var x = try convertTest("<p>it&#146;s &#147;q&#148; &#151; &#x85; &#128; &#160;</p>", .utf8);
+    defer x.deinit();
+    try testing.expectEqualStrings("<p>it\u{2019}s \u{201c}q\u{201d} \u{2014} \u{2026} \u{20ac} \u{a0}</p>", body(&x));
+    // Attributes and guide titles read them the same way.
+    var y = try convertTest("<a title=\"&#147;t&#148;\">x</a>", .windows_1252);
+    defer y.deinit();
+    try testing.expect(mem.indexOf(u8, y.bytes, "title=\"\u{201c}t\u{201d}\"") != null);
+}
+
+test "markup repair: a position inside a character or a reference is moved past it" {
+    const prefix = "<a filepos=0000026>x</a>";
+    try testing.expectEqual(@as(usize, 24), prefix.len);
+    // 26 is inside `&amp;` (which starts at 25).
+    var x = try convertTest(prefix ++ "a&amp;b", .utf8);
+    defer x.deinit();
+    try testing.expectEqualStrings("<a href=\"#filepos-26\">x</a>a&amp;<a id=\"filepos-26\"/>b", body(&x));
+    try testing.expectEqual(@as(u32, 1), x.stats.split_positions);
+    // Inside the two bytes of an e acute.
+    var y = try convertTest("<a filepos=0000028>x</a>caf\xc3\xa9 y", .utf8);
+    defer y.deinit();
+    try testing.expectEqualStrings("<a href=\"#filepos-28\">x</a>caf\u{e9}<a id=\"filepos-28\"/> y", body(&y));
+    try testing.expect(mem.indexOf(u8, y.bytes, "\u{fffd}") == null);
+    // Several in one reference share the move; a position on a boundary is not moved.
+    const two = "<a filepos=0000051>x</a><a filepos=0000052>y</a>";
+    try testing.expectEqual(@as(usize, 48), two.len);
+    var z = try convertTest(two ++ "a&amp;b&lt;c", .utf8);
+    defer z.deinit();
+    try testing.expect(mem.indexOf(u8, body(&z), "a&amp;<a id=\"filepos-51\"/><a id=\"filepos-52\"/>b&lt;c") != null);
+    var w = try convertTest("<a filepos=0000024>x</a>a&amp;b", .utf8);
+    defer w.deinit();
+    try testing.expectEqual(@as(u32, 0), w.stats.split_positions);
+}
+
+test "markup repair: end tag br, xml:lang, a slash after an unquoted value, an empty comment" {
+    var x = try convertTest("<p>one</br>two<br></br>three<br>\n</br>four</p>", .utf8);
+    defer x.deinit();
+    // A lone end tag is a break; `<br></br>` is one element, as written by XML tools.
+    try testing.expectEqualStrings("<p>one<br/>two<br/>three<br/>\n<br/>four</p>", body(&x));
+    var y = try convertTest("<p lang=en xml:lang=en xml:space=preserve a:b=1>t</p>", .utf8);
+    defer y.deinit();
+    try testing.expectEqualStrings("<p lang=\"en\" xml:lang=\"en\" xml:space=\"preserve\">t</p>", body(&y));
+    try testing.expectEqual(@as(u32, 1), y.stats.bad_attribute_names);
+    var z = try convertTest("<a filepos=0000012/>go<br clear=all/>x<a href=a/b>y</a>", .utf8);
+    defer z.deinit();
+    try testing.expectEqualStrings("<a href=\"#filepos-12\"/><a id=\"filepos-12\"/>go<br clear=\"all\"/>x<a href=\"a/b\">y</a>", body(&z));
+    var c = try convertTest("<p>a<!-->b<!--->c<!-- d -->e</p>", .utf8);
+    defer c.deinit();
+    try testing.expectEqualStrings("<p>abce</p>", body(&c));
+}
+
+test "markup repair: a byte order mark is not text, and positions still count it" {
+    var x = try convertTest("\xef\xbb\xbf<p>x</p>", .windows_1252);
+    defer x.deinit();
+    try testing.expectEqualStrings("<p>x</p>", body(&x));
+    var y = try convertTest("\xef\xbb\xbf<a filepos=0000025>go</a>abc", .utf8);
+    defer y.deinit();
+    // The mark is bytes 0 to 2, `<a filepos=0000025>go</a>` ends at 28: 25 is inside the tag.
+    try testing.expect(mem.indexOf(u8, body(&y), "<a id=\"filepos-25\"/>") != null);
+}
+
+test "fuzz: nothing the converter keeps is lost, whatever came before" {
+    // Unlike the well-formedness fuzz, this fails when a book converts to an
+    // empty body: whatever random markup comes first, the paragraph after it
+    // is in the output (as long as no comment or tag is left open).
+    var prng = std.Random.DefaultPrng.init(0xFEED);
+    const rnd = prng.random();
+    const pieces = [_][]const u8{ "<p>", "</p>", "<b>", "</b>", "<br>", "</br>", "&amp;", "&#146;", "text ", "<head>", "</head>", "<html>", "<body>", "</body>", "<title>T</title>", "<guide><reference type=a filepos=1></guide>", "<div>", "</div>", "\n", "<!-->" };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    for (0..1500) |_| {
+        buf.clearRetainingCapacity();
+        for (0..rnd.uintLessThan(usize, 30)) |_| try buf.appendSlice(testing.allocator, pieces[rnd.uintLessThan(usize, pieces.len)]);
+        try buf.appendSlice(testing.allocator, "<p>KEEPME</p>");
+        var x = try convertTest(buf.items, .utf8);
+        defer x.deinit();
+        if (mem.indexOf(u8, x.bytes, "KEEPME") == null) {
+            std.debug.print("lost the text from: {s}\noutput: {s}\n", .{ buf.items, x.bytes });
+            return error.TestUnexpectedResult;
+        }
+        var d = try xml.Document.parse(testing.allocator, x.bytes, .{}, null);
+        d.deinit();
+    }
 }

@@ -6,7 +6,7 @@ map; `docs/roadmap.md` what is next.
 
 ## State
 
-0.1.0-rc.9 is a GitHub pre-release on `main`, made for dkde's PDF reader and
+0.1.0-rc.10 is a GitHub pre-release on `main`, made for dkde's PDF reader and
 util-terminal's document viewer. rc.2 added `Publication.cover`, `resolve` and
 `blocks` with basic styling (decision 0007); rc.3 added notes, table cells,
 direction and language; rc.4 the fixes from a second security review (its
@@ -54,7 +54,7 @@ match its count exactly; `validate.Report.count` returns true totals; `ebookchec
 an error was cut from the list; the static C library is `libebook_static.a` (the shared one is
 still `libebook`).
 
-On `main`, after rc.9 (unreleased): xml-zig 0.5.0 is vendored (it is LGPL-2.1-or-later
+rc.10 vendors xml-zig 0.5.0 (it is LGPL-2.1-or-later
 with a static linking exception since 0.4.0). The XML parser now reads the WHATWG single-byte
 encodings (ISO-8859-15, windows-1251, KOI8-R, ...), Shift_JIS and EUC-JP, so declared
 encodings such as `iso-8859-15` no longer make a document unreadable. Build option

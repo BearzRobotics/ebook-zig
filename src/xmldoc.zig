@@ -185,9 +185,36 @@ test "common spellings of UTF-8 and US-ASCII are accepted" {
     defer std.testing.allocator.free(t);
     try std.testing.expectEqualStrings("\u{e9}", t);
     // What xml-zig does not read stays an error, and text that only looks like a declaration is left alone.
-    try std.testing.expectError(error.MalformedDocument, parse(std.testing.allocator, "<?xml version=\"1.0\" encoding=\"iso-8859-15\"?><a/>", "e", .{}, null));
+    try std.testing.expectError(error.MalformedDocument, parse(std.testing.allocator, "<?xml version=\"1.0\" encoding=\"klingon\"?><a/>", "e", .{}, null));
     var ok = try parse(std.testing.allocator, "<?xml version=\"1.0\"?><a b='encoding=\"utf8\"'/>", "e", .{}, null);
     ok.deinit();
     var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, parse(fa.allocator(), "<?xml version=\"1.0\" encoding=\"UTF8\"?><a/>", "e", .{}, null));
+}
+
+const build_options = @import("build_options");
+
+test "the encodings xml-zig was built with are read, and only those" {
+    // ISO-8859-15 has the euro sign at 0xA4 (it is a single-byte encoding of xml-zig's `single-byte` level).
+    const latin9 = "<?xml version=\"1.0\" encoding=\"ISO-8859-15\"?><a>\xa4</a>";
+    if (build_options.xml_single_byte) {
+        var d = try parse(std.testing.allocator, latin9, "e", .{}, null);
+        defer d.deinit();
+        const t = try d.root.textContent(std.testing.allocator);
+        defer std.testing.allocator.free(t);
+        try std.testing.expectEqualStrings("\u{20ac}", t);
+    } else {
+        try std.testing.expectError(error.MalformedDocument, parse(std.testing.allocator, latin9, "e", .{}, null));
+    }
+    // Shift_JIS: "日本" is 0x93FA 0x967B; 0x5C (a backslash in ASCII) stays one byte.
+    const sjis = "<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><a>\x93\xfa\x96\x7b</a>";
+    if (build_options.xml_japanese) {
+        var d = try parse(std.testing.allocator, sjis, "e", .{}, null);
+        defer d.deinit();
+        const t = try d.root.textContent(std.testing.allocator);
+        defer std.testing.allocator.free(t);
+        try std.testing.expectEqualStrings("\u{65e5}\u{672c}", t);
+    } else {
+        try std.testing.expectError(error.MalformedDocument, parse(std.testing.allocator, sjis, "e", .{}, null));
+    }
 }

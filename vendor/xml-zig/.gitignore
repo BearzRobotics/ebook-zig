@@ -1,0 +1,4 @@
+.zig-cache/
+zig-out/
+conformance-suite/
+docs/bugs/

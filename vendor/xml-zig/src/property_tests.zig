@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH Simple-Library-Usage-exception
 //! Generated and mutated documents, held to properties that must be true of any input:
 //! the parser never crashes or leaks; whatever it accepts, `Document.write` writes back so that
 //! it parses to the same tree; and writing with an indent changes no text.
@@ -105,7 +106,10 @@ fn expectSameDocument(a: *const xml.Document, b: *const xml.Document, how: Compa
 /// If `src` parses, writing it must give back the same tree, plainly and indented.
 /// Returns whether it parsed.
 fn checkRoundTrip(src: []const u8, namespaces: bool) !bool {
-    const options: xml.dom.Options = .{ .reader = .{ .namespaces = namespaces } };
+    return checkRoundTripWith(src, .{ .reader = .{ .namespaces = namespaces } });
+}
+
+fn checkRoundTripWith(src: []const u8, options: xml.DocumentOptions) !bool {
     var doc = xml.Document.parse(testing.allocator, src, options, null) catch return false;
     defer doc.deinit();
     for ([_]u8{ 0, 2 }) |indent| {
@@ -249,6 +253,10 @@ test "generated documents parse, and write back as the same tree" {
         const src = try g.document();
         if (try checkRoundTrip(src, true)) accepted += 1;
         if (try checkRoundTrip(src, false)) without_namespaces += 1;
+        // The options that change the tree: blank runs dropped, comments and PIs dropped.
+        _ = try checkRoundTripWith(src, .{ .trim_blank_text = true });
+        _ = try checkRoundTripWith(src, .{ .keep_comments = false });
+        _ = try checkRoundTripWith(src, .{ .trim_blank_text = true, .keep_comments = false, .reader = .{ .namespaces = false } });
     }
     // 2389 when this was written.
     try testing.expect(accepted > rounds * 7 / 10);
@@ -338,5 +346,56 @@ test "random bytes after the start of a tag never crash the parser" {
         for (buf[opening.len..n]) |*b| b.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
         _ = read(buf[0..n], .{});
         _ = try checkRoundTrip(buf[0..n], true);
+    }
+}
+
+test "deep documents write back as the same tree" {
+    // The generator stops at depth 4; the walks over the tree must hold far deeper, with
+    // declarations, redeclarations and text at every few levels.
+    const depth = 3000;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(testing.allocator);
+    for (0..depth) |i| {
+        try src.print(testing.allocator, "<p:e{d} xmlns:p='urn:{d}'", .{ i % 7, i % 5 });
+        if (i % 3 == 0) try src.appendSlice(testing.allocator, " xmlns='urn:d'");
+        if (i % 11 == 0) try src.appendSlice(testing.allocator, " xml:space='preserve'");
+        try src.appendSlice(testing.allocator, ">");
+        if (i % 4 == 0) try src.appendSlice(testing.allocator, "t &amp; ");
+        if (i % 9 == 0) try src.appendSlice(testing.allocator, "<!--c--><?p d?>");
+    }
+    var i: usize = depth;
+    while (i > 0) : (i -= 1) try src.print(testing.allocator, "</p:e{d}>", .{(i - 1) % 7});
+    try testing.expect(try checkRoundTripWith(src.items, .{ .reader = .{ .max_depth = depth, .max_namespace_bindings = 2 * depth } }));
+    try testing.expect(try checkRoundTripWith(src.items, .{ .trim_blank_text = true, .reader = .{ .max_depth = depth, .max_namespace_bindings = 2 * depth } }));
+    // The default limit still refuses it, cleanly.
+    try testing.expect(!try checkRoundTripWith(src.items, .{}));
+}
+
+test "elements with many attributes and many bindings write back as the same tree" {
+    var prng = Rand.DefaultPrng.init(0x61747472);
+    const rand = prng.random();
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(testing.allocator);
+    for (0..30) |round| {
+        src.clearRetainingCapacity();
+        const prefixes = 1 + rand.uintLessThan(usize, 100);
+        try src.appendSlice(testing.allocator, "<r");
+        for (0..prefixes) |k| try src.print(testing.allocator, " xmlns:p{d}='urn:{d}'", .{ k, k % 40 });
+        try src.appendSlice(testing.allocator, ">");
+        for (0..5) |_| {
+            try src.appendSlice(testing.allocator, "<e");
+            // Distinct attributes by name; some pairs share a URI under two prefixes, as
+            // `urn:{k % 40}` does, with different local names so that they stay legal.
+            for (0..1 + rand.uintLessThan(usize, 120)) |a| {
+                if (rand.boolean()) {
+                    try src.print(testing.allocator, " p{d}:a{d}='v&amp;{d}'", .{ rand.uintLessThan(usize, prefixes), a, a });
+                } else try src.print(testing.allocator, " plain{d}='x\ty'", .{a});
+            }
+            try src.appendSlice(testing.allocator, "/>");
+        }
+        try src.appendSlice(testing.allocator, "</r>");
+        errdefer std.debug.print("round {d}\n", .{round});
+        try testing.expect(try checkRoundTrip(src.items, true));
+        try testing.expect(try checkRoundTrip(src.items, false));
     }
 }

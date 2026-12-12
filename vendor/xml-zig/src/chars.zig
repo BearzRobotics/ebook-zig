@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH Simple-Library-Usage-exception
 //! Character classes of XML 1.0 (Fifth Edition), https://www.w3.org/TR/xml/ :
 //! `Char` (section 2.2) and `NameStartChar` / `NameChar` (section 2.3).
 
@@ -84,11 +85,14 @@ pub fn isName(s: []const u8) bool {
 }
 
 /// For a string that is not a `Name`: the offset of the first byte that keeps it from being one.
+/// One pass: each character is judged once, as a start character first and a name character after.
 pub fn nameFault(s: []const u8) usize {
     var i: usize = 0;
     while (i < s.len) {
         const n = std.unicode.utf8ByteSequenceLength(s[i]) catch return i;
-        if (i + n > s.len or !isName(s[0 .. i + n])) return i;
+        if (i + n > s.len) return i;
+        const cp = std.unicode.utf8Decode(s[i .. i + n]) catch return i;
+        if (!(if (i == 0) isNameStart(cp) else isNameChar(cp))) return i;
         i += n;
     }
     return i;

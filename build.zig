@@ -12,14 +12,21 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // Vendored XML parser (decision 0001; docs/dependencies.md).
-    const xml_dep = b.dependency("xml", .{ .target = target, .optimize = optimize });
+    // Vendored XML parser (decision 0001; docs/dependencies.md). Which input encodings it
+    // reads is chosen here: `all` (default) adds the WHATWG single-byte encodings,
+    // Shift_JIS and EUC-JP for old DAISY and FictionBook files, at about 50 KB of code
+    // and BSD-3-Clause terms for the tables (vendor/xml-zig/NOTICE); `core` reads only
+    // UTF-8, US-ASCII, UTF-16, ISO-8859-1 and windows-1252.
+    const xml_encodings = b.option(XmlEncodings, "xml-encodings", "Input encodings of the XML parser: all (default), single-byte, japanese, core") orelse .all;
+    const xml_dep = b.dependency("xml", .{ .target = target, .optimize = optimize, .encodings = @tagName(xml_encodings) });
 
     // RAR reading for CBR comics (decision 0009).
     const cbr = b.option(bool, "cbr", "Read CBR (RAR) comics; links libc (default: on for Linux)") orelse
         (target.result.os.tag == .linux);
     const options = b.addOptions();
     options.addOption(bool, "cbr", cbr);
+    options.addOption(bool, "xml_single_byte", xml_encodings == .all or xml_encodings == .@"single-byte");
+    options.addOption(bool, "xml_japanese", xml_encodings == .all or xml_encodings == .japanese);
     const libarchive = if (cbr) b.dependency("libarchive", .{ .target = target, .optimize = optimize }).artifact("ebook_archive") else null;
 
     const mod = b.addModule("ebook", .{
@@ -138,3 +145,6 @@ fn addRar(module: *std.Build.Module, options: *std.Build.Step.Options, libarchiv
     module.addOptions("build_options", options);
     if (libarchive) |library| module.linkLibrary(library);
 }
+
+/// The levels of xml-zig's `-Dencodings` option, by the same names (its decision 0003).
+const XmlEncodings = enum { all, @"single-byte", japanese, core };

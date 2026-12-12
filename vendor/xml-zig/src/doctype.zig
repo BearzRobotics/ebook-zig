@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH Simple-Library-Usage-exception
 //! The syntax of a DOCTYPE declaration itself: production [28] of XML 1.0 (Fifth Edition),
 //! https://www.w3.org/TR/xml/#NT-doctypedecl . The declarations inside the internal subset are
 //! not interpreted: only as much of them is read as it takes to find where the subset ends.

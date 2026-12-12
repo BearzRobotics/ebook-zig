@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH Simple-Library-Usage-exception
 //! The named character references of XHTML 1.0: the sets HTMLlat1, HTMLsymbol and
 //! HTMLspecial. Documents that rely on the XHTML DTD for these names (`&nbsp;`,
 //! `&eacute;`, `&mdash;`) are not well-formed XML without a declaration, and

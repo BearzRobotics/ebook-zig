@@ -1,15 +1,19 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH Simple-Library-Usage-exception
 //! `xml-parse`: a small command line over the library, for checking files and
 //! comparing builds with `poop`.
 //!
-//!   xml-parse check FILE...   exit 1 and print line:column if a file is not well-formed
-//!   xml-parse events FILE     one line per event
-//!   xml-parse text FILE       the character data only
+//!   xml-parse [LIMIT...] check FILE...   exit 1 and print line:column if a file is not well-formed
+//!   xml-parse [LIMIT...] events FILE     one line per event
+//!   xml-parse [LIMIT...] text FILE       the character data only
+//!
+//! The limits are the library's defaults unless raised: --max-token-bytes N, --max-depth N,
+//! --max-input-bytes N (0 is no limit).
 
 const std = @import("std");
 const xml = @import("xml");
 const Io = std.Io;
 
-const usage_text = "usage: xml-parse check FILE... | events FILE | text FILE\n";
+const usage_text = "usage: xml-parse [--max-token-bytes N] [--max-depth N] [--max-input-bytes N] check FILE... | events FILE | text FILE\n";
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -37,10 +41,23 @@ fn usage() u8 {
 
 /// Runs the command in `args`, writing to `out`; returns the exit status.
 fn command(gpa: std.mem.Allocator, io: Io, args: *std.process.Args.Iterator, out: *Io.Writer) !u8 {
-    const cmd = args.next() orelse return usage();
+    var options: xml.Options = .{};
+    var cmd = args.next() orelse return usage();
     if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
         try out.writeAll(usage_text);
         return 0;
+    }
+    // Limits come before the command, each with its number.
+    while (std.mem.startsWith(u8, cmd, "--max-")) {
+        const value = std.fmt.parseInt(u64, args.next() orelse return usage(), 10) catch return usage();
+        if (std.mem.eql(u8, cmd, "--max-token-bytes")) {
+            options.max_token_bytes = std.math.cast(u32, value) orelse return usage();
+        } else if (std.mem.eql(u8, cmd, "--max-depth")) {
+            options.max_depth = std.math.cast(u32, value) orelse return usage();
+        } else if (std.mem.eql(u8, cmd, "--max-input-bytes")) {
+            options.max_input_bytes = value;
+        } else return usage();
+        cmd = args.next() orelse return usage();
     }
 
     if (std.mem.eql(u8, cmd, "check")) {
@@ -48,7 +65,7 @@ fn command(gpa: std.mem.Allocator, io: Io, args: *std.process.Args.Iterator, out
         var path = args.next() orelse return usage(); // checking nothing must not look like success
         while (true) {
             var diag: xml.Diagnostic = .{};
-            run(gpa, io, path, .check, out, &diag) catch |e| {
+            run(gpa, io, path, .check, options, out, &diag) catch |e| {
                 status = 1;
                 if (diag.line == 0) {
                     try out.print("{s}: {s}\n", .{ path, @errorName(e) });
@@ -62,7 +79,7 @@ fn command(gpa: std.mem.Allocator, io: Io, args: *std.process.Args.Iterator, out
     const path = args.next() orelse return usage();
     if (args.next() != null) return usage();
     var diag: xml.Diagnostic = .{};
-    run(gpa, io, path, mode, out, &diag) catch |e| {
+    run(gpa, io, path, mode, options, out, &diag) catch |e| {
         if (e == error.WriteFailed) return e;
         try out.flush(); // what was read before the fault comes first
         if (diag.line == 0) {
@@ -75,15 +92,22 @@ fn command(gpa: std.mem.Allocator, io: Io, args: *std.process.Args.Iterator, out
 
 const Mode = enum { check, events, text };
 
-fn run(gpa: std.mem.Allocator, io: Io, path: []const u8, mode: Mode, w: *Io.Writer, diag: *xml.Diagnostic) !void {
+fn run(gpa: std.mem.Allocator, io: Io, path: []const u8, mode: Mode, options: xml.Options, w: *Io.Writer, diag: *xml.Diagnostic) !void {
     var file = try Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     var buf: [64 * 1024]u8 = undefined;
     var fr = file.reader(io, &buf);
-    var rd = xml.Reader.init(gpa, &fr.interface, .{}, diag);
+    var rd = xml.Reader.init(gpa, &fr.interface, options, diag);
     defer rd.deinit();
     while (true) {
-        const ev = try rd.next();
+        const ev = rd.next() catch |e| {
+            // The library can only say that the read failed; the file reader knows why.
+            if (e == error.ReadFailed) if (fr.err) |cause| {
+                diag.* = .{};
+                return cause;
+            };
+            return e;
+        };
         switch (ev) {
             .end_of_document => break,
             .text, .cdata => |t| if (mode == .text) try w.writeAll(t) else if (mode == .events) try w.print("{s} {d} bytes\n", .{ @tagName(ev), t.len }),

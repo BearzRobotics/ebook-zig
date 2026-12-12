@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH Simple-Library-Usage-exception
 //! The examples in docs/api.md, compiled and run so they cannot go stale.
 
 const std = @import("std");

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH Simple-Library-Usage-exception
 //! Writes XML to any `std.Io.Writer`, escaping text and attribute values and
 //! tracking open elements so `end` always matches `start`.
 
@@ -27,11 +28,18 @@ pub const Error = error{
 };
 
 pub const Options = struct {
-    /// Spaces per level; 0 writes everything on one line. Whitespace is only added inside
+    /// Spaces per level; 0 writes everything on one line. At most `max_indent_levels` levels are
+    /// indented, so a line carries at most `indent * max_indent_levels` spaces and the output is
+    /// bounded by that times the number of lines, whatever the depth (BUG-062). Whitespace is only added inside
     /// elements that hold no text, nor sit inside one that does, so text content is never altered.
     /// Because the writer cannot see ahead, an element whose text comes after a child element,
     /// comment or processing instruction must be declared with `mixedContent` first.
     indent: u8 = 0,
+    /// The deepest level that is indented further: an element nested deeper is written at the
+    /// indentation of this level. The default is that of the reader's default `max_depth`, so
+    /// documents the default reader accepts are indented in full. Only whitespace between
+    /// elements changes, never content, so the output reads back to the same tree.
+    max_indent_levels: u32 = 256,
     /// Hold names to Namespaces in XML, so that a reader with the same setting accepts the output:
     /// qualified names, legal `xmlns` declarations, and a declaration in scope for every prefix.
     /// Set to false to write without namespace processing, or to write a fragment that relies on
@@ -206,22 +214,30 @@ pub const Writer = struct {
 
     /// What can only be judged once a start tag has all its attributes: a declaration may follow
     /// the name that uses it. Nothing is changed on failure, so the missing one can still be added.
+    /// Each prefix is resolved once per attribute, so the cost is the attributes times the
+    /// bindings in scope, plus a comparison of local names for each pair.
     fn checkTag(self: *const Writer) Error!void {
         if (!self.in_tag or !self.options.namespaces) return;
         const element = split(self.names.items[self.names.items.len - self.lens.items[self.lens.items.len - 1] ..]);
         if (element.prefix.len > 0 and self.lookup(element.prefix) == null) return error.UnboundPrefix;
+        const count = self.attr_lens.items.len;
+        // The expanded names of the prefixed attributes; `null` for the others, which are
+        // in no namespace or are declarations.
+        const Expanded = struct { local: []const u8, uri: ?[]const u8 };
+        var small: [16]Expanded = undefined;
+        const expanded = if (count <= small.len) small[0..count] else try self.gpa.alloc(Expanded, count);
+        defer if (count > small.len) self.gpa.free(expanded);
         var from: usize = 0;
-        for (self.attr_lens.items, 0..) |len, i| {
+        for (self.attr_lens.items, expanded, 0..) |len, *slot, i| {
             const a = split(self.attr_names.items[from..][0..len]);
             from += len;
+            slot.* = .{ .local = a.local, .uri = null };
             if (a.prefix.len == 0 or std.mem.eql(u8, a.prefix, "xmlns")) continue;
             const uri = self.lookup(a.prefix) orelse return error.UnboundPrefix;
-            var before: usize = 0;
-            for (self.attr_lens.items[0..i]) |other_len| {
-                const other = split(self.attr_names.items[before..][0..other_len]);
-                before += other_len;
-                if (other.prefix.len == 0 or std.mem.eql(u8, other.prefix, "xmlns")) continue;
-                if (std.mem.eql(u8, other.local, a.local) and std.mem.eql(u8, self.lookup(other.prefix).?, uri)) return error.DuplicateAttribute;
+            slot.uri = uri;
+            for (expanded[0..i]) |other| {
+                const other_uri = other.uri orelse continue;
+                if (std.mem.eql(u8, other.local, a.local) and std.mem.eql(u8, other_uri, uri)) return error.DuplicateAttribute;
             }
         }
     }
@@ -237,8 +253,7 @@ pub const Writer = struct {
     fn newline(self: *Writer, levels: usize) Error!void {
         if (self.options.indent == 0) return;
         self.out.writeByte('\n') catch |e| return werr(e);
-        var n = levels * self.options.indent;
-        while (n > 0) : (n -= 1) self.out.writeByte(' ') catch |e| return werr(e);
+        self.out.splatByteAll(' ', @min(levels, self.options.max_indent_levels) * @as(usize, self.options.indent)) catch |e| return werr(e);
     }
 
     pub fn start(self: *Writer, name: []const u8) Error!void {

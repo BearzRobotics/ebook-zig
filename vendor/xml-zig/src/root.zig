@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH Simple-Library-Usage-exception
 //! xml-zig: an XML 1.0 parser and writer for Zig, built on `std.Io`.
 //!
 //! ```zig
@@ -33,6 +34,13 @@ pub const WriteError = writer.Error;
 pub const Document = dom.Document;
 pub const Element = dom.Element;
 pub const Node = dom.Node;
+/// What `Document.parse` takes (`Options` is the reader's).
+pub const DocumentOptions = dom.Options;
+/// The element type of `Element.attributes` (`Attribute` is the reader's).
+pub const ElementAttribute = dom.Attribute;
+pub const ElementIterator = dom.ElementIterator;
+pub const Misc = dom.Misc;
+pub const Declaration = dom.Declaration;
 pub const xml_namespace = reader.xml_namespace;
 pub const xmlns_namespace = reader.xmlns_namespace;
 
@@ -43,7 +51,9 @@ test {
     _ = dom;
     _ = writer;
     _ = entities;
+    _ = @import("encodings.zig");
     _ = @import("tests.zig");
+    _ = @import("encoding_tests.zig");
     _ = @import("property_tests.zig");
     _ = @import("api_examples.zig");
 }

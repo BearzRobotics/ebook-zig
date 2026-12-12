@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH Simple-Library-Usage-exception
 //! A streaming ("pull") XML 1.0 parser.
 //!
 //! `Reader.next` returns one event at a time from any `std.Io.Reader`; the
@@ -16,6 +17,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const chars = @import("chars.zig");
 const doctype = @import("doctype.zig");
+const encodings = @import("encodings.zig");
 
 pub const xml_namespace = chars.xml_namespace;
 pub const xmlns_namespace = chars.xmlns_namespace;
@@ -33,7 +35,7 @@ pub const Error = error{
     UndefinedEntity,
     InvalidCharacterReference,
     UnboundPrefix,
-    /// An encoding other than UTF-8, US-ASCII, UTF-16, ISO-8859-1 and windows-1252, or a declaration that
+    /// An encoding this library does not read (see docs/api.md for the list), or a declaration that
     /// contradicts the one detected.
     UnsupportedEncoding,
     UnsupportedVersion,
@@ -48,7 +50,7 @@ pub const Error = error{
 pub const Diagnostic = struct {
     /// 1-based line and column of the fault: the offending byte; for a bad character, name or
     /// reference, where it starts; at the end of the input, just past the last byte. Columns
-    /// count bytes (of the UTF-8 form, for UTF-16, ISO-8859-1 and windows-1252 input). 64 bits: a streamed document may put more than
+    /// count bytes (of the UTF-8 form, for input in any other encoding). 64 bits: a streamed document may put more than
     /// 4 GiB on one line.
     line: u64 = 0,
     column: u64 = 0,
@@ -148,20 +150,12 @@ pub const Event = union(enum) {
 
 const State = enum { start, prolog, content, epilog, done };
 
-const Encoding = enum { utf8, utf16le, utf16be, latin1, windows1252 };
+const Encoding = enum { utf8, utf16le, utf16be, latin1, single_byte, shift_jis, euc_jp };
 
-/// The characters of bytes 0x80-0x9F in windows-1252. Everything else maps to the
-/// code point of the same value. Table: the WHATWG Encoding Standard's `windows-1252` index
-/// (https://encoding.spec.whatwg.org/#windows-1252), which maps the five bytes Microsoft left
-/// unassigned (0x81, 0x8D, 0x8F, 0x90, 0x9D) to the C1 control of the same value, as browsers do.
-const windows1252_high = [32]u16{
-    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
-    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
-    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
-    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
-};
+const unsupported_message = "unsupported or conflicting encoding (see the list in docs/api.md; the build option -Dencodings may have left it out)";
 
 const Span = struct { off: u32, len: u32 };
+const no_binding: u32 = std.math.maxInt(u32);
 
 const Mark = struct {
     line: u64,
@@ -211,11 +205,18 @@ pub const Reader = struct {
     name_lens: std.ArrayList(u32) = .empty,
     /// In-scope namespace bindings (prefix and uri back to back) and how many each element added.
     ns_bytes: std.ArrayList(u8) = .empty,
-    ns_binds: std.ArrayList(struct { prefix: Span, uri: Span }) = .empty,
+    /// `default_before` is `default_bind` as it was when the binding was added, so that taking the
+    /// innermost bindings back out restores it at once.
+    ns_binds: std.ArrayList(struct { prefix: Span, uri: Span, default_before: u32 }) = .empty,
+    /// Index in `ns_binds` of the innermost `xmlns="..."` in scope, or `no_binding`: an unprefixed
+    /// name asks for it at every element, so it must not take a scan of all the bindings.
+    default_bind: u32 = no_binding,
     ns_marks: std.ArrayList(u32) = .empty,
 
     /// How the input's bytes are read: UTF-8 as is, or decoded to UTF-8 on the way in.
     enc: Encoding = .utf8,
+    /// Bytes 0x80-0xFF of the declared encoding when `enc` is `.single_byte`.
+    sb_table: *const [128]u16 = undefined,
     /// Bytes of one decoded character waiting to be handed out (non-UTF-8 input).
     pend: [4]u8 = undefined,
     pend_len: u8 = 0,
@@ -343,27 +344,75 @@ pub const Reader = struct {
         return b;
     }
 
-    /// Decodes the next character of a UTF-16 or Latin-1 document into `pend`; false at the end.
+    /// Decodes the next character of a document that is not UTF-8 into `pend`; false at the end.
+    /// An invalid sequence is an error, not U+FFFD as in the WHATWG decoders (see decision 0003).
     fn decodeNext(self: *Reader) Error!bool {
         var cp: u21 = undefined;
-        if (self.enc == .latin1) {
-            cp = (try self.takeRaw()) orelse return false;
-        } else if (self.enc == .windows1252) {
-            const b = (try self.takeRaw()) orelse return false;
-            cp = if (b >= 0x80 and b < 0xA0) windows1252_high[b - 0x80] else b;
-        } else {
-            const unit = (try self.takeUnit()) orelse return false;
-            if (unit >= 0xDC00 and unit <= 0xDFFF) return self.failHere(error.InvalidCharacter, "a lone low surrogate in UTF-16");
-            if (unit >= 0xD800 and unit <= 0xDBFF) {
-                const low = (try self.takeUnit()) orelse return self.failHere(error.UnexpectedEof, "the document ends inside a UTF-16 surrogate pair");
-                if (low < 0xDC00 or low > 0xDFFF) return self.failHere(error.InvalidCharacter, "a high surrogate without its low surrogate in UTF-16");
-                cp = 0x10000 + ((@as(u21, unit) - 0xD800) << 10) + (low - 0xDC00);
-            } else cp = unit;
+        switch (self.enc) {
+            .utf8 => unreachable,
+            .latin1 => cp = (try self.takeRaw()) orelse return false,
+            .single_byte => {
+                const b = (try self.takeRaw()) orelse return false;
+                cp = b;
+                if (b >= 0x80) {
+                    const unit = self.sb_table[b - 0x80];
+                    if (unit == encodings.undefined_unit) return self.failHere(error.InvalidCharacter, "a byte that the document's encoding leaves undefined");
+                    cp = unit;
+                }
+            },
+            .shift_jis => cp = (try self.decodeShiftJis()) orelse return false,
+            .euc_jp => cp = (try self.decodeEucJp()) orelse return false,
+            .utf16le, .utf16be => {
+                const unit = (try self.takeUnit()) orelse return false;
+                if (unit >= 0xDC00 and unit <= 0xDFFF) return self.failHere(error.InvalidCharacter, "a lone low surrogate in UTF-16");
+                if (unit >= 0xD800 and unit <= 0xDBFF) {
+                    const low = (try self.takeUnit()) orelse return self.failHere(error.UnexpectedEof, "the document ends inside a UTF-16 surrogate pair");
+                    if (low < 0xDC00 or low > 0xDFFF) return self.failHere(error.InvalidCharacter, "a high surrogate without its low surrogate in UTF-16");
+                    cp = 0x10000 + ((@as(u21, unit) - 0xD800) << 10) + (low - 0xDC00);
+                } else cp = unit;
+            },
         }
         const n = std.unicode.utf8Encode(cp, &self.pend) catch return self.failHere(error.InvalidCharacter, "a character that cannot be represented");
         self.pend_len = @intCast(n);
         self.pend_pos = 0;
         return true;
+    }
+
+    /// The byte that must follow a lead byte; its absence is the end of a truncated character.
+    fn takeTrail(self: *Reader) Error!u8 {
+        return (try self.takeRaw()) orelse self.failHere(error.UnexpectedEof, "the document ends inside a multi-byte character");
+    }
+
+    /// One Shift_JIS character (Encoding Standard 13.3.1): ASCII and 0x80 as they are, 0xA1-0xDF
+    /// the half-width katakana, 0x81-0x9F and 0xE0-0xFC a lead byte of a pair.
+    fn decodeShiftJis(self: *Reader) Error!?u21 {
+        const b = (try self.takeRaw()) orelse return null;
+        if (b <= 0x80) return b;
+        if (b >= 0xA1 and b <= 0xDF) return 0xFF61 + @as(u21, b) - 0xA1;
+        if ((b >= 0x81 and b <= 0x9F) or (b >= 0xE0 and b <= 0xFC)) {
+            const trail = try self.takeTrail();
+            return encodings.shiftJisPair(b, trail) orelse self.failHere(error.InvalidCharacter, "an invalid Shift_JIS byte sequence");
+        }
+        return self.failHere(error.InvalidCharacter, "an invalid Shift_JIS byte");
+    }
+
+    /// One EUC-JP character (Encoding Standard 13.1.1): ASCII as it is, 0x8E and a byte 0xA1-0xDF
+    /// a half-width katakana, 0x8F then a pair the supplementary kanji (JIS X 0212), a pair of
+    /// bytes 0xA1-0xFE the JIS X 0208 characters.
+    fn decodeEucJp(self: *Reader) Error!?u21 {
+        const bad = "an invalid EUC-JP byte sequence";
+        const b = (try self.takeRaw()) orelse return null;
+        if (b < 0x80) return b;
+        if (b == 0x8E) {
+            const trail = try self.takeTrail();
+            if (trail < 0xA1 or trail > 0xDF) return self.failHere(error.InvalidCharacter, bad);
+            return 0xFF61 + @as(u21, trail) - 0xA1;
+        }
+        const supplementary = b == 0x8F;
+        const lead = if (supplementary) try self.takeTrail() else b;
+        if (lead < 0xA1 or lead > 0xFE) return self.failHere(error.InvalidCharacter, bad);
+        const trail = try self.takeTrail();
+        return encodings.eucJpPair(lead, trail, supplementary) orelse self.failHere(error.InvalidCharacter, bad);
     }
 
     fn takeUnit(self: *Reader) Error!?u16 {
@@ -390,10 +439,13 @@ pub const Reader = struct {
         const at: Mark = .{ .line = self.line, .col = self.col };
         self.tossByte();
         if (b == '\r') {
+            // Counted before the look-ahead at the next byte: a fault found there (an undecodable
+            // byte, the input limit) is on the next line.
+            self.line += 1;
+            self.col = 1;
             if ((try self.peekByte()) == @as(u8, '\n')) self.tossByte();
             b = '\n';
-        }
-        if (b == '\n') {
+        } else if (b == '\n') {
             self.line += 1;
             self.col = 1;
         } else self.col += 1;
@@ -518,7 +570,7 @@ pub const Reader = struct {
                 const second = try self.peekRaw();
                 self.unreadRaw(head);
                 if (head == 0x00) {
-                    if (second != @as(u8, '<')) return self.failHere(error.UnsupportedEncoding, "this encoding is not supported (UTF-8, UTF-16, ISO-8859-1 and windows-1252 are)");
+                    if (second != @as(u8, '<')) return self.failHere(error.UnsupportedEncoding, "this encoding is not supported (see the list in docs/api.md)");
                     self.enc = .utf16be;
                 } else if (second == @as(u8, 0x00)) self.enc = .utf16le;
             },
@@ -585,30 +637,53 @@ pub const Reader = struct {
     }
 
     /// Checks the encoding named in the declaration against how the document was detected, and
-    /// switches to ISO-8859-1 or windows-1252 decoding if that is what it says.
+    /// switches to the single-byte, Shift_JIS or EUC-JP decoder if that is what it says. This is
+    /// the only place a declared encoding takes effect: what came before it (the declaration
+    /// itself) was read as ASCII-compatible UTF-8, which every encoding accepted here is.
     fn applyDeclaredEncoding(self: *Reader, enc: []const u8, at: Mark) Error!void {
-        const eql = std.ascii.eqlIgnoreCase;
-        const is_utf16 = eql(enc, "utf-16") or eql(enc, "utf-16le") or eql(enc, "utf-16be");
-        const is_windows1252 = eql(enc, "windows-1252") or eql(enc, "cp1252") or eql(enc, "x-cp1252");
-        const is_latin1 = eql(enc, "iso-8859-1") or eql(enc, "iso_8859-1") or eql(enc, "latin1") or eql(enc, "latin-1") or eql(enc, "l1");
+        const declared = encodings.lookup(enc) orelse return self.failAt(at, error.UnsupportedEncoding, unsupported_message);
         switch (self.enc) {
             .utf16le, .utf16be => {
-                const wrong_order = if (self.enc == .utf16le) eql(enc, "utf-16be") else eql(enc, "utf-16le");
-                if (!is_utf16 or wrong_order) return self.failAt(at, error.UnsupportedEncoding, "the declared encoding does not match the UTF-16 document");
+                const fits = switch (declared) {
+                    .utf16 => true,
+                    .utf16le => self.enc == .utf16le,
+                    .utf16be => self.enc == .utf16be,
+                    else => false,
+                };
+                if (!fits) return self.failAt(at, error.UnsupportedEncoding, "the declared encoding does not match the UTF-16 document");
             },
             .utf8 => {
-                if (eql(enc, "utf-8")) return;
-                if (eql(enc, "us-ascii")) {
-                    self.ascii_only = true;
-                    return;
+                // A byte order mark or bytes already decoded contradict a switch of encoding.
+                const may_switch = !self.had_utf8_bom and self.pend_len == 0;
+                switch (declared) {
+                    .utf8 => {},
+                    .ascii => self.ascii_only = true,
+                    .utf16, .utf16le, .utf16be => return self.failAt(at, error.UnsupportedEncoding, unsupported_message),
+                    .latin1 => {
+                        if (!may_switch) return self.failAt(at, error.UnsupportedEncoding, unsupported_message);
+                        self.enc = .latin1;
+                    },
+                    .windows1252 => {
+                        if (!may_switch) return self.failAt(at, error.UnsupportedEncoding, unsupported_message);
+                        self.enc = .single_byte;
+                        self.sb_table = &encodings.windows1252;
+                    },
+                    .single_byte => |name| {
+                        if (!may_switch) return self.failAt(at, error.UnsupportedEncoding, unsupported_message);
+                        self.enc = .single_byte;
+                        self.sb_table = encodings.singleByteTable(name);
+                    },
+                    .shift_jis => {
+                        if (!may_switch) return self.failAt(at, error.UnsupportedEncoding, unsupported_message);
+                        self.enc = .shift_jis;
+                    },
+                    .euc_jp => {
+                        if (!may_switch) return self.failAt(at, error.UnsupportedEncoding, unsupported_message);
+                        self.enc = .euc_jp;
+                    },
                 }
-                if ((is_latin1 or is_windows1252) and !self.had_utf8_bom and self.pend_len == 0) {
-                    self.enc = if (is_latin1) .latin1 else .windows1252;
-                    return;
-                }
-                return self.failAt(at, error.UnsupportedEncoding, "unsupported or conflicting encoding (UTF-8, US-ASCII, UTF-16, ISO-8859-1 and windows-1252 are supported)");
             },
-            .latin1, .windows1252 => {},
+            .latin1, .single_byte, .shift_jis, .euc_jp => {},
         }
     }
 
@@ -662,8 +737,10 @@ pub const Reader = struct {
 
     // -------------------------------------------------------------- text
 
-    /// Reads `&…;` after the `&` was taken, appending the replacement to `out`.
-    fn readReference(self: *Reader, out: *std.ArrayList(u8)) Error!void {
+    /// Reads `&…;` after the `&` was taken, appending the replacement to `out`. In an attribute
+    /// value (`in_attribute`) the replacement text of a named entity has its tabs and line ends
+    /// turned into spaces (XML 1.0 section 3.3.3); a character reference keeps its character.
+    fn readReference(self: *Reader, out: *std.ArrayList(u8), in_attribute: bool) Error!void {
         const ampersand = self.last;
         const first = try self.mustTake();
         if (first == '#') {
@@ -709,7 +786,7 @@ pub const Reader = struct {
             for (table) |e| if (std.mem.eql(u8, e.name, s)) {
                 // The one text that does not come through `takeByte`.
                 if (!chars.validText(e.value)) return self.failAt(ampersand, error.InvalidCharacter, "an entity value holds a character XML does not allow");
-                for (e.value) |x| try self.append(out, x);
+                for (e.value) |x| try self.append(out, if (in_attribute and (x == '\t' or x == '\n' or x == '\r')) ' ' else x);
                 return;
             };
         }
@@ -724,12 +801,19 @@ pub const Reader = struct {
             _ = try self.takeByte();
             if (b == '&') {
                 brackets = 0;
-                try self.readReference(&self.buf);
+                try self.readReference(&self.buf, false);
                 continue;
             }
             if (b == '>' and brackets >= 2) return self.fail(error.InvalidSyntax, "]]> is not allowed in text");
             brackets = if (b == ']') brackets + 1 else 0;
             try self.append(&self.buf, if (b == '\r') '\n' else b);
+        }
+        // The `<` (or the end) was only peeked: a character cut short before it is refused here,
+        // with the error the next call would give, so that no event ever holds a broken UTF-8
+        // sequence.
+        if (self.seq_len != 0) {
+            if ((try self.peekByte()) == null) return self.failHere(error.UnexpectedEof, "the document ends inside a character");
+            return self.failAt(self.seq_at, error.InvalidCharacter, "invalid UTF-8 or a character XML does not allow");
         }
         return .{ .text = self.buf.items };
     }
@@ -893,7 +977,7 @@ pub const Reader = struct {
             if (b == q) break;
             switch (b) {
                 '<' => return self.fail(error.InvalidSyntax, "< is not allowed in an attribute value"),
-                '&' => try self.readReference(&tmp),
+                '&' => try self.readReference(&tmp, true),
                 '\n', '\t' => try self.append(&tmp, ' '),
                 else => try self.append(&tmp, b),
             }
@@ -913,6 +997,11 @@ pub const Reader = struct {
     fn lookupPrefix(self: *const Reader, prefix: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, prefix, "xml")) return xml_namespace;
         if (std.mem.eql(u8, prefix, "xmlns")) return xmlns_namespace;
+        if (prefix.len == 0) {
+            if (self.default_bind == no_binding) return null;
+            const b = self.ns_binds.items[self.default_bind];
+            return self.ns_bytes.items[b.uri.off..][0..b.uri.len];
+        }
         var i = self.ns_binds.items.len;
         while (i > 0) {
             i -= 1;
@@ -979,7 +1068,8 @@ pub const Reader = struct {
             try self.ns_bytes.appendSlice(self.gpa, pfx);
             const uo: u32 = @intCast(self.ns_bytes.items.len);
             try self.ns_bytes.appendSlice(self.gpa, uri);
-            try self.ns_binds.append(self.gpa, .{ .prefix = .{ .off = po, .len = @intCast(pfx.len) }, .uri = .{ .off = uo, .len = @intCast(uri.len) } });
+            try self.ns_binds.append(self.gpa, .{ .prefix = .{ .off = po, .len = @intCast(pfx.len) }, .uri = .{ .off = uo, .len = @intCast(uri.len) }, .default_before = self.default_bind });
+            if (is_default) self.default_bind = @intCast(self.ns_binds.items.len - 1);
         };
         try self.ns_marks.append(self.gpa, @intCast(self.ns_binds.items.len - mark));
 
@@ -1035,6 +1125,7 @@ pub const Reader = struct {
         const keep = self.ns_binds.items.len - mark;
         if (mark > 0) {
             const first = self.ns_binds.items[keep];
+            self.default_bind = first.default_before;
             self.ns_bytes.items.len = first.prefix.off;
             self.ns_binds.items.len = keep;
         }

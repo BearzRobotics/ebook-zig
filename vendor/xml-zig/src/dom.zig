@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH Simple-Library-Usage-exception
 //! A small in-memory tree built from the streaming reader, for documents that
 //! fit in memory (office-document parts, config files). The `Document` owns an
 //! arena holding everything; `deinit` frees it at once.
@@ -183,12 +184,16 @@ pub const Document = struct {
         errdefer if (!rd.diagnosed) rd.diagnose("out of memory");
 
         // One open element at a time: a stack of (element, children so far).
-        const Frame = struct { el: *Element, kids: std.ArrayList(Node), preserve_space: bool };
+        const Frame = struct { el: *Element, kids: std.ArrayList(Node), preserve_space: bool, scope_mark: usize };
         var stack: std.ArrayList(Frame) = .empty;
         defer {
             for (stack.items) |*f| f.kids.deinit(gpa);
             stack.deinit(gpa);
         }
+        // The namespace declarations in scope, as copies in the arena (the attribute values), so that
+        // every name below a declaration can share one copy of its URI instead of making its own.
+        var scope: std.ArrayList(ScopeBinding) = .empty;
+        defer scope.deinit(gpa);
         var root: ?*Element = null;
         var standalone: ?bool = null;
         var declaration: ?Declaration = null;
@@ -223,15 +228,24 @@ pub const Document = struct {
                     };
                     const el = try a.create(Element);
                     const attrs = try a.alloc(Attribute, s.attributes.len);
-                    for (s.attributes, attrs) |src_attr, *dst| dst.* = .{ .name = try dupName(a, src_attr.name), .value = try a.dupe(u8, src_attr.value) };
-                    el.* = .{ .name = try dupName(a, s.name), .attributes = attrs, .self_closing = s.empty };
-                    try stack.append(gpa, .{ .el = el, .kids = .empty, .preserve_space = preserve_space });
+                    const scope_mark = scope.items.len;
+                    for (s.attributes, attrs) |src_attr, *dst| {
+                        dst.* = .{ .name = try dupName(a, src_attr.name, ""), .value = try a.dupe(u8, src_attr.value) };
+                        if (!options.reader.namespaces) continue;
+                        if (std.mem.eql(u8, dst.name.qualified, "xmlns")) {
+                            try scope.append(gpa, .{ .prefix = "", .uri = dst.value });
+                        } else if (std.mem.eql(u8, dst.name.prefix, "xmlns")) try scope.append(gpa, .{ .prefix = dst.name.local, .uri = dst.value });
+                    }
+                    for (s.attributes, attrs) |src_attr, *dst| dst.name.uri = try shareUri(a, scope.items, src_attr.name, true);
+                    el.* = .{ .name = try dupName(a, s.name, try shareUri(a, scope.items, s.name, false)), .attributes = attrs, .self_closing = s.empty };
+                    try stack.append(gpa, .{ .el = el, .kids = .empty, .preserve_space = preserve_space, .scope_mark = scope_mark });
                 },
                 .end_element => {
                     const top = &stack.items[stack.items.len - 1];
                     try endRun(a, gpa, &run, &top.kids, options.trim_blank_text and !top.preserve_space);
                     var f = stack.pop().?;
                     defer f.kids.deinit(gpa);
+                    scope.items.len = f.scope_mark;
                     f.el.children = try a.dupe(Node, f.kids.items);
                     if (stack.items.len == 0) {
                         root = f.el;
@@ -292,6 +306,9 @@ pub const Document = struct {
         /// Spaces per level for elements that hold no text; 0 keeps the whitespace the
         /// document had (text nodes are written as they are).
         indent: u8 = 0,
+        /// Levels indented at most; elements nested deeper are written at the indentation of this
+        /// level, which bounds the output of a deep document (BUG-062). See `Writer.Options`.
+        max_indent_levels: u32 = 256,
         /// Write the XML declaration if the document had one.
         declaration: bool = true,
     };
@@ -300,7 +317,7 @@ pub const Document = struct {
     /// Quote style, entity spelling and whitespace inside tags are normalized; everything else
     /// round-trips: `write(parse(x))` parses back to the same tree.
     pub fn write(self: *const Document, gpa: Allocator, out: *Io.Writer, options: WriteOptions) writer_mod.Error!void {
-        var w = writer_mod.Writer.init(gpa, out, .{ .indent = options.indent, .namespaces = self.namespaces });
+        var w = writer_mod.Writer.init(gpa, out, .{ .indent = options.indent, .max_indent_levels = options.max_indent_levels, .namespaces = self.namespaces });
         defer w.deinit();
         if (options.declaration) if (self.declaration) |d| try w.declarationWith(d.version, d.encoding, d.standalone);
         for (self.prolog) |m| try writeMisc(&w, m);
@@ -362,7 +379,30 @@ fn writeElement(gpa: Allocator, w: *writer_mod.Writer, root: *const Element) wri
 
 const writer_mod = @import("writer.zig");
 
-fn dupName(a: Allocator, n: Name) Allocator.Error!Name {
+const ScopeBinding = struct { prefix: []const u8, uri: []const u8 };
+
+/// The arena copy of `n.uri`. A URI that a declaration in `scope` already holds is shared, not
+/// copied again: the reader allows a namespace name of a megabyte, and every name below its
+/// declaration would otherwise cost another megabyte for six bytes of input. The binding is found
+/// as the reader found it (innermost, by prefix); the reserved `xml` and `xmlns` names and
+/// unprefixed attributes have no declaration and are short constants.
+fn shareUri(a: Allocator, scope: []const ScopeBinding, n: Name, is_attribute: bool) Allocator.Error![]const u8 {
+    if (n.uri.len == 0) return "";
+    const reserved = std.mem.eql(u8, n.prefix, "xml") or std.mem.eql(u8, n.prefix, "xmlns");
+    if (!reserved and !(is_attribute and n.prefix.len == 0)) {
+        var i = scope.len;
+        while (i > 0) {
+            i -= 1;
+            if (!std.mem.eql(u8, scope[i].prefix, n.prefix)) continue;
+            // The same binding the reader used, so the length must agree; if not, keep a copy.
+            if (scope[i].uri.len == n.uri.len) return scope[i].uri;
+            break;
+        }
+    }
+    return a.dupe(u8, n.uri);
+}
+
+fn dupName(a: Allocator, n: Name, uri: []const u8) Allocator.Error!Name {
     const q = try a.dupe(u8, n.qualified);
     // `local` is a suffix of the name, as the reader split it (or did not).
     const local = q[q.len - n.local.len ..];
@@ -370,7 +410,7 @@ fn dupName(a: Allocator, n: Name) Allocator.Error!Name {
         .qualified = q,
         .prefix = if (local.len < q.len) q[0 .. q.len - local.len - 1] else "",
         .local = local,
-        .uri = try a.dupe(u8, n.uri),
+        .uri = uri,
     };
 }
 

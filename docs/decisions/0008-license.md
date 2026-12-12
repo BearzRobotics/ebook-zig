@@ -10,8 +10,10 @@ under its SPDX identifier `OCaml-LGPL-linking-exception`. A program may link the
 library statically, which is how Zig builds, and ship under its own terms
 without clause 6 of the LGPL; changes to the library stay under the LGPL.
 
-All first-party history has one author, BearzRobotics. Vendored xml-zig stays
-MIT and the Unicode tables stay under Unicode-3.0.
+All first-party history has one author, BearzRobotics. Vendored xml-zig keeps its
+own licence (MIT up to 0.3.0; since 0.4.0 LGPL-2.1-or-later with a static linking
+exception, and BSD-3-Clause for its encoding tables, `vendor/xml-zig/NOTICE`) and
+the Unicode tables stay under Unicode-3.0.
 
 Reviewed by the maintainer, 2026-12-07: keep the exception wording, and keep the
 parts that relied on GPL projects. Those are Adobe font deobfuscation, written

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later WITH Simple-Library-Usage-exception
 //! Runs the W3C XML Conformance Test Suite (xmlts20130923) against the parser.
 //!
 //!   scripts/fetch-conformance.sh            # downloads and unpacks it (not committed)

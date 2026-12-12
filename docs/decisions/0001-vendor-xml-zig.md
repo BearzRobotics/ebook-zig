@@ -33,3 +33,17 @@ it by path, as dksearch does. All use goes through `src/xmldoc.zig`, which maps
 - Considered and not needed on the evidence: other legacy encodings, an HTML
   (non-XML) parser. The latter remains a Milestone 2 question for content
   documents that are not well-formed XML; none occurred in the survey.
+
+## Addendum (2026-12-11): xml-zig 0.5.0
+
+Re-vendored at v0.5.0 (commit `de04619`), after a bug audit of xml-zig itself
+(BUG-037 to 040, 060 to 063, 080 to 084 fixed upstream) and the input encodings the
+earlier survey had left out as "not needed": WHATWG single-byte encodings, Shift_JIS
+and EUC-JP, and the label table (`UTF8`, `cp1251`, `latin2`, ...). xml-zig builds
+only `core` by default; ebook-zig asks for `all` through `-Dxml-encodings`
+(default `all`), because old DAISY and FictionBook files are the reason to have the
+encodings. The cost is about 50 KB of code and the BSD-3-Clause duty for the tables
+(`vendor/xml-zig/NOTICE`); `-Dxml-encodings=core` gives both up. The licence of the
+vendored directory is now LGPL-2.1-or-later with a static linking exception (decision
+0008).
+

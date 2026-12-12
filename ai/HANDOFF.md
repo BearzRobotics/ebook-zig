@@ -54,6 +54,13 @@ match its count exactly; `validate.Report.count` returns true totals; `ebookchec
 an error was cut from the list; the static C library is `libebook_static.a` (the shared one is
 still `libebook`).
 
+On `main`, after rc.9 (unreleased): xml-zig 0.5.0 is vendored (it is LGPL-2.1-or-later
+with a static linking exception since 0.4.0). The XML parser now reads the WHATWG single-byte
+encodings (ISO-8859-15, windows-1251, KOI8-R, ...), Shift_JIS and EUC-JP, so declared
+encodings such as `iso-8859-15` no longer make a document unreadable. Build option
+`-Dxml-encodings=all|single-byte|japanese|core` (default `all`, about 50 KB of code and
+BSD-3-Clause terms for the tables, `vendor/xml-zig/NOTICE`); `core` gives back the rc.9 set.
+
 `zig build test` (add `-Dcapi` for the C tests) and
 `zig fmt --check src examples build.zig` pass with Zig 0.17.1.
 
